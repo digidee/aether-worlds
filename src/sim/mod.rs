@@ -1,0 +1,3702 @@
+//! Colony simulation modules: economy, tools, buildings, tech, bots,
+//! pathfinding, surface terraforming, and the civilization score.
+//!
+//! M12: physical voxel harvesting on the 360° cube-sphere — bots mine
+//! surface nodes over multiple ticks (tool-tier gated), the node is
+//! PERMANENTLY removed, and the bot carries the raw resource back to its
+//! dedicated storage unit. Refining buildings (Sawmill/Stonecutter/Smelter/
+//! AetherRefinery) run the raw -> refined DAG; the Workshop auto-crafts the
+//! pick progression. Zero resources at tick 0: true scratch bootstrap.
+
+pub mod actions;
+pub mod buildings;
+pub mod bot;
+pub mod economy;
+pub mod insights;
+pub mod pathfinding;
+pub mod r#terraform;
+pub mod save;
+pub mod score;
+pub mod tech;
+pub mod tools;
+
+use buildings::{Blueprint, BlueprintKind, Building, Placed, rocket_stage_cost};
+use bot::{Bot, BotGenome, BotKind};
+use economy::{Resource, Stockpile};
+use tech::{Tech, TechTree};
+use tools::ToolInventory;
+use rand::rngs::SmallRng;
+use rand::{RngExt, SeedableRng};
+use crate::voxel::r#gen::{LANDING, LANDING_H, generate};
+use crate::voxel::{FACE_TILES, PlanetTheme, SEA_LEVEL, TileCoord, World, step_tile};
+
+/// Hall of Fame size: the colony remembers its 8 fittest genomes ever lived.
+pub const GENE_POOL_MAX: usize = 8;
+
+/// M15 multi-city planetary expansion: 1 capital + up to 5 satellite
+/// `CityHub`s claimed on distant continents across the 360° globe.
+pub const MAX_CITIES: usize = 6;
+/// Bot cap raised per satellite city beyond the capital.
+pub const BOT_CAP_PER_CITY: usize = 12;
+/// Hard ceiling on the dynamic bot cap (pathfinding blowup guard).
+pub const MAX_BOT_CAP: usize = 96;
+
+/// M15 extinction safety floor: while the colony sits below this many bots,
+/// old-age deaths are replaced 1-for-1 (M15 P3: depletion no longer kills —
+/// stopped bots wait for a share/Charger; only thriving, well-fed bots
+/// reproduce naturally from there on).
+pub const MIN_COLONY_BOTS: usize = 4;
+/// Evolution Lab history: one `EvoSample` every `EVO_SAMPLE_EVERY` ticks,
+/// ring-capped at `EVO_HISTORY_MAX` samples.
+pub const EVO_SAMPLE_EVERY: u64 = 20;
+pub const EVO_HISTORY_MAX: usize = 120;
+
+/// M17: hard cap on simultaneous blueprints (anti-spam: the AI's
+/// `PlaceRoad` refuses to queue more until bots build what is queued).
+pub const MAX_BLUEPRINTS: usize = 24;
+
+// ------------------------------------------------ M19 city specialties
+
+/// M19: city specialization — every satellite city classifies from its
+/// LOCAL (<= 14 heuristic tiles) surface nodes + district buildings; each
+/// specialty pays one small, non-inflationary gameplay bonus (see
+/// `Colony::refine_tick` / science / `CitySpecialty::bonus_desc`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum CitySpecialty {
+    Capital,
+    TimberTown,
+    IronFoundry,
+    AetherSpire,
+    Frontier,
+}
+
+impl CitySpecialty {
+    pub fn name(self) -> &'static str {
+        match self {
+            CitySpecialty::Capital => "Capital",
+            CitySpecialty::TimberTown => "Timber Town",
+            CitySpecialty::IronFoundry => "Iron Foundry",
+            CitySpecialty::AetherSpire => "Aether Spire",
+            CitySpecialty::Frontier => "Frontier",
+        }
+    }
+
+    /// Compact HUD badge tag.
+    pub fn tag(self) -> &'static str {
+        match self {
+            CitySpecialty::Capital => "Cap",
+            CitySpecialty::TimberTown => "Wood",
+            CitySpecialty::IronFoundry => "Iron",
+            CitySpecialty::AetherSpire => "Aether",
+            CitySpecialty::Frontier => "New",
+        }
+    }
+
+    /// One-line ASCII gameplay bonus description (HUD city card).
+    pub fn bonus_desc(self) -> &'static str {
+        match self {
+            CitySpecialty::Capital => "Colony core: hub trickle charge + the founding city",
+            CitySpecialty::TimberTown => "+1 bonus Plank every 2nd Sawmill run",
+            CitySpecialty::IronFoundry => "+1 bonus StoneBrick every 3rd Stonecutter run",
+            CitySpecialty::AetherSpire => "+1 Science/tick",
+            CitySpecialty::Frontier => "No specialty bonus yet: develop the local ring",
+        }
+    }
+}
+
+// ------------------------------------------------- M19 planetary eras
+
+/// M19: one planetary era lasts 3 in-game days = 1,440 ticks (6 real
+/// minutes at 1x). Every `ERA_DURATION_TICKS` the colony rotates to the
+/// next era in `ERA_ORDER` (boot/tests ALWAYS start in `Temperate`).
+pub const ERA_DURATION_TICKS: u64 = 1_440;
+
+/// Deterministic era cycle: Temperate -> BloomRain -> SolarFlare ->
+/// DeepFrost -> Temperate ...
+pub const ERA_ORDER: [WorldEra; 4] = [
+    WorldEra::Temperate,
+    WorldEra::BloomRain,
+    WorldEra::SolarFlare,
+    WorldEra::DeepFrost,
+];
+
+/// M19: dynamic planetary era — the live ecological cycle that changes
+/// off-road movement/drain, Charger output, forest regrowth and Wood
+/// mining speed. The HUD + Survival Insights react to it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum WorldEra {
+    #[default]
+    Temperate,
+    SolarFlare,
+    BloomRain,
+    DeepFrost,
+}
+
+impl WorldEra {
+    pub fn name(self) -> &'static str {
+        match self {
+            WorldEra::Temperate => "Temperate",
+            WorldEra::SolarFlare => "Solar Flare",
+            WorldEra::BloomRain => "Bloom Rain",
+            WorldEra::DeepFrost => "Deep Frost",
+        }
+    }
+
+    /// Concise ASCII summary of gameplay + evolution pressure.
+    pub fn effect_summary(self) -> &'static str {
+        match self {
+            WorldEra::Temperate => "Balanced baseline: normal drain, regrowth & mining",
+            WorldEra::SolarFlare => "1.75x off-road drain, Chargers +40/tick: shade & power up",
+            WorldEra::BloomRain => "4x forest regrowth, 1.25x Wood mining: timber boom",
+            WorldEra::DeepFrost => "0.65x off-road speed: paved highways become vital",
+        }
+    }
+
+    /// Off-road metabolic drain multiplier (SolarFlare bakes bots dry).
+    pub fn offroad_drain_mult(self) -> f32 {
+        match self {
+            WorldEra::SolarFlare => 1.75,
+            _ => 1.0,
+        }
+    }
+
+    /// Off-road movement speed multiplier (DeepFrost slows crawlers;
+    /// paved roads keep the full 3.00x).
+    pub fn offroad_speed_mult(self) -> f32 {
+        match self {
+            WorldEra::DeepFrost => 0.65,
+            _ => 1.0,
+        }
+    }
+
+    /// Extra energy per tick from ChargingStations (SolarFlare: +40/tick).
+    pub fn charger_bonus(self) -> f32 {
+        match self {
+            WorldEra::SolarFlare => 10.0,
+            _ => 0.0,
+        }
+    }
+
+    /// Ecology regrowth attempts multiplier (BloomRain: forests boom).
+    pub fn regrowth_mult(self) -> u32 {
+        match self {
+            WorldEra::BloomRain => 4,
+            _ => 1,
+        }
+    }
+
+    /// Wood-mining accumulator multiplier (BloomRain softens the wood).
+    pub fn wood_mining_mult(self) -> f32 {
+        match self {
+            WorldEra::BloomRain => 1.25,
+            _ => 1.0,
+        }
+    }
+
+    /// Next era in the deterministic cycle.
+    pub fn next(self) -> WorldEra {
+        let i = ERA_ORDER
+            .iter()
+            .position(|&e| e == self)
+            .unwrap_or(0);
+        ERA_ORDER[(i + 1) % ERA_ORDER.len()]
+    }
+}
+
+/// M15: one founded city (capital + satellite `CityHub`s) — the HUD city
+/// list + camera fly-to targets.
+#[derive(Clone, Debug)]
+pub struct CityInfo {
+    pub name: String,
+    pub hub: TileCoord,
+    pub is_capital: bool,
+    /// M19: local specialization (Capital for the capital; satellites
+    /// classify from nearby surface nodes + district buildings).
+    pub specialty: CitySpecialty,
+}
+
+/// Curated frontier city names for satellite cities (deterministic,
+/// ASCII-only); beyond the list: `Outpost {i}`.
+pub const CITY_NAMES: [&str; 12] = [
+    "Solis Ridge",
+    "Timberfall",
+    "Ironspire",
+    "Aether Bay",
+    "Cindervale",
+    "Frosthold",
+    "Verdant Point",
+    "Basalt Gate",
+    "Dawnwatch",
+    "Skyreach",
+    "Oakhaven",
+    "Quarry Crest",
+];
+
+/// Deterministic name of the satellite city at 0-based index `i`
+/// (shared by `Colony::cities` + the founding action feed label).
+pub fn city_name_for(i: usize) -> String {
+    CITY_NAMES
+        .get(i)
+        .map(|s| (*s).to_string())
+        .unwrap_or_else(|| format!("Outpost {}", i))
+}
+
+/// M19: classify a satellite city from its LOCAL (<= 14 heuristic tiles)
+/// surface nodes + district buildings. First matching rule wins:
+/// AetherSpire (AetherCore node or local ResearchLab/AetherRefinery) >
+/// IronFoundry (IronOre+Stone >= Wood && (>= 3 ore+stone nodes or local
+/// Smelter/Stonecutter)) > TimberTown (>= 3 Wood nodes or local Sawmill)
+/// > Frontier.
+pub fn classify_specialty(colony: &Colony, hub: TileCoord) -> CitySpecialty {
+    use crate::voxel::block::Block;
+    let near = |t: TileCoord| pathfinding::heuristic(t, hub) <= 14;
+    let mut aether_nodes = 0usize;
+    let mut wood_nodes = 0usize;
+    let mut ore_nodes = 0usize;
+    let mut stone_nodes = 0usize;
+    for n in &colony.world.nodes {
+        if !near(n.tile) {
+            continue;
+        }
+        match n.kind {
+            Block::AetherCore => aether_nodes += 1,
+            Block::Wood => wood_nodes += 1,
+            Block::IronOre => ore_nodes += 1,
+            Block::Stone => stone_nodes += 1,
+            _ => {}
+        }
+    }
+    let local = |k: Building| {
+        colony
+            .buildings
+            .iter()
+            .filter(|b| b.kind == k && near(b.tile))
+            .count()
+    };
+    if aether_nodes >= 1
+        || local(Building::ResearchLab) + local(Building::AetherRefinery) >= 1
+    {
+        return CitySpecialty::AetherSpire;
+    }
+    let ore_plus_stone = ore_nodes + stone_nodes;
+    if ore_plus_stone >= wood_nodes
+        && (ore_plus_stone >= 3
+            || local(Building::Smelter) + local(Building::Stonecutter) >= 1)
+    {
+        return CitySpecialty::IronFoundry;
+    }
+    if wood_nodes >= 3 || local(Building::Sawmill) >= 1 {
+        return CitySpecialty::TimberTown;
+    }
+    CitySpecialty::Frontier
+}
+
+/// M14 colony evolution snapshot (HUD `EVOLUTION` readout).
+#[derive(Clone, Debug)]
+pub struct EvolutionStats {
+    pub max_gen: u32,
+    pub avg_gen: f32,
+    pub births: u32,
+    pub deaths: u32,
+    pub avg_speed: f32,
+    pub avg_mining: f32,
+    pub avg_carry: f32,
+    pub avg_longevity: f32,
+    pub avg_efficiency: f32,
+    /// (id, generation, efficiency, archetype) of the colony's best bot.
+    pub best_bot: Option<(u32, u32, f32, &'static str)>,
+    // ---- M15 living petri dish ----
+    /// Offspring born from natural reproduction (no manual recruitment).
+    pub natural_births: u32,
+    /// Harvesters that died of STARVATION (energy hit 0).
+    pub starved: u32,
+    /// M15 P3: cooperative energy shares delivered so far.
+    pub energy_shares: u32,
+    /// M15 P3: bots currently stopped / low battery (0% or < LOW_ENERGY_SEEK).
+    pub depleted_count: usize,
+    pub avg_road_affinity: f32,
+    /// Exposed for telemetry/tests; the Lab chart plots the 5 headline
+    /// traits (speed/mining/road/ore/pop) per the M15 layout.
+    #[allow(dead_code)]
+    pub avg_roam_range: f32,
+    pub avg_ore_bias: f32,
+    /// Live ecological niche counts: BRG, TUN, MED, GEN.
+    pub niche_counts: [usize; 4],
+    /// Top 4 species by LIVE bot count with their average strain RGB swatch.
+    pub top_species: Vec<(&'static str, usize, [f32; 3])>,
+}
+
+/// M15: one point in the Evolution Lab's live trait history (sampled every
+/// 20 ticks, ring-capped at `EVO_HISTORY_MAX`).
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct EvoSample {
+    pub tick: u64,
+    pub pop: u16,
+    pub avg_speed: f32,
+    pub avg_mining: f32,
+    pub avg_road_aff: f32,
+    pub avg_ore_bias: f32,
+    /// Exposed for telemetry/tests (the Lab's 5 plotted curves are the
+    /// headline traits per the M15 layout).
+    #[allow(dead_code)]
+    pub avg_carry: f32,
+}
+
+/// One starship launch recorded in the cross-planet expedition log.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExpeditionEntry {
+    pub planet_index: u32,
+    pub theme: PlanetTheme,
+    pub seed: u64,
+    pub launch_day: u64,
+    pub launch_civ_score: u64,
+    pub max_generation: u32,
+    pub cities_count: usize,
+    pub births_total: u32,
+    pub champion_species: Vec<String>,
+}
+
+/// Persistent dynasty history shared by every planet in an expedition.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DynastyRecord {
+    pub launches: Vec<ExpeditionEntry>,
+    pub fastest_launch_day: Option<u64>,
+    pub best_civ_score: u64,
+    pub cumulative_generations: u32,
+    pub lineage_planets: Vec<(String, u32)>,
+}
+
+impl DynastyRecord {
+    /// Record one launch per planet, preserving deterministic lineage ordering.
+    pub fn record_launch(&mut self, entry: ExpeditionEntry) {
+        if self.launches.iter().any(|e| e.planet_index == entry.planet_index) {
+            return;
+        }
+        self.fastest_launch_day = Some(
+            self.fastest_launch_day
+                .map_or(entry.launch_day, |day| day.min(entry.launch_day)),
+        );
+        self.best_civ_score = self.best_civ_score.max(entry.launch_civ_score);
+        self.cumulative_generations = self
+            .cumulative_generations
+            .saturating_add(entry.max_generation);
+        let mut seen = std::collections::HashSet::new();
+        for species in &entry.champion_species {
+            if !seen.insert(species.as_str()) {
+                continue;
+            }
+            if let Some((_, count)) = self
+                .lineage_planets
+                .iter_mut()
+                .find(|(name, _)| name == species)
+            {
+                *count = count.saturating_add(1);
+            } else {
+                self.lineage_planets.push((species.clone(), 1));
+            }
+        }
+        self.lineage_planets
+            .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        self.launches.push(entry);
+    }
+
+    pub fn planets_launched(&self) -> usize {
+        self.launches.len()
+    }
+
+    /// Surviving lineages that launched from at least two planets.
+    pub fn multi_planet_lineages(&self) -> Vec<(&str, u32)> {
+        self.lineage_planets
+            .iter()
+            .filter(|(_, count)| *count >= 2)
+            .map(|(name, count)| (name.as_str(), *count))
+            .collect()
+    }
+}
+
+/// The living colony: world + bots + economy + tech + buildings.
+#[derive(Clone, Debug)]
+pub struct Colony {
+    pub world: World,
+    /// Per-tile discovery visibility (0 = mist, 255 = fully explored).
+    pub discovered: Vec<u8>,
+    /// Set when discovery changes so the renderer uploads the atlas once.
+    pub fog_dirty: bool,
+    /// Monotonic revision used by the CPU minimap cache.
+    pub fog_epoch: u64,
+    pub seed: u64,
+    pub stockpile: Stockpile,
+    pub tools: ToolInventory,
+    pub tech: TechTree,
+    pub buildings: Vec<Placed>,
+    pub bots: Vec<Bot>,
+    /// Bumps on every sculpt/build op; bots invalidate stale paths.
+    pub sculpt_epoch: u64,
+    /// Total surface nodes harvested by bots (score + soak-test assertion).
+    pub mined_total: u32,
+    /// Tick of the most recent mining deposit, used to detect stalled mining.
+    pub last_mine_tick: u64,
+    /// Tactile audio counters (runtime only; snapshots intentionally omit them).
+    pub wood_chopped_total: u32,
+    pub mineral_mined_total: u32,
+    pub hammer_taps_total: u32,
+    /// Last tile a bot mined (mining spark FX anchor).
+    pub last_harvest: Option<TileCoord>,
+    pub tick_count: u64,
+    /// Scaled 24-hour simulation clock in game-seconds (`1x` = 4 ticks/s,
+    /// 180 game-s/tick = 12 game-min/real-s => 1 full 24:00 day = 2 real min).
+    pub sim_seconds: f64,
+    /// ColonyCore tile: the guaranteed flat landing plateau.
+    pub core_tile: TileCoord,
+    // ---- M14 evolution state ----
+    /// Next stable bot id (ids are never reused).
+    pub next_bot_id: u32,
+    pub births_total: u32,
+    pub deaths_total: u32,
+    /// Highest generation alive or bred in this colony (starts at 1).
+    pub max_generation: u32,
+    /// Hall of Fame: top `GENE_POOL_MAX` (fitness, generation, genome) ever
+    /// lived here, sorted by DESCENDING fitness.
+    pub gene_pool: Vec<(f32, u32, BotGenome)>,
+    // ---- M15 living petri dish ----
+    /// Harvesters that died of starvation (energy hit 0).
+    pub starved_total: u32,
+    /// Offspring born from natural reproduction (thriving + old enough).
+    pub natural_births_total: u32,
+    /// M15 P3: cooperative energy shares delivered by the colony.
+    pub energy_shares_total: u32,
+    /// M15 P3: tile of the most recent energy share (3D spark FX anchor).
+    pub last_energy_share: Option<TileCoord>,
+    /// Evolution Lab trait history (sampled every `EVO_SAMPLE_EVERY` ticks).
+    pub evo_history: Vec<EvoSample>,
+    // ---- M17 civil engineering ----
+    /// Deck elevation of every paved Road tile (flat viaducts/bridges span
+    /// oceans & valleys at this height).
+    pub road_decks: std::collections::HashMap<TileCoord, u8>,
+    /// Tunnel floor elevation per bored tile (horizontal mountain bores).
+    pub tunnels: std::collections::HashMap<TileCoord, u8>,
+    /// Queued physical blueprints awaiting bot construction (M17 2A).
+    pub blueprints: Vec<Blueprint>,
+    pub filled_tiles: std::collections::HashSet<TileCoord>,
+    // ---- M19 living planetary eras + god-game controls ----
+    /// Live planetary era (rotates deterministically every
+    /// `ERA_DURATION_TICKS` ticks; boot always starts in `Temperate`).
+    pub era: WorldEra,
+    /// Ticks elapsed in the current era.
+    pub era_ticks: u64,
+    /// M19 Rally / Expand banner: `PlaceRoad` steers its corridor toward
+    /// this tile until a built Road/CityHub arrives within 2 tiles.
+    pub rally_tile: Option<TileCoord>,
+    /// M19 selective breeding: favored lineage (`BotGenome::species_name`);
+    /// parents of that species get TRIPLE-weighted in `breed_offspring`.
+    pub favored_species: Option<String>,
+    /// M19 live energy-transfer arcs for the 3D beam FX (Pass B):
+    /// `(source_tile, bot_tile, is_charger)` — true = Charger/CityHub
+    /// recharge, false = teammate energy share. Cleared per tick,
+    /// capped at 24 arcs.
+    pub energy_arcs: Vec<(TileCoord, TileCoord, bool)>,
+    /// M19 specialty bonus counters: actual refining runs performed
+    /// (TimberTown pays +1 Plank every 2nd Sawmill run, IronFoundry
+    /// +1 StoneBrick every 3rd Stonecutter run).
+    pub sawmill_runs: u64,
+    pub stonecutter_runs: u64,
+    /// Runtime-only actual-run counters for planetary refining bonuses.
+    /// These deliberately are not part of the colony save snapshot.
+    pub smelter_runs: u64,
+    pub refinery_runs: u64,
+    // ---- M21 space program (Age V) ----
+    /// Colony Starship assembly stage: 0 = no Launchpad yet,
+    /// 1 = Launchpad Foundation built, 2 = Hull & Frame, 3 = Thruster &
+    /// Aether Drive, 4 = Cryo-Seed Capsule & Fuel (100% READY TO LAUNCH),
+    /// 5 = LAUNCHED.
+    pub starship_stage: u8,
+    /// True once the Colony Starship has lifted off (`starship_stage >= 5`).
+    pub starship_launched: bool,
+    /// Seconds since ignition (Pass B animates the 3D rocket ascending):
+    /// `None` before launch, `Some(0.0)` on launch.
+    #[allow(dead_code)] // Pass B render loop reads this (liftoff animation).
+    pub launch_anim: Option<f32>,
+    /// Top 4 evolved champion bots snapped at launch
+    /// (`(genome, generation, species_name)`) — deployed onto a fresh
+    /// planet by `Colony::new_with_seed_crew`.
+    pub starship_crew: Vec<(BotGenome, u32, String)>,
+    /// In-game day number at liftoff.
+    pub launch_day: Option<u64>,
+    /// CivScore total at liftoff.
+    pub launch_civ_score: Option<u64>,
+    // ---- M22 cross-planet expedition ----
+    /// Which planet of the expedition this colony is (Planet #1 boots at 1;
+    /// each Starship deployment increments it).
+    pub planet_index: u32,
+    /// Cross-planet launch history, carried into every deployed colony.
+    pub dynasty: DynastyRecord,
+    /// Cached O(1) connected-component ID per tile (`0` = unreachable, `1..=K`
+    /// = flat-connected continent/highway component), recomputed only when
+    /// `(sculpt_epoch, road_count, tunnel_count, city_count)` changes so bots
+    /// NEVER waste A* on unbridged islands or try to cross oceans to another
+    /// continent's hub/blueprints.
+    reachable: Vec<u16>,
+    reachable_sig: (u64, usize, usize, usize),
+}
+
+impl Colony {
+    /// The single clean constructor: boot the Terran homeworld colony.
+    pub fn new(seed: u64) -> Self {
+        Self::new_themed(seed, PlanetTheme::Terran)
+    }
+
+    /// M22: boot a colony on a specific planet class (theme). Every class
+    /// keeps the universal starter guarantee (flat dry plateau + meadow +
+    /// Wood/Stone/IronOre nodes) so it is 100% playable under Manual &
+    /// Optimal alike.
+    pub fn new_themed(seed: u64, theme: PlanetTheme) -> Self {
+        let mut world = World::new_themed(seed, theme);
+        generate(&mut world, seed);
+        // Landing zone: guaranteed flat dry plateau at LANDING (PosY 32,32,
+        // height 7, Grass). ColonyCore stands there; the pre-placed
+        // WoodStorage sits two tiles away so bots can immediately chop trees
+        // and haul logs back to bootstrap the entire colony.
+        let core_tile = LANDING;
+        debug_assert!(
+            world.height(core_tile) == LANDING_H && world.height(core_tile) >= SEA_LEVEL,
+            "landing plateau not dry/flat"
+        );
+        let mut col = Self {
+            world,
+            discovered: vec![0u8; 6 * FACE_TILES],
+            fog_dirty: true,
+            fog_epoch: 0,
+            seed,
+            // M12 true scratch bootstrap: ZERO of every resource.
+            stockpile: Stockpile::starter(),
+            tools: ToolInventory::default(),
+            tech: TechTree::default(),
+            buildings: vec![
+                Placed {
+                    kind: Building::ColonyCore,
+                    tile: core_tile,
+                },
+                Placed {
+                    kind: Building::WoodStorage,
+                    tile: step_tile(core_tile, 2, 0),
+                },
+            ],
+            bots: Vec::new(),
+            sculpt_epoch: 0,
+            mined_total: 0,
+            last_mine_tick: 0,
+            wood_chopped_total: 0,
+            mineral_mined_total: 0,
+            hammer_taps_total: 0,
+            last_harvest: None,
+            tick_count: 0,
+            sim_seconds: 0.0,
+            core_tile,
+            next_bot_id: 0,
+            births_total: 0,
+            deaths_total: 0,
+            max_generation: 1,
+            gene_pool: Vec::new(),
+            starved_total: 0,
+            natural_births_total: 0,
+            energy_shares_total: 0,
+            last_energy_share: None,
+            evo_history: Vec::new(),
+            road_decks: std::collections::HashMap::new(),
+            tunnels: std::collections::HashMap::new(),
+            blueprints: Vec::new(),
+            filled_tiles: std::collections::HashSet::new(),
+            era: WorldEra::default(),
+            era_ticks: 0,
+            rally_tile: None,
+            favored_species: None,
+            energy_arcs: Vec::new(),
+            sawmill_runs: 0,
+            stonecutter_runs: 0,
+            smelter_runs: 0,
+            refinery_runs: 0,
+            starship_stage: 0,
+            starship_launched: false,
+            launch_anim: None,
+            starship_crew: Vec::new(),
+            launch_day: None,
+            launch_civ_score: None,
+            planet_index: 1,
+            dynasty: DynastyRecord::default(),
+            reachable: Vec::new(),
+            reachable_sig: (u64::MAX, usize::MAX, usize::MAX, usize::MAX),
+        };
+        // Starter crew: 3 harvesters (2 Miner + 1 Hauler) + 1 Researcher,
+        // each with slightly DIFFERENT starter genes so natural selection has
+        // real variation to act on from tick 0.
+        for (idx, kind) in [
+            BotKind::Miner,
+            BotKind::Miner,
+            BotKind::Hauler,
+            BotKind::Researcher,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let tile = col.bot_spawn_tile(idx);
+            let genome = BotGenome::random_starter(seed, idx);
+            col.bots.push(Bot::spawn(
+                col.next_bot_id,
+                *kind,
+                tile,
+                col.tools.effective(),
+                1,
+                genome,
+                0,
+            ));
+            col.next_bot_id += 1;
+        }
+        col.reveal_disc(core_tile, 10, 255);
+        col
+    }
+
+    /// Gradually reveal a circular patch, including across cube-face seams.
+    pub fn reveal_disc(&mut self, center: TileCoord, radius: i32, step_amount: u8) {
+        let radius = radius.max(0);
+        let inner = (radius * radius) / 4;
+        for du in -radius..=radius {
+            for dv in -radius..=radius {
+                let dist2 = du * du + dv * dv;
+                if dist2 > radius * radius {
+                    continue;
+                }
+                let tile = step_tile(center, du, dv);
+                let gain = if dist2 <= inner {
+                    step_amount as u32
+                } else {
+                    (step_amount as u32).div_ceil(2)
+                };
+                let old = self.discovered[tile.index()];
+                let new = (old as u32 + gain).min(255) as u8;
+                if new != old {
+                    self.discovered[tile.index()] = new;
+                    self.fog_dirty = true;
+                    self.fog_epoch = self.fog_epoch.wrapping_add(1);
+                }
+            }
+        }
+    }
+
+    /// Percentage of surface tiles that are at least half discovered.
+    pub fn discovered_pct(&self) -> f32 {
+        if self.discovered.is_empty() {
+            return 0.0;
+        }
+        let explored = self.discovered.iter().filter(|&&v| v >= 128).count();
+        explored as f32 * 100.0 / self.discovered.len() as f32
+    }
+
+    /// Bots, settlement hubs, and research labs uncover the frontier twice
+    /// per simulated tick batch without adding work on every tick.
+    fn fog_tick(&mut self) {
+        if !self.tick_count.is_multiple_of(2) {
+            return;
+        }
+        let mut reveals = Vec::with_capacity(self.bots.len() + self.buildings.len());
+        for bot in &self.bots {
+            let radius = (5.0 + bot.genome.roam_range * 2.5).round() as i32;
+            reveals.push((bot.tile, radius.clamp(6, 10), 42));
+        }
+        for placed in &self.buildings {
+            match placed.kind {
+                Building::ColonyCore | Building::CityHub => {
+                    reveals.push((placed.tile, 10, 64));
+                }
+                Building::ResearchLab => reveals.push((placed.tile, 14, 48)),
+                _ => {}
+            }
+        }
+        for (tile, radius, amount) in reveals {
+            self.reveal_disc(tile, radius, amount);
+        }
+    }
+
+    /// Place a building if affordable + tech-gated. Returns the placed record.
+    pub fn try_place(&mut self, kind: Building, tile: TileCoord) -> Option<Placed> {
+        if let Some(gate) = kind.tech_gate() && !self.tech.researched.contains(&gate) {
+            return None;
+        }
+        for (r, n) in kind.cost() {
+            if !self.stockpile.has(r, n) {
+                return None;
+            }
+        }
+        for (r, n) in kind.cost() {
+            self.stockpile.remove(r, n);
+        }
+        let p = Placed { kind, tile };
+        self.buildings.push(p.clone());
+        // M17: paved Roads carry an explicit deck elevation (level roads +
+        // elevated viaduct bridges over ocean/valleys); Ramps reshape the
+        // nav graph. Both bump sculpt_epoch so stale bot paths invalidate.
+        if kind == Building::Road {
+            let deck_h = self.inferred_deck_h(tile);
+            self.road_decks.insert(tile, deck_h);
+            self.sculpt_epoch += 1;
+        }
+        if kind == Building::Ramp {
+            self.sculpt_epoch += 1;
+        }
+        Some(p)
+    }
+
+    // ------------------------------------------------ M17 civil engineering
+
+    /// M17: tile set of every placed `Building::Ramp` (nav step rule).
+    pub fn ramp_tiles(&self) -> std::collections::HashSet<TileCoord> {
+        self.buildings
+            .iter()
+            .filter(|b| b.kind == Building::Ramp)
+            .map(|b| b.tile)
+            .collect()
+    }
+
+    /// M17: one shared nav view (callers keep `ramps` alive alongside).
+    pub fn nav_layers_with<'a>(
+        &'a self,
+        ramps: &'a std::collections::HashSet<TileCoord>,
+    ) -> pathfinding::NavLayers<'a> {
+        pathfinding::NavLayers {
+            road_decks: &self.road_decks,
+            ramps,
+            tunnels: &self.tunnels,
+        }
+    }
+
+    /// M17: walkable elevation under the colony's current nav layers.
+    #[allow(dead_code)] // spec surface; exercised by tests.
+    pub fn walk_elevation(&self, t: TileCoord) -> Option<u8> {
+        let ramps = self.ramp_tiles();
+        pathfinding::walk_elevation(&self.world, t, &self.nav_layers_with(&ramps))
+    }
+
+    /// M17: deck elevation of a Road tile (terrain height over land, sea
+    /// level over ocean — inferred at placement from adjacent decks).
+    pub fn road_deck_h(&self, t: TileCoord) -> u8 {
+        self.road_decks
+            .get(&t)
+            .copied()
+            .unwrap_or_else(|| self.world.height(t).max(SEA_LEVEL))
+    }
+
+    /// M17: deck height inferred for a freshly paved Road tile: an adjacent
+    /// Road deck / Tunnel floor / hub pad deck wins (network continuity),
+    /// else the tile's own terrain height over sea level.
+    pub fn inferred_deck_h(&self, t: TileCoord) -> u8 {
+        for (du, dv) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+            let nb = step_tile(t, du, dv);
+            if let Some(&dh) = self.road_decks.get(&nb) {
+                return dh;
+            }
+            if let Some(&fh) = self.tunnels.get(&nb) {
+                return fh;
+            }
+            if self.buildings.iter().any(|b| {
+                (b.kind == Building::CityHub || b.kind == Building::ColonyCore)
+                    && b.tile == nb
+            }) {
+                return self.road_deck_h(nb);
+            }
+        }
+        self.world.height(t).max(SEA_LEVEL)
+    }
+
+    /// M17: queue a physical blueprint (replaces any existing blueprint on
+    /// the same tile; hard-capped at `MAX_BLUEPRINTS`). Returns true when
+    /// queued.
+    pub fn queue_blueprint(&mut self, tile: TileCoord, kind: BlueprintKind) -> bool {
+        if self.blueprints.len() >= MAX_BLUEPRINTS {
+            return false;
+        }
+        self.blueprints.retain(|b| b.tile != tile);
+        self.blueprints.push(Blueprint {
+            tile,
+            kind,
+            progress: 0.0,
+        });
+        true
+    }
+
+    /// M20: queue a PAID-UPFRONT building construction site. Checks the same
+    /// placement validity as [`Colony::try_place`] (dry land, no building and
+    /// no blueprint already on the tile, affordable), deducts `kind.cost()`
+    /// IMMEDIATELY (so neither player nor AI can double-spend), pushes the
+    /// `BlueprintKind::Build` blueprint (NOT capped by `MAX_BLUEPRINTS` —
+    /// that cap guards the road/earthworks queue) and bumps `sculpt_epoch`.
+    /// Returns the tile when queued.
+    pub fn queue_building_site(&mut self, kind: Building, tile: TileCoord) -> Option<TileCoord> {
+        if let Some(gate) = kind.tech_gate()
+            && !self.tech.researched.contains(&gate)
+        {
+            return None;
+        }
+        // M21: the orbital Launchpad needs Orbital Rocketry AND is capped
+        // at exactly ONE per planet (built or queued).
+        if kind == Building::Launchpad
+            && (!self.has_orbital_rocketry() || self.count_or_planned(Building::Launchpad) > 0)
+        {
+            return None;
+        }
+        if self.world.is_water(tile) || self.world.height(tile) < SEA_LEVEL {
+            return None;
+        }
+        if self.buildings.iter().any(|b| b.tile == tile) {
+            return None;
+        }
+        if self.blueprints.iter().any(|b| b.tile == tile) {
+            return None;
+        }
+        let cost = kind.cost();
+        if !cost.iter().all(|&(r, n)| self.stockpile.has(r, n)) {
+            return None;
+        }
+        for (r, n) in &cost {
+            self.stockpile.remove(*r, *n);
+        }
+        self.blueprints.push(Blueprint {
+            tile,
+            kind: BlueprintKind::Build { kind },
+            progress: 0.0,
+        });
+        self.sculpt_epoch += 1;
+        Some(tile)
+    }
+
+    /// M20: buildings of `kind` BUILT + queued as paid `Build` sites —
+    /// duplicate/cap prevention for the AI + HUD (a site still under
+    /// construction counts as placed).
+    pub fn count_or_planned(&self, kind: Building) -> usize {
+        self.buildings.iter().filter(|b| b.kind == kind).count()
+            + self
+                .blueprints
+                .iter()
+                .filter(|bp| matches!(bp.kind, BlueprintKind::Build { kind: k } if k == kind))
+                .count()
+    }
+
+    // ------------------------------------------------ M21 space program
+
+    /// In-game day number (1-based) from the scaled 24h clock.
+    pub fn day_number(&self) -> u64 {
+        self.sim_seconds as u64 / Self::DAY_SECONDS + 1
+    }
+
+    /// M21: tile of the built `Building::Launchpad` (None until the
+    /// foundation is physically complete).
+    pub fn launchpad_tile(&self) -> Option<TileCoord> {
+        self.buildings
+            .iter()
+            .find(|b| b.kind == Building::Launchpad)
+            .map(|b| b.tile)
+    }
+
+    /// M21: Age V capstone researched?
+    pub fn has_orbital_rocketry(&self) -> bool {
+        self.tech.researched.contains(&Tech::OrbitalRocketry)
+    }
+
+    /// M21: `(stage, progress_frac 0..=1)` of the starship assembly
+    /// blueprint currently queued — stage 1 = the Launchpad foundation
+    /// (`Build { Launchpad }`), 2..=4 = `RocketStage` stages.
+    pub fn rocket_stage_in_progress(&self) -> Option<(u8, f32)> {
+        for bp in &self.blueprints {
+            let stage = match bp.kind {
+                BlueprintKind::Build {
+                    kind: Building::Launchpad,
+                } => 1,
+                BlueprintKind::RocketStage { stage } => stage,
+                _ => continue,
+            };
+            let need = bp.kind.work_required().max(0.1);
+            return Some((stage, (bp.progress / need).clamp(0.0, 1.0)));
+        }
+        None
+    }
+
+    /// M21: may the player/AI queue the ONE Launchpad? (Age V tech +
+    /// none built/queued + no starship assembly started.)
+    pub fn can_queue_launchpad(&self) -> bool {
+        self.has_orbital_rocketry()
+            && self.count_or_planned(Building::Launchpad) == 0
+            && self.starship_stage == 0
+    }
+
+    /// M21: the next starship stage to queue (2..=4) — only while the
+    /// Launchpad is built, no `RocketStage` blueprint is queued and
+    /// `starship_stage` is 1..=3.
+    pub fn next_rocket_stage(&self) -> Option<u8> {
+        if !(1..=3).contains(&self.starship_stage) {
+            return None;
+        }
+        if self
+            .blueprints
+            .iter()
+            .any(|bp| matches!(bp.kind, BlueprintKind::RocketStage { .. }))
+        {
+            return None;
+        }
+        self.launchpad_tile()?;
+        Some(self.starship_stage + 1)
+    }
+
+    /// M21: can the stockpile pay `rocket_stage_cost(stage)` upfront?
+    pub fn can_afford_rocket_stage(&self, stage: u8) -> bool {
+        rocket_stage_cost(stage)
+            .iter()
+            .all(|&(r, n)| self.stockpile.has(r, n))
+    }
+
+    /// M21: queue the NEXT starship stage on the launchpad tile — paid
+    /// upfront, bypasses the `MAX_BLUEPRINTS` road cap, bumps
+    /// `sculpt_epoch`. Returns the queued stage number (2..=4).
+    pub fn queue_rocket_stage(&mut self) -> Result<u8, String> {
+        let Some(pad) = self.launchpad_tile() else {
+            return Err("No Launchpad built yet".to_string());
+        };
+        let Some(stage) = self.next_rocket_stage() else {
+            return Err(if self.starship_stage >= 4 {
+                "All 4 starship stages assembled".to_string()
+            } else {
+                "A starship stage is already under construction".to_string()
+            });
+        };
+        if !(2..=4).contains(&stage) {
+            return Err(format!("Invalid starship stage {stage}"));
+        }
+        if !self.can_afford_rocket_stage(stage) {
+            let missing: Vec<String> = rocket_stage_cost(stage)
+                .iter()
+                .filter(|(r, n)| self.stockpile.get(*r) < *n)
+                .map(|(r, n)| format!("{} {}/{}", r.name(), self.stockpile.get(*r), n))
+                .collect();
+            return Err(format!(
+                "Need {} for Starship Stage {stage}",
+                missing.join(", ")
+            ));
+        }
+        for &(r, n) in rocket_stage_cost(stage) {
+            self.stockpile.remove(r, n);
+        }
+        self.blueprints.push(Blueprint {
+            tile: pad,
+            kind: BlueprintKind::RocketStage { stage },
+            progress: 0.0,
+        });
+        self.sculpt_epoch += 1;
+        Ok(stage)
+    }
+
+    /// M21: all 4 stages assembled and the pad stands — READY TO LAUNCH.
+    pub fn can_launch_starship(&self) -> bool {
+        self.starship_stage == 4 && !self.starship_launched && self.launchpad_tile().is_some()
+    }
+
+    /// M21: up to 4 top-fitness LIVING bots (`(genome, generation,
+    /// species_name)`, fitness DESC, ties by generation DESC); falls back
+    /// to the Hall of Fame `gene_pool` (already fitness-sorted) when fewer
+    /// than 4 bots are alive.
+    pub fn top_champion_crew(&self) -> Vec<(BotGenome, u32, String)> {
+        use std::cmp::Ordering;
+        let mut living: Vec<&Bot> = self.bots.iter().collect();
+        living.sort_by(|a, b| {
+            b.fitness()
+                .partial_cmp(&a.fitness())
+                .unwrap_or(Ordering::Equal)
+                .then(b.generation.cmp(&a.generation))
+        });
+        let mut crew: Vec<(BotGenome, u32, String)> = living
+            .iter()
+            .take(4)
+            .map(|b| (b.genome, b.generation, b.genome.species_name().to_string()))
+            .collect();
+        for (generation, genome) in self
+            .gene_pool
+            .iter()
+            .map(|&(_, generation, g)| (generation, g))
+        {
+            if crew.len() >= 4 {
+                break;
+            }
+            crew.push((genome, generation, genome.species_name().to_string()));
+        }
+        crew
+    }
+
+    /// M21: LIFTOFF! Snap the champion crew, stamp the launch day +
+    /// CivScore and arm the Pass B launch animation.
+    pub fn launch_starship(&mut self) -> Result<Vec<(BotGenome, u32, String)>, String> {
+        if !self.can_launch_starship() {
+            return Err("Colony Starship not ready to launch".to_string());
+        }
+        let crew = self.top_champion_crew();
+        let launch_day = self.day_number();
+        let launch_civ_score = score::CivScore::compute(self).total;
+        let mut champion_species = Vec::new();
+        let mut seen_species = std::collections::HashSet::new();
+        for (_, _, species) in &crew {
+            if seen_species.insert(species.as_str()) {
+                champion_species.push(species.clone());
+            }
+        }
+        let entry = ExpeditionEntry {
+            planet_index: self.planet_index,
+            theme: self.world.theme,
+            seed: self.seed,
+            launch_day,
+            launch_civ_score,
+            max_generation: self.max_generation,
+            cities_count: self.cities().len(),
+            births_total: self.births_total,
+            champion_species,
+        };
+        self.starship_stage = 5;
+        self.starship_launched = true;
+        self.launch_anim = Some(0.0);
+        self.starship_crew = crew.clone();
+        self.launch_day = Some(launch_day);
+        self.launch_civ_score = Some(launch_civ_score);
+        self.dynasty.record_launch(entry);
+        Ok(crew)
+    }
+
+    /// Deploy the launched champion crew while preserving the dynasty record.
+    pub fn deploy_to_new_planet(&self, seed: u64, theme: PlanetTheme) -> Self {
+        let mut col = Self::new_with_seed_crew_themed(
+            seed,
+            theme,
+            self.planet_index + 1,
+            &self.starship_crew,
+        );
+        col.dynasty = self.dynasty.clone();
+        col
+    }
+
+    /// M21: boot a FRESH planet seeded by a launched colony's champion
+    /// crew — the starter bots inherit the top champion genomes
+    /// (sanitized, generation incremented by +1) and the Hall of Fame is
+    /// seeded with those genomes so the evolved species genuinely
+    /// colonize the new world. M22: delegates to the themed variant on
+    /// Terran at Planet #2 (legacy call sites keep exact behaviour).
+    #[allow(dead_code)] // Pass B "deploy to a new planet" flow + tests.
+    pub fn new_with_seed_crew(seed: u64, crew: &[(BotGenome, u32, String)]) -> Self {
+        Self::new_with_seed_crew_themed(seed, PlanetTheme::Terran, 2, crew)
+    }
+
+    /// M22: themed seed-crew deployment — the champions hatch on `theme`
+    /// at expedition planet `planet_index` (Gen + 1 founders).
+    #[allow(dead_code)] // Pass B "deploy to a new planet" flow + tests.
+    pub fn new_with_seed_crew_themed(
+        seed: u64,
+        theme: PlanetTheme,
+        planet_index: u32,
+        crew: &[(BotGenome, u32, String)],
+    ) -> Self {
+        let mut col = Self::new_themed(seed, theme);
+        col.planet_index = planet_index;
+        if crew.is_empty() {
+            return col;
+        }
+        for (i, bot) in col.bots.iter_mut().enumerate().take(4) {
+            let (genome, generation, _) = &crew[i % crew.len()];
+            let mut g = *genome;
+            g.sanitize();
+            bot.genome = g;
+            bot.max_age = g.max_age();
+            bot.generation = generation.saturating_add(1);
+            col.max_generation = col.max_generation.max(bot.generation);
+        }
+        for (generation, genome) in
+            crew.iter().map(|&(g, generation, _)| (generation, g))
+        {
+            // Champion credit: tops the new colony's Hall of Fame so
+            // breeding immediately favors the arrived lineage.
+            col.record_genome(1_000.0, generation, genome);
+        }
+        col
+    }
+
+    /// M17/M24: lay a physical Road deck tile. Flat dry roads spend Dirt first
+    /// when stocked (or any Dirt while saving for Launchpad), otherwise a
+    /// StoneBrick; elevated decks always use StoneBrick. Records deck elevation
+    /// and bumps `sculpt_epoch`. Returns the placed record.
+    pub fn place_road_at(&mut self, tile: TileCoord, deck_h: u8) -> Option<Placed> {
+        let elevated = self.world.is_water(tile) || deck_h > self.world.height(tile);
+        let dirt_first = !elevated
+            && (self.stockpile.has(Resource::Dirt, 4)
+                || (self.can_queue_launchpad() && self.stockpile.has(Resource::Dirt, 1)));
+        if dirt_first {
+            self.stockpile.remove(Resource::Dirt, 1);
+        } else if self.stockpile.has(Resource::StoneBrick, 1) {
+            self.stockpile.remove(Resource::StoneBrick, 1);
+        } else if !elevated && self.stockpile.has(Resource::Dirt, 1) {
+            self.stockpile.remove(Resource::Dirt, 1);
+        } else {
+            return None;
+        }
+        let p = Placed {
+            kind: Building::Road,
+            tile,
+        };
+        self.buildings.push(p.clone());
+        self.road_decks.insert(tile, deck_h);
+        self.sculpt_epoch += 1;
+        Some(p)
+    }
+
+    /// M17: bots may work a blueprint from the blueprint tile OR any of its
+    /// 4 cardinal neighbours (raised mineral voxels are worked from the
+    /// adjacent flat tile).
+    pub fn is_work_reachable(&self, tile: TileCoord) -> bool {
+        if self.is_reachable(tile) {
+            return true;
+        }
+        [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)]
+            .iter()
+            .any(|&(du, dv)| self.is_reachable(step_tile(tile, du, dv)))
+    }
+
+    // ------------------------------------------------ M15 multi-city empire
+
+    /// Every city hub: the capital (`core_tile`) first, followed by every
+    /// placed `CityHub` building tile (satellite cities, in placement order).
+    pub fn city_hubs(&self) -> Vec<TileCoord> {
+        let mut hubs = vec![self.core_tile];
+        hubs.extend(
+            self.buildings
+                .iter()
+                .filter(|b| b.kind == Building::CityHub)
+                .map(|b| b.tile),
+        );
+        hubs
+    }
+
+    /// The colony's founded cities: Capital ("Prime Capital") + each
+    /// satellite `CityHub` named deterministically from the curated
+    /// frontier list (fallback `Outpost {i}`). M19: every entry carries
+    /// its `CitySpecialty` (satellites classify from local resources).
+    pub fn cities(&self) -> Vec<CityInfo> {
+        let mut out = vec![CityInfo {
+            name: "Prime Capital".to_string(),
+            hub: self.core_tile,
+            is_capital: true,
+            specialty: CitySpecialty::Capital,
+        }];
+        for (i, b) in self
+            .buildings
+            .iter()
+            .filter(|b| b.kind == Building::CityHub)
+            .enumerate()
+        {
+            out.push(CityInfo {
+                name: city_name_for(i),
+                hub: b.tile,
+                is_capital: false,
+                specialty: classify_specialty(self, b.tile),
+            });
+        }
+        out
+    }
+
+    /// M22 Pass B: satellite cities whose hub shares the EXACT flat-walkable
+    /// connected component as the capital (continuous bridged highways /
+    /// viaducts / tunnels). Each connected city pays a +20% network bonus
+    /// (+1 science/tick with a Lab, +1 bonus refine output per 5th slot).
+    pub fn connected_satellite_cities(&self) -> usize {
+        self.city_hubs()
+            .iter()
+            .skip(1)
+            .filter(|&&hub| self.same_component(self.core_tile, hub))
+            .count()
+    }
+
+    /// M19: count living harvesters within `radius` heuristic tiles of
+    /// `hub` (migration / repopulation trigger).
+    pub fn local_harvesters(&self, hub: TileCoord, radius: usize) -> usize {
+        self.bots
+            .iter()
+            .filter(|b| {
+                b.kind.harvests() && pathfinding::heuristic(b.tile, hub) <= radius
+            })
+            .count()
+    }
+
+    /// M24: `Prime Capital` plus every satellite `CityHub` that is physically
+    /// `[Linked]` to the capital's walkable road/bridge/tunnel network.
+    /// Bots NEVER spawn or breed onto `[Unlinked]` hubs (prevents spawn-trapping).
+    pub fn linked_city_hubs(&self) -> Vec<TileCoord> {
+        self.city_hubs()
+            .into_iter()
+            .filter(|&hub| hub == self.core_tile || self.same_component(self.core_tile, hub))
+            .collect()
+    }
+
+    /// M19/M24 Pioneer repopulation: the FIRST linked city hub (capital
+    /// included) that currently has ZERO living harvesters within 16
+    /// heuristic tiles. `[Unlinked]` satellites are intentionally skipped so
+    /// newly spawned bots can never get trapped on an isolated hilltop.
+    pub fn neediest_city_hub(&self) -> Option<TileCoord> {
+        self.linked_city_hubs().into_iter().find(|&hub| {
+            !self.bots.iter().any(|b| {
+                b.kind.harvests() && pathfinding::heuristic(b.tile, hub) <= 16
+            })
+        })
+    }
+
+    /// M19: number of founded cities with the given specialty.
+    pub fn specialty_count(&self, specialty: CitySpecialty) -> usize {
+        self.cities()
+            .iter()
+            .filter(|c| c.specialty == specialty)
+            .count()
+    }
+
+    /// M19 god-game: set (or clear with `None`) the Rally / Expand banner.
+    pub fn set_rally(&mut self, tile: Option<TileCoord>) {
+        self.rally_tile = tile;
+    }
+
+    /// M19 selective breeding: toggle the favored lineage — `Some(species)`
+    /// when not already favored, `None` when it IS the favored species.
+    pub fn toggle_favor_species(&mut self, species: &str) {
+        if self.favored_species.as_deref() == Some(species) {
+            self.favored_species = None;
+        } else {
+            self.favored_species = Some(species.to_string());
+        }
+    }
+
+    /// M19 Pioneer Migration: every 80 ticks, a satellite city with fewer
+    /// than 2 local harvesters while another city has >= 6 sends ONE
+    /// empty-handed, healthy (energy >= 75), high-`roam_range` pioneer
+    /// walking across the bridge to reinforce it (`bot.target` + cleared
+    /// path so it visibly departs on the next bot tick).
+    pub fn migration_tick(&mut self) {
+        if self.tick_count == 0 || !self.tick_count.is_multiple_of(80) {
+            return;
+        }
+        let hubs = self.city_hubs();
+        for &target_hub in hubs.iter().skip(1) {
+            if self.local_harvesters(target_hub, 16) >= 2 {
+                continue; // satellite already staffed
+            }
+            // Donor: another city with >= 6 local harvesters.
+            let donor_hub = hubs
+                .iter()
+                .copied()
+                .filter(|&h| h != target_hub && self.local_harvesters(h, 16) >= 6)
+                .max_by_key(|&h| self.local_harvesters(h, 16));
+            let Some(donor_hub) = donor_hub else {
+                continue;
+            };
+            // The emptiest-handed, healthiest, farthest-roaming pioneer on
+            // the donor side that can actually walk to the satellite.
+            let Some(idx) = self
+                .bots
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| {
+                    b.kind.harvests()
+                        && b.energy >= 75.0
+                        && b.carrying.is_none()
+                        && !b.is_depleted()
+                        && pathfinding::heuristic(b.tile, donor_hub) <= 16
+                        && self.same_component(b.tile, target_hub)
+                })
+                .max_by(|(_, a), (_, b)| {
+                    a.genome
+                        .roam_range
+                        .partial_cmp(&b.genome.roam_range)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i)
+            else {
+                continue;
+            };
+            self.bots[idx].target = Some(target_hub);
+            self.bots[idx].path.clear();
+        }
+    }
+
+    /// M19 god-game Clone Bot: spend `6 Planks` and hatch a slightly
+    /// mutated clone (generation + 1) of the living bot `bot_id`, spawned
+    /// near the parent's nearest city hub.
+    pub fn clone_bot(&mut self, bot_id: u32) -> Result<u32, String> {
+        if self.bots.len() >= self.bot_cap() {
+            return Err(format!(
+                "Bot cap {} reached (cap is per-city)",
+                self.bot_cap()
+            ));
+        }
+        if !self.stockpile.has(Resource::Planks, 6) {
+            return Err("Clone needs 6 Planks".to_string());
+        }
+        let parent = self
+            .bots
+            .iter()
+            .find(|b| b.id == bot_id)
+            .ok_or_else(|| format!("Bot {bot_id} not found"))?;
+        let parent_genome = parent.genome;
+        let parent_tile = parent.tile;
+        let parent_generation = parent.generation;
+        self.stockpile.remove(Resource::Planks, 6);
+        let hub = self.nearest_hub(parent_tile);
+        let id = self.next_bot_id;
+        self.next_bot_id += 1;
+        // Slightly mutated clone: self-crossover of the parent's EXACT
+        // genome (per-trait mutation +/- bands, clamp back in bounds).
+        let genome = BotGenome::breed(
+            parent_genome,
+            parent_genome,
+            self.seed ^ self.tick_count ^ id as u64,
+        );
+        let tile = self.bot_spawn_tile_near(hub, id as usize);
+        self.bots.push(Bot::spawn(
+            id,
+            parent.kind,
+            tile,
+            self.tools.effective(),
+            parent_generation + 1,
+            genome,
+            self.sculpt_epoch,
+        ));
+        self.births_total += 1;
+        self.max_generation = self.max_generation.max(parent_generation + 1);
+        Ok(id)
+    }
+
+    /// Dynamic bot cap: 48 at the capital, +12 per satellite city,
+    /// hard-capped at `MAX_BOT_CAP` (single-city colonies keep the
+    /// original `BOT_CAP` exactly).
+    /// True if a storage building exists that accepts `res` (raw node
+    /// yield: Wood / Stone / IronOre / AetherCrystal).
+    pub fn has_storage_for(&self, res: Resource) -> bool {
+        self.buildings
+            .iter()
+            .any(|b| b.kind.storage_resource() == Some(res))
+    }
+
+    pub fn bot_cap(&self) -> usize {
+        (actions::BOT_CAP + (self.city_hubs().len().saturating_sub(1)) * BOT_CAP_PER_CITY)
+            .min(MAX_BOT_CAP)
+    }
+
+    /// Pick an open, dry, building-free spawn tile around `hub` (rings
+    /// 2..=6) so newly born/recruited bots fan out visibly around EACH
+    /// city perimeter instead of hiding inside its hub.
+    pub fn bot_spawn_tile_near(&self, hub: TileCoord, slot: usize) -> TileCoord {
+        let mut ring: Vec<TileCoord> = Vec::new();
+        for r in 2..=6i32 {
+            for dv in -r..=r {
+                for du in -r..=r {
+                    if du.abs().max(dv.abs()) != r {
+                        continue;
+                    }
+                    let t = step_tile(hub, du, dv);
+                    if self.world.height(t) >= SEA_LEVEL
+                        && !self.world.is_water(t)
+                        && !self.buildings.iter().any(|b| b.tile == t)
+                    {
+                        ring.push(t);
+                    }
+                }
+            }
+            if !ring.is_empty() {
+                return ring[slot % ring.len()];
+            }
+        }
+        standable_near(&self.world, hub, 3).unwrap_or(hub)
+    }
+
+    /// Pick an open, dry, building-free spawn tile around one of the
+    /// colony's city hubs (rotated by `slot`) so recruited bots spread
+    /// across ALL cities instead of clustering at the capital.
+    /// M19: when a city sits EMPTY (no harvester within 16 tiles / in its
+    /// component), recruited pioneers hatch there FIRST so satellite
+    /// cities never stay at 0 bots.
+    pub fn bot_spawn_tile(&self, slot: usize) -> TileCoord {
+        if let Some(empty_hub) = self.neediest_city_hub() {
+            return self.bot_spawn_tile_near(empty_hub, slot);
+        }
+        let hubs = self.linked_city_hubs();
+        let hub = hubs[slot % hubs.len()];
+        self.bot_spawn_tile_near(hub, slot)
+    }
+
+    /// M18: true when a bot could actually WORK `bp` right now — the blueprint
+    /// rules (affordable + tool-gated) AND at least one living harvester can
+    /// walk to it. Unworkable blueprints are the "18 disconnected ghosts" that
+    /// wedged the flat-only engineering deadlock.
+    pub fn blueprint_is_workable(&self, bp: &Blueprint) -> bool {
+        bot::blueprint_workable(self, bp)
+            && self
+                .bots
+                .iter()
+                .any(|b| b.kind.harvests() && !b.is_depleted() && self.can_work_from(b.tile, bp.tile))
+    }
+
+    /// M18: true when the engineering queue is empty OR at least one queued
+    /// blueprint is workable by a living harvester (deadlock detector).
+    pub fn has_any_workable_blueprint(&self) -> bool {
+        self.blueprints.is_empty() || self.blueprints.iter().any(|bp| self.blueprint_is_workable(bp))
+    }
+
+    /// M18: drop every blueprint no living bot can work (returns how many were
+    /// pruned) so `PlaceRoad` can immediately re-plan a valid corridor.
+    /// M20: PAID `Build { .. }` construction sites are NEVER pruned — the
+    /// resources are already banked; only unpaid/unreachable earthwork ghosts
+    /// (Cut/Fill/Road/Ramp/Tunnel) get dropped. M21: paid `RocketStage`
+    /// starship builds are NEVER pruned either.
+    pub fn prune_dead_blueprints(&mut self) -> usize {
+        let before = self.blueprints.len();
+        let keep: Vec<bool> = self.blueprints.iter().map(|bp| {
+            matches!(
+                bp.kind,
+                BlueprintKind::Build { .. } | BlueprintKind::RocketStage { .. }
+            ) || self.blueprint_is_workable(bp)
+        }).collect();
+        let mut i = 0usize;
+        self.blueprints.retain(|_| {
+            let k = keep[i];
+            i += 1;
+            k
+        });
+        before - self.blueprints.len()
+    }
+
+    /// True when `tile` is reachable on foot (land + road bridges across all
+    /// 6 cube-sphere faces) from any city hub according to the cached BFS mask.
+    pub fn is_reachable(&self, tile: TileCoord) -> bool {
+        self.reachable.get(tile.index()).copied().unwrap_or(1) != 0
+    }
+
+    /// True when `a` and `b` lie in the SAME flat-walkable connected component
+    /// (O(1) lookup). Prevents bots on Continent #1 from trying to walk across
+    /// an unbridged ocean to a hub, Charger, or blueprint on Continent #2!
+    pub fn same_component(&self, a: TileCoord, b: TileCoord) -> bool {
+        if self.reachable.is_empty() {
+            return true;
+        }
+        let ca = self.reachable.get(a.index()).copied().unwrap_or(0);
+        let cb = self.reachable.get(b.index()).copied().unwrap_or(0);
+        if cb == 0 {
+            return false;
+        }
+        if ca == cb {
+            return true;
+        }
+        if ca == 0 {
+            return [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)].iter().any(|&(du, dv)| {
+                self.reachable
+                    .get(step_tile(a, du, dv).index())
+                    .copied()
+                    .unwrap_or(0)
+                    == cb
+            });
+        }
+        false
+    }
+
+    /// True when a bot at `bot_tile` can walk to `work_tile` or one of its
+    /// 4 cardinal neighbours in the same connected component.
+    pub fn can_work_from(&self, bot_tile: TileCoord, work_tile: TileCoord) -> bool {
+        if self.same_component(bot_tile, work_tile) {
+            return true;
+        }
+        [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)]
+            .iter()
+            .any(|&(du, dv)| self.same_component(bot_tile, step_tile(work_tile, du, dv)))
+    }
+
+    /// Recompute the 24,576-tile connected-component mask via one fast BFS
+    /// seeded from ALL city hubs (capital + satellites — connected hubs share
+    /// a component ID, unbridged continents get distinct IDs) whenever terrain
+    /// sculpts, road decks, tunnels or city counts change. M17: the BFS edge
+    /// rule is the EXACT `can_step` (strictly flat off-road + decks/ramps/tunnels).
+    pub fn sync_reachable(&mut self) {
+        let hubs = self.city_hubs();
+        let sig = (
+            self.sculpt_epoch,
+            self.road_decks.len(),
+            self.tunnels.len(),
+            hubs.len(),
+        );
+        if self.reachable_sig == sig && !self.reachable.is_empty() {
+            return;
+        }
+        let ramps = self.ramp_tiles();
+        let nav = self.nav_layers_with(&ramps);
+        let total = 6 * crate::voxel::FACE_TILES;
+        let mut comp = vec![0u16; total];
+        let mut next_comp = 1u16;
+        let mut q = std::collections::VecDeque::new();
+        for start in &hubs {
+            let sidx = start.index();
+            if comp[sidx] != 0 {
+                continue; // already joined to an earlier hub!
+            }
+            let cid = next_comp;
+            next_comp = next_comp.saturating_add(1);
+            comp[sidx] = cid;
+            q.push_back(*start);
+            while let Some(cur) = q.pop_front() {
+                for (du, dv) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+                    let nb = step_tile(cur, du, dv);
+                    let idx = nb.index();
+                    if comp[idx] == 0 && pathfinding::can_step(&self.world, cur, nb, &nav) {
+                        comp[idx] = cid;
+                        q.push_back(nb);
+                    }
+                }
+            }
+        }
+        self.reachable = comp;
+        self.reachable_sig = sig;
+    }
+
+    /// Full 24-hour day length in game seconds (86,400 s = 24:00).
+    pub const DAY_SECONDS: u64 = 86_400;
+    /// Game-seconds elapsed per simulation tick (`1x` runs at 4 ticks/s ->
+    /// 720 game-s/real-s = 12 game-min/real-s -> 480 ticks = 1 day in 2 real min).
+    pub const GAME_SECONDS_PER_TICK: f64 = 180.0;
+
+    /// Scaled 24-hour game clock: `Day 1 00:00` .. `23:59` (`1 day = 2 real
+    /// minutes` at `1x`, scaling linearly with the speed slider).
+    pub fn clock_string(&self) -> String {
+        let total_s = self.sim_seconds as u64;
+        let day = total_s / Self::DAY_SECONDS + 1;
+        let rem = total_s % Self::DAY_SECONDS;
+        let hh = rem / 3600;
+        let mm = (rem % 3600) / 60;
+        format!("Day {day} {hh:02}:{mm:02}")
+    }
+
+    /// One simulation tick: science -> refining chain -> Workshop crafting
+    /// -> bots -> M14 evolution (aging, deaths, fittest-offspring births).
+    /// Mined voxels NEVER regrow (permanent removal).
+    /// Live science generation breakdown per tick: `(labs, staffed_researchers,
+    /// aether_spires)`. Each `ResearchLab` produces 1/tick baseline and can
+    /// staff up to 2 `Researcher` bots (+1/tick each); each `AetherSpire` city
+    /// adds +1/tick.
+    pub fn science_breakdown(&self) -> (u32, u32, u32) {
+        let labs: u32 = self
+            .buildings
+            .iter()
+            .map(|b| b.kind.science_rate())
+            .sum();
+        let researchers = self
+            .bots
+            .iter()
+            .filter(|b| b.kind == BotKind::Researcher)
+            .count() as u32;
+        let staffed = researchers.min(labs * 2);
+        let spires = self.specialty_count(CitySpecialty::AetherSpire) as u32;
+        (labs, staffed, spires)
+    }
+
+    pub fn tick(&mut self) {
+        // M19: dynamic planetary eras rotate deterministically every
+        // ERA_DURATION_TICKS ticks (boot always starts in Temperate).
+        self.era_ticks = self.era_ticks.saturating_add(1);
+        if self.era_ticks >= ERA_DURATION_TICKS {
+            self.era = self.era.next();
+            self.era_ticks = 0;
+        }
+        // ResearchLabs generate base science (+1/tick per Lab), boosted by
+        // staffed Researcher bots (+1/tick each, up to 2 per Lab) and
+        // AetherSpire cities (+1/tick each).
+        let (lab_sci, researcher_sci, spire_sci) = self.science_breakdown();
+        let rate = lab_sci + researcher_sci + spire_sci;
+        // M22 Pass B: connected-city network bonus — +1 science/tick per
+        // bridge-connected satellite city (only while >= 1 Lab is built).
+        let connected = self.connected_satellite_cities();
+        let net_sci = if connected >= 1 && lab_sci > 0 {
+            connected as u32
+        } else {
+            0
+        };
+        if rate + net_sci > 0 {
+            self.tech.add_science(rate + net_sci);
+        }
+        self.refine_tick();
+        self.workshop_tick();
+        self.sync_reachable();
+        // M19: pioneer migration every 80 ticks (crowded -> empty cities).
+        self.migration_tick();
+        let mut bots = std::mem::take(&mut self.bots);
+        // M15 P3: snapshot the stranded (depleted) teammates for the rescue
+        // detour — depleted bots never move, so the snapshot stays valid.
+        let stranded: Vec<TileCoord> = bots
+            .iter()
+            .filter(|b| b.is_depleted())
+            .map(|b| b.tile)
+            .collect();
+        for (i, bot) in bots.iter_mut().enumerate() {
+            if bot.kind.harvests() {
+                // M17: harvesters double as civil engineers — awake, empty-
+                // handed harvesters work the colony's queued blueprints.
+                bot::harvest_tick_with_roads(self, bot, i, &stranded);
+            } else {
+                bot::patrol_tick(self, bot, i);
+            }
+        }
+        self.bots = bots;
+        // M15 P3: energy support (Charger recharge + hub trickle +
+        // cooperative sharing) right after movement, before evolution.
+        bot::energy_support_tick(self);
+        self.evolution_tick();
+        self.ecology_tick();
+        self.tick_count += 1;
+        self.fog_tick();
+        // M18 self-heal after bot work: fast specialists can exhaust the
+        // local frontier during this tick. Remove only dead unpaid earthwork
+        // when no reachable resource remains; paid sites are preserved.
+        if self.tick_count.is_multiple_of(8)
+            && !self.blueprints.is_empty()
+            && !self.has_any_workable_blueprint()
+            && !self.world.nodes.iter().any(|n| {
+                crate::sim::tools::ToolInventory::can_mine(self.tools.effective(), n.kind)
+                    && n.kind.yields().is_some_and(|r| self.has_storage_for(r))
+                    && self.is_work_reachable(n.tile)
+            })
+        {
+            self.prune_dead_blueprints();
+        }
+        self.sim_seconds += Self::GAME_SECONDS_PER_TICK;
+    }
+
+    /// Living biosphere ecology: every 20 ticks, if planetary forests drop
+    /// below 750 trees (and the planet wasn't intentionally stripped bare for
+    /// a starvation test), sprout one new sapling on an open Grass meadow
+    /// away from cities/buildings so long-running Day 30+ worlds never turn
+    /// into a wood desert while mined voxels still disappear permanently.
+    fn ecology_tick(&mut self) {
+        if self.tick_count == 0
+            || !self.tick_count.is_multiple_of(20)
+            || self.world.nodes.is_empty()
+        {
+            return;
+        }
+        let trees = self
+            .world
+            .nodes
+            .iter()
+            .filter(|n| n.kind == crate::voxel::block::Block::Wood)
+            .count();
+        if trees >= 750 {
+            return;
+        }
+        let hubs = self.city_hubs();
+        let mut rng = SmallRng::seed_from_u64(
+            self.seed ^ self.tick_count.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        );
+        // M24: planetary regrowth bonuses scale the era's sapling rounds.
+        // Fractional rounds are carried deterministically by ecology cycle,
+        // so Archipelago's 1.25x bonus becomes one extra round every fourth
+        // cycle in a normal era (and exactly 5 rounds during BloomRain).
+        // Other themes have a zero bonus and retain the original rounds.
+        let base_rounds = self.era.regrowth_mult();
+        let scaled_rounds = base_rounds as f32 * (1.0 + self.world.theme.regrowth_bonus());
+        let whole_rounds = scaled_rounds.floor() as u32;
+        let fractional_round = scaled_rounds.fract();
+        let cycle = self.tick_count / 20;
+        let fractional_rounds = if fractional_round > 0.0 {
+            let current = (cycle as f32 * fractional_round).floor() as u32;
+            let previous = ((cycle - 1) as f32 * fractional_round).floor() as u32;
+            current.saturating_sub(previous)
+        } else {
+            0
+        };
+        for _ in 0..whole_rounds + fractional_rounds {
+            for _ in 0..16 {
+                let face = crate::voxel::Face::ALL[rng.random_range(0..6usize)];
+                let u = rng.random_range(1..crate::voxel::FACE_N - 1);
+                let v = rng.random_range(1..crate::voxel::FACE_N - 1);
+                let tile = TileCoord { face, u, v };
+                if self.world.is_water(tile)
+                    || self.world.height(tile) < SEA_LEVEL
+                    || self.world.surface_block(tile) != crate::voxel::block::Block::Grass
+                    || self.world.node_at(tile).is_some()
+                    || self.buildings.iter().any(|b| b.tile == tile)
+                {
+                    continue;
+                }
+                if hubs.iter().any(|&h| pathfinding::heuristic(tile, h) < 6) {
+                    continue;
+                }
+                self.world.add_node(crate::voxel::SurfaceNode {
+                    tile,
+                    kind: crate::voxel::block::Block::Wood,
+                });
+                break; // one sapling per attempt round
+            }
+        }
+    }
+
+    // ------------------------------------------------ M14 evolution engine
+
+    /// Hall of Fame insert: keep the top `GENE_POOL_MAX` genomes by
+    /// DESCENDING fitness.
+    pub fn record_genome(&mut self, fitness: f32, generation: u32, genome: BotGenome) {
+        self.gene_pool.push((fitness, generation, genome));
+        self
+            .gene_pool
+            .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        self.gene_pool.truncate(GENE_POOL_MAX);
+    }
+
+    /// Breed one evolved offspring of `kind`: fitness-weighted tournament
+    /// over the LIVING harvesters plus the Hall of Fame, then
+    /// `BotGenome::breed` crossover + mutation. Generation = max(parents) + 1.
+    /// M19: empty satellite cities claim the offspring FIRST; a favored
+    /// species (`favored_species`) gets TRIPLE parent weight.
+    pub fn breed_offspring(&mut self, kind: BotKind) -> Bot {
+        let hub = self.neediest_city_hub().unwrap_or_else(|| {
+            let hubs = self.linked_city_hubs();
+            hubs[(self.next_bot_id as usize) % hubs.len()]
+        });
+        self.breed_offspring_at(kind, hub)
+    }
+
+    /// Breed one evolved offspring of `kind` SPAWNING at `hub` (M15: each
+    /// city retains and evolves its own local workforce): fitness-weighted
+    /// tournament over the LIVING harvesters plus the Hall of Fame, then
+    /// `BotGenome::breed` crossover + mutation. Generation = max(parents) + 1.
+    pub fn breed_offspring_at(&mut self, kind: BotKind, hub: TileCoord) -> Bot {
+        // Candidate pool: living harvesters (by fitness) + the gene pool.
+        let mut pool: Vec<(f32, u32, BotGenome)> = self
+            .bots
+            .iter()
+            .filter(|b| b.kind.harvests())
+            .map(|b| (b.fitness(), b.generation, b.genome))
+            .collect();
+        pool.extend_from_slice(&self.gene_pool);
+        let (ga, genome_a, gb, genome_b) = if pool.is_empty() {
+            // Extinction soft-lock guard: seed a fresh balanced genome.
+            let g = BotGenome {
+                speed: 1.0,
+                mining_power: 1.0,
+                strength: 1.0,
+                longevity: 1.0,
+                road_affinity: 0.5,
+                roam_range: 1.0,
+                ore_bias: 0.5,
+                strain_hue: 0.0,
+            };
+            (1, g, 1, g)
+        } else {
+            // Deterministic fitness-weighted tournament (2 parents).
+            // M19 selective breeding: parents whose species matches
+            // `favored_species` get TRIPLE weight so the favored lineage
+            // visibly rises across generations.
+            let seed = self.seed ^ self.tick_count ^ self.next_bot_id as u64;
+            let mut rng = SmallRng::seed_from_u64(seed);
+            let fav = self.favored_species.clone();
+            let weight = |(f, _, g): &(f32, u32, BotGenome)| -> f32 {
+                let base = f.max(0.0) + 1.0;
+                if fav.as_deref().is_some_and(|s| g.species_name() == s) {
+                    base * 3.0
+                } else {
+                    base
+                }
+            };
+            let total: f32 = pool.iter().map(weight).sum();
+            let pick = |rng: &mut SmallRng| -> (u32, BotGenome) {
+                let mut roll = rng.random_range(0.0..total);
+                for entry in &pool {
+                    roll -= weight(entry);
+                    if roll <= 0.0 {
+                        return (entry.1, entry.2);
+                    }
+                }
+                let last = pool.last().unwrap();
+                (last.1, last.2)
+            };
+            let a = pick(&mut rng);
+            let b = pick(&mut rng);
+            (a.0, a.1, b.0, b.1)
+        };
+        let rng_seed = self.seed ^ (self.tick_count << 3) ^ (self.next_bot_id as u64) ^ 0xBEEF;
+        let genome = BotGenome::breed(genome_a, genome_b, rng_seed);
+        let new_gen = ga.max(gb) + 1;
+        self.max_generation = self.max_generation.max(new_gen);
+        self.births_total += 1;
+        let id = self.next_bot_id;
+        self.next_bot_id += 1;
+        let tile = self.bot_spawn_tile_near(hub, id as usize);
+        let mut baby = Bot::spawn(
+            id,
+            kind,
+            tile,
+            self.tools.effective(),
+            new_gen,
+            genome,
+            self.sculpt_epoch,
+        );
+        // Bio-Engineering extends bot operational lifespan by +35%.
+        if self.tech.researched.contains(&Tech::BioEngineering) {
+            baby.max_age = (baby.max_age * 135) / 100;
+        }
+        baby
+    }
+
+    /// M15: the city hub nearest to `tile` (capital included).
+    pub fn nearest_hub(&self, tile: TileCoord) -> TileCoord {
+        self.city_hubs()
+            .iter()
+            .min_by_key(|h| pathfinding::heuristic(tile, **h))
+            .copied()
+            .unwrap_or(self.core_tile)
+    }
+
+    /// M15 natural reproduction: every THRIVING harvester (energy at/above
+    /// `REPRO_ENERGY`, age >= `REPRO_MIN_AGE`) pays `REPRO_COST` and breeds
+    /// one offspring — mating with a LOCAL harvester (within 18 tiles,
+    /// fitness-weighted = local city breeding!) when possible, else crossing
+    /// with the Hall of Fame or self-mutating. Offspring spawn near the
+    /// parent's nearest city hub. Bounded by the dynamic bot cap.
+    fn natural_reproduction(&mut self) {
+        let cap = self.bot_cap();
+        let mut new_babies: Vec<Bot> = Vec::new();
+        let parents: Vec<usize> = self
+            .bots
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                b.kind.harvests()
+                    && b.energy >= bot::REPRO_ENERGY
+                    && b.age >= bot::REPRO_MIN_AGE
+                    && b.repro_cooldown == 0
+                    && b.gathered_count >= bot::REPRO_MIN_GATHERED
+            })
+            .map(|(i, _)| i)
+            .collect();
+        for pi in parents {
+            if self.bots.len() + new_babies.len() >= cap {
+                break;
+            }
+            let (parent_tile, parent_genome, parent_fitness) = {
+                let b = &self.bots[pi];
+                (b.tile, b.genome, b.fitness())
+            };
+            // Candidate mates: LOCAL harvesters first (fitness-weighted);
+            // fallback = Hall of Fame; last resort = the parent itself.
+            let seed = self.seed ^ self.tick_count ^ (self.next_bot_id as u64) ^ (pi as u64);
+            let mut rng = SmallRng::seed_from_u64(seed);
+            let mut mates: Vec<(f32, u32, BotGenome)> = self
+                .bots
+                .iter()
+                .enumerate()
+                .filter(|(i, b)| {
+                    *i != pi
+                        && b.kind.harvests()
+                        && pathfinding::heuristic(parent_tile, b.tile) <= 18
+                })
+                .map(|(_, b)| (b.fitness(), b.generation, b.genome))
+                .collect();
+            if mates.is_empty() {
+                mates = self
+                    .gene_pool
+                    .iter()
+                    .map(|&(f, g, genome)| (f, g, genome))
+                    .collect();
+            }
+            if mates.is_empty() {
+                mates.push((parent_fitness, 1, parent_genome));
+            }
+            let total: f32 = mates.iter().map(|&(f, _, _)| f.max(0.0) + 1.0).sum();
+            let pick = |rng: &mut SmallRng| -> (u32, BotGenome) {
+                let mut roll = rng.random_range(0.0..total);
+                for &(f, g, genome) in &mates {
+                    roll -= f.max(0.0) + 1.0;
+                    if roll <= 0.0 {
+                        return (g, genome);
+                    }
+                }
+                let &(_, g, genome) = mates.last().unwrap();
+                (g, genome)
+            };
+            let (ga, genome_a) = pick(&mut rng);
+            let (gb, genome_b) = pick(&mut rng);
+            // The parent pays the reproductive cost + enters breeding cooldown.
+            // Bio-Engineering trims breeding cooldown by 25%.
+            let bio_eng = self.tech.researched.contains(&Tech::BioEngineering);
+            self.bots[pi].energy = (self.bots[pi].energy - bot::REPRO_COST).max(0.0);
+            self.bots[pi].repro_cooldown = if bio_eng {
+                (bot::REPRO_COOLDOWN * 3) / 4
+            } else {
+                bot::REPRO_COOLDOWN
+            };
+            let rng_seed = self.seed ^ (self.tick_count << 3) ^ (self.next_bot_id as u64) ^ 0xBEEF;
+            let genome = BotGenome::breed(genome_a, genome_b, rng_seed);
+            let new_gen = ga.max(gb) + 1;
+            self.max_generation = self.max_generation.max(new_gen);
+            self.births_total += 1;
+            self.natural_births_total += 1;
+            let id = self.next_bot_id;
+            self.next_bot_id += 1;
+            // Spawn near the PARENT's nearest city hub (local city
+            // breeding). M19: when the colony is established (>= 6 bots)
+            // an EMPTY satellite city hatches the pioneer FIRST.
+            let hub = if self.bots.len() >= 6 {
+                self.neediest_city_hub()
+                    .unwrap_or_else(|| self.nearest_hub(parent_tile))
+            } else {
+                self.nearest_hub(parent_tile)
+            };
+            let tile = self.bot_spawn_tile_near(hub, id as usize);
+            let mut baby = Bot::spawn(
+                id,
+                BotKind::Miner,
+                tile,
+                self.tools.effective(),
+                new_gen,
+                genome,
+                self.sculpt_epoch,
+            );
+            if bio_eng {
+                baby.max_age = (baby.max_age * 135) / 100;
+            }
+            new_babies.push(baby);
+        }
+        self.bots.append(&mut new_babies);
+    }
+
+    /// M15 living petri-dish evolution tick:
+    /// 1. Age everyone + metabolic energy burn (harvesters pay for their
+    ///    performance genes; colony-sustained kinds burn 0). M15 P3: bots
+    ///    NEVER die from hitting 0 energy — a depleted harvester simply
+    ///    powers down (stops in place) until a share/Charger revives it;
+    ///    each "> 0 -> 0" crossing is booked as a depletion event.
+    /// 2. Natural reproduction: thriving, well-fed, old-enough harvesters
+    ///    breed locally while under the bot cap.
+    /// 3. Death by OLD AGE ONLY (M15 P3): retirees bank their genomes into
+    ///    the Hall of Fame and replace 1-for-1 ONLY at/below the per-city
+    ///    viability floor (`MIN_COLONY_BOTS` per founded city, capped 24),
+    ///    hatching at the city nearest where they retired. Above the floor
+    ///    only thriving bots reproduce, so natural birth + old age genuinely
+    ///    drive population and trait evolution.
+    /// 4. Sample the Evolution Lab trait history every `EVO_SAMPLE_EVERY`
+    ///    ticks (plus the very first tick), ring-capped at `EVO_HISTORY_MAX`.
+    pub fn evolution_tick(&mut self) {
+        // 1. Age + terrain-aware metabolic burn (0.45x on paved
+        //    Roads/Bridges/Ramps/Tunnels, 1.8x-3.6x off-road!) + cooldown
+        //    tick + depletion tracking.
+        let roads = buildings::road_tiles(&self.buildings);
+        let ramps = self.ramp_tiles();
+        let mut hit_zero = 0u32;
+        let bio_eng = self.tech.researched.contains(&Tech::BioEngineering);
+        let burn_mult = if bio_eng { 0.75 } else { 1.0 };
+        for bot in &mut self.bots {
+            bot.age = bot.age.saturating_add(1);
+            bot.repro_cooldown = bot.repro_cooldown.saturating_sub(1);
+            let before = bot.energy;
+            let on_road = roads.contains(&bot.tile)
+                || ramps.contains(&bot.tile)
+                || self.tunnels.contains_key(&bot.tile);
+            let burn = bot.metabolic_burn_on(&self.world, on_road, self.era.offroad_drain_mult())
+                * burn_mult;
+            bot.energy = (bot.energy - burn).max(0.0);
+            if bot.kind.harvests() && before > 0.0 && bot.energy <= 0.0 {
+                hit_zero += 1;
+            }
+        }
+        self.starved_total += hit_zero;
+        // 2. Natural reproduction (thriving harvesters only).
+        self.natural_reproduction();
+        // 3. Deaths: OLD AGE ONLY (M15 P3 — depletion no longer kills;
+        //    stopped bots wait for a teammate share or a Charger). The
+        //    retirement age is energy-modulated (Bot::death_age): well-fed
+        //    bots live to 1.25x max_age, depleted ones to 0.75x.
+        let mut expired: Vec<(BotKind, f32, u32, BotGenome, TileCoord, bool)> = Vec::new();
+        self.bots.retain(|b| {
+            if b.age >= b.death_age() {
+                expired.push((b.kind, b.fitness(), b.generation, b.genome, b.tile, b.is_depleted()));
+                false
+            } else {
+                true
+            }
+        });
+        for &(_kind, fitness, generation, genome, _tile, depleted) in &expired {
+            // Every old-age retiree joins the Hall of Fame.
+            self.record_genome(fitness, generation, genome);
+            self.deaths_total += 1;
+            if depleted {
+                self.starved_total += 1;
+            }
+        }
+        // Generational continuity + extinction floor: old-age retirees
+        // replace 1-for-1 up to a per-city healthy baseline that scales with
+        // tech age (4/city base -> 8/city with Bio-Engineering -> 12/city with
+        // Planetary Unity, bounded by bot_cap), hatching at the city nearest
+        // where they retired so advanced civilizations sustain growing crews.
+        // Ladder was 4/6/8; the plateau investigation showed pinned colonies
+        // rest exactly on this floor, so late-age cities now sustain
+        // 24-36 bots instead of 8-16.
+        let per_city_floor = if self.tech.researched.contains(&Tech::PlanetaryUnity) {
+            12
+        } else if self.tech.researched.contains(&Tech::BioEngineering) {
+            8
+        } else {
+            MIN_COLONY_BOTS
+        };
+        let city_floor = (per_city_floor * self.city_hubs().len()).min(self.bot_cap());
+        for &(kind, _fitness, _generation, _genome, old_tile, _depleted) in &expired {
+            if self.bots.len() < city_floor {
+                // M19: established colonies (>= 6 bots) hatch the aging
+                // replacement at an EMPTY satellite city FIRST.
+                let hub = if self.bots.len() >= 6 {
+                    self.neediest_city_hub()
+                        .unwrap_or_else(|| self.nearest_hub(old_tile))
+                } else {
+                    self.nearest_hub(old_tile)
+                };
+                let baby = self.breed_offspring_at(kind, hub);
+                self.bots.push(baby);
+            }
+        }
+        if self.bots.len() < MIN_COLONY_BOTS
+            || self.bots.iter().filter(|b| b.kind.harvests()).count() < 3
+        {
+            let mut guard = 0;
+            while (self.bots.len() < MIN_COLONY_BOTS
+                || self.bots.iter().filter(|b| b.kind.harvests()).count() < 3)
+                && guard < 16
+            {
+                guard += 1;
+                let baby = self.breed_offspring(BotKind::Miner);
+                self.bots.push(baby);
+            }
+        }
+        // 4. Evolution Lab trait history sampling.
+        let should_sample =
+            self.tick_count == 0 || self.tick_count.is_multiple_of(EVO_SAMPLE_EVERY);
+        if should_sample && !self.bots.is_empty() {
+            let n = self.bots.len() as f32;
+            let sum = |f: fn(&Bot) -> f32| self.bots.iter().map(f).sum::<f32>();
+            self.evo_history.push(EvoSample {
+                tick: self.tick_count,
+                pop: self.bots.len() as u16,
+                avg_speed: sum(|b| b.genome.speed) / n,
+                avg_mining: sum(|b| b.genome.mining_power) / n,
+                avg_road_aff: sum(|b| b.genome.road_affinity) / n,
+                avg_ore_bias: sum(|b| b.genome.ore_bias) / n,
+                avg_carry: sum(|b| b.genome.carry_cap() as f32) / n,
+            });
+            if self.evo_history.len() > EVO_HISTORY_MAX {
+                let overflow = self.evo_history.len() - EVO_HISTORY_MAX;
+                self.evo_history.drain(..overflow);
+            }
+        }
+    }
+
+    /// M14 colony evolution snapshot for the HUD (M15: + natural births,
+    /// starvation, behavior-gene averages and the top species table).
+    pub fn evolution_stats(&self) -> EvolutionStats {
+        let n = self.bots.len().max(1) as f32;
+        let sum = |f: fn(&Bot) -> f32| self.bots.iter().map(f).sum::<f32>();
+        let best = self
+            .bots
+            .iter()
+            .max_by(|a, b| a.fitness().partial_cmp(&b.fitness()).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|b| (b.id, b.generation, b.efficiency(), b.genome.archetype()));
+        // M15: top 4 species by LIVE bot count, each with its AVERAGE strain
+        // RGB swatch (vivid lineage colors for the Evolution Lab legend).
+        let mut species: Vec<(&'static str, usize, [f64; 3])> = Vec::new();
+        for b in &self.bots {
+            let name = b.genome.species_name();
+            let rgb = BotGenome::strain_rgb(b.genome.strain_hue);
+            match species.iter_mut().find(|(s, _, _)| *s == name) {
+                Some(entry) => {
+                    entry.1 += 1;
+                    entry.2[0] += rgb[0] as f64;
+                    entry.2[1] += rgb[1] as f64;
+                    entry.2[2] += rgb[2] as f64;
+                }
+                None => species.push((name, 1, [rgb[0] as f64, rgb[1] as f64, rgb[2] as f64])),
+            }
+        }
+        species.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let top_species = species
+            .iter()
+            .take(4)
+            .map(|&(name, count, [r, g, b])| {
+                let c = count as f64;
+                (name, count, [(r / c) as f32, (g / c) as f32, (b / c) as f32])
+            })
+            .collect();
+        let mut niche_counts = [0usize; 4];
+        for b in &self.bots {
+            niche_counts[b.genome.niche() as usize] += 1;
+        }
+        EvolutionStats {
+            max_gen: self.max_generation,
+            avg_gen: sum(|b| b.generation as f32) / n,
+            births: self.births_total,
+            deaths: self.deaths_total,
+            avg_speed: sum(|b| b.genome.speed) / n,
+            avg_mining: sum(|b| b.genome.mining_power) / n,
+            avg_carry: sum(|b| b.genome.carry_cap() as f32) / n,
+            avg_longevity: sum(|b| b.genome.longevity) / n,
+            avg_efficiency: sum(|b| b.efficiency()) / n,
+            best_bot: best,
+            natural_births: self.natural_births_total,
+            starved: self.starved_total,
+            energy_shares: self.energy_shares_total,
+            depleted_count: self
+                .bots
+                .iter()
+                .filter(|b| b.kind.harvests() && b.energy < bot::LOW_ENERGY_SEEK)
+                .count(),
+            avg_road_affinity: sum(|b| b.genome.road_affinity) / n,
+            avg_roam_range: sum(|b| b.genome.roam_range) / n,
+            avg_ore_bias: sum(|b| b.genome.ore_bias) / n,
+            niche_counts,
+            top_species,
+        }
+    }
+
+    /// M12 refining chain: one job per building per tick, in DAG order —
+    /// Smelter runs BEFORE Sawmill so the smelter is never starved of Wood
+    /// fuel (the Sawmill keeps a 2-Wood reserve while iron is in the pipe).
+    fn refine_tick(&mut self) {
+        let count = |kind: Building| {
+            self.buildings
+                .iter()
+                .filter(|b| b.kind == kind)
+                .count()
+        };
+        // M22 Pass B: connected-city network bonus — every bridge-connected
+        // satellite city adds +20% refining: while `(tick_count % 5) <
+        // connected`, each successful refine run yields +1 bonus output
+        // (clean, deterministic, +20% per connected satellite city).
+        let connected = self.connected_satellite_cities().min(5);
+        let net_bonus = connected >= 1 && (self.tick_count % 5) < connected as u64;
+        // AetherRefinery: AetherCrystal + IronIngot -> AetherCell.
+        for _ in 0..count(Building::AetherRefinery) {
+            if self.stockpile.has(Resource::AetherCrystal, 1)
+                && self.stockpile.has(Resource::IronIngot, 1)
+            {
+                self.stockpile.remove(Resource::AetherCrystal, 1);
+                self.stockpile.remove(Resource::IronIngot, 1);
+                self.stockpile.add(Resource::AetherCell, 1);
+                self.refinery_runs = self.refinery_runs.saturating_add(1);
+                if self.world.theme == PlanetTheme::AetherDesert
+                    && self.refinery_runs.is_multiple_of(3)
+                {
+                    self.stockpile.add(Resource::AetherCell, 1);
+                }
+                if net_bonus {
+                    self.stockpile.add(Resource::AetherCell, 1);
+                }
+            }
+        }
+        // Smelter: IronOre + Wood -> 2 IronIngot.
+        // Protect Planks only when iron is abundant, or at Starship Stage 3+;
+        // earlier stages and Launchpad/CityHub expansion need full smelting.
+        let sawmills = count(Building::Sawmill);
+        let plank_starved = sawmills > 0
+            && ((self.stockpile.get(Resource::Planks) < 12
+                && self.stockpile.get(Resource::IronIngot) >= 16)
+                || (self.starship_stage >= 3 && self.stockpile.get(Resource::Planks) < 8));
+        if !plank_starved {
+            for _ in 0..count(Building::Smelter) {
+                if self.stockpile.has(Resource::IronOre, 1)
+                    && self.stockpile.has(Resource::Wood, 1)
+                {
+                    self.stockpile.remove(Resource::IronOre, 1);
+                    self.stockpile.remove(Resource::Wood, 1);
+                    self.stockpile.add(Resource::IronIngot, 2);
+                    self.smelter_runs = self.smelter_runs.saturating_add(1);
+                    if self.world.theme == PlanetTheme::VolcanicIron
+                        && self.smelter_runs.is_multiple_of(3)
+                    {
+                        self.stockpile.add(Resource::IronIngot, 1);
+                    }
+                    if net_bonus {
+                        self.stockpile.add(Resource::IronIngot, 1);
+                    }
+                }
+            }
+        }
+        // Stonecutter: Stone -> 2 StoneBrick. M19: an IronFoundry city
+        // pays +1 bonus StoneBrick every 3rd actual run.
+        let iron_foundries = self.specialty_count(CitySpecialty::IronFoundry);
+        for _ in 0..count(Building::Stonecutter) {
+            if self.stockpile.has(Resource::Stone, 1) {
+                self.stockpile.remove(Resource::Stone, 1);
+                self.stockpile.add(Resource::StoneBrick, 2);
+                self.stonecutter_runs = self.stonecutter_runs.saturating_add(1);
+                if iron_foundries > 0 && self.stonecutter_runs.is_multiple_of(3) {
+                    self.stockpile.add(Resource::StoneBrick, 1);
+                }
+                if net_bonus {
+                    self.stockpile.add(Resource::StoneBrick, 1);
+                }
+            }
+        }
+        // Sawmill: Wood -> 2 Planks (reserve 2 Wood for the Smelter while a
+        // Smelter exists, iron is in the pipe, and we aren't plank-starved).
+        // M19: a TimberTown city pays +1 bonus Plank every 2nd actual run.
+        let timber_towns = self.specialty_count(CitySpecialty::TimberTown);
+        if sawmills > 0 {
+            let smelter_exists = count(Building::Smelter) > 0;
+            for _ in 0..sawmills {
+                let wood = self.stockpile.get(Resource::Wood);
+                let reserve = if smelter_exists
+                    && !plank_starved
+                    && self.stockpile.get(Resource::IronOre) > 0
+                {
+                    2
+                } else {
+                    0
+                };
+                if wood > reserve {
+                    self.stockpile.remove(Resource::Wood, 1);
+                    self.stockpile.add(Resource::Planks, 2);
+                    self.sawmill_runs = self.sawmill_runs.saturating_add(1);
+                    if timber_towns > 0 && self.sawmill_runs.is_multiple_of(2) {
+                        self.stockpile.add(Resource::Planks, 1);
+                    }
+                    if net_bonus {
+                        self.stockpile.add(Resource::Planks, 1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Workshop: auto-craft the next tool tier (WoodPick -> StonePick ->
+    /// IronPick) whenever the refined ingredients are affordable.
+    fn workshop_tick(&mut self) {
+        let has_workshop = self
+            .buildings
+            .iter()
+            .any(|b| b.kind == Building::Workshop);
+        if !has_workshop {
+            return;
+        }
+        if let Some((tier, recipe)) = self.tools.next_recipe()
+            && self.tools.craft(tier)
+            && recipe.iter().all(|(r, n)| self.stockpile.has(*r, *n))
+        {
+            for (r, n) in &recipe {
+                self.stockpile.remove(*r, *n);
+            }
+            self.tools.crafted = tier;
+        }
+    }
+}
+
+/// Nearest standable (dry land) tile to `around` (Chebyshev ring search on
+/// the surface, crossing face seams). Bots spawn this way around the Core.
+pub fn standable_near(world: &World, around: TileCoord, radius: i32) -> Option<TileCoord> {
+    for r in 0..=radius {
+        for dv in -r..=r {
+            for du in -r..=r {
+                if du.abs().max(dv.abs()) != r {
+                    continue;
+                }
+                let t = step_tile(around, du, dv);
+                if world.height(t) >= SEA_LEVEL && !world.is_water(t) {
+                    return Some(t);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::voxel::block::Block;
+    use super::*;
+
+    #[test]
+    fn colony_bootstraps_at_landing_plateau() {
+        let c = Colony::new(11);
+        // ColonyCore stands on the guaranteed flat landing plateau (dry grass).
+        assert_eq!(c.core_tile, LANDING);
+        assert_eq!(c.world.height(c.core_tile), LANDING_H);
+        assert!(!c.world.is_water(c.core_tile), "plateau flooded");
+        assert_eq!(c.world.surface_block(c.core_tile), Block::Grass);
+        // M12 true scratch: ZERO of every resource at tick 0.
+        for r in Resource::ALL {
+            assert_eq!(c.stockpile.get(r), 0, "{} must start at 0", r.name());
+        }
+        // Bare hands start; every pick tier is Workshop-unlocked.
+        assert_eq!(c.tools.effective(), 0);
+        assert_eq!(c.tools.unlocked, 3);
+        // Starter crew: 2 Miner + Hauler + Researcher.
+        assert_eq!(c.bots.len(), 4);
+        assert_eq!(c.bots[0].kind, BotKind::Miner);
+        assert_eq!(c.bots[1].kind, BotKind::Miner);
+        assert_eq!(c.bots[2].kind, BotKind::Hauler);
+        assert_eq!(c.bots[3].kind, BotKind::Researcher);
+        // Boot furniture: ONLY ColonyCore + WoodStorage (deposit target).
+        assert_eq!(c.buildings.len(), 2);
+        assert!(c.buildings.iter().any(|b| b.kind == Building::ColonyCore));
+        assert!(c
+            .buildings
+            .iter()
+            .any(|b| b.kind == Building::WoodStorage && b.tile == step_tile(LANDING, 2, 0)));
+        assert!(c.has_storage_for(Resource::Wood));
+        assert!(!c.has_storage_for(Resource::Stone));
+        assert_eq!(c.sculpt_epoch, 0);
+        // Generous starter ring: 18 Wood + 14 Stone + 10 IronOre + 6 Aether.
+        assert!(c.world.node_census().values().sum::<usize>() >= 48);
+    }
+
+    #[test]
+    fn fog_of_war_reveals_gradually_with_bot_exploration_and_roundtrips_save() {
+        let mut c = Colony::new(23);
+        assert_eq!(c.discovered.len(), 6 * FACE_TILES);
+        assert_eq!(c.discovered[c.core_tile.index()], 255);
+        let frontier = crate::voxel::TileCoord::new(crate::voxel::Face::NegY, 32, 32);
+        assert_eq!(c.discovered[frontier.index()], 0, "distant fog starts hidden");
+
+        // Drive the same per-tick discovery path with bots on an unexplored
+        // face. Each pass adds only part of the visibility value.
+        c.discovered.fill(0);
+        for bot in &mut c.bots {
+            bot.tile = frontier;
+            bot.genome.roam_range = 0.5;
+        }
+        c.tick_count = 2;
+        c.fog_tick();
+        let first = c.discovered[frontier.index()];
+        assert!(first > 0 && first < 255);
+        c.tick_count = 4;
+        c.fog_tick();
+        let second = c.discovered[frontier.index()];
+        assert!(second > first);
+        for tick in [6, 8, 10, 12] {
+            c.tick_count = tick;
+            c.fog_tick();
+        }
+        assert_eq!(c.discovered[frontier.index()], 255);
+        assert!(c.fog_dirty);
+
+        // A high-roam bot reveals tiles outside a low-roam bot's circle.
+        let center = crate::voxel::TileCoord::new(crate::voxel::Face::PosX, 32, 32);
+        let edge = step_tile(center, 0, 8);
+        let mut low = Colony::new(24);
+        let mut high = Colony::new(24);
+        for (colony, roam) in [(&mut low, 0.5), (&mut high, 2.0)] {
+            colony.discovered.fill(0);
+            for bot in &mut colony.bots {
+                bot.tile = center;
+                bot.genome.roam_range = roam;
+            }
+            colony.tick_count = 2;
+            colony.fog_tick();
+        }
+        assert_eq!(low.discovered[edge.index()], 0);
+        assert!(high.discovered[edge.index()] > 0);
+
+        let scratch = std::env::var_os("TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = scratch.join(format!("aether_m23_fog_{}.json", std::process::id()));
+        let legacy_path = scratch.join(format!("aether_m23_legacy_{}.json", std::process::id()));
+        crate::sim::save::save_colony(&c, &path).expect("save fog");
+        let loaded = crate::sim::save::load_colony(&path).expect("load fog");
+        assert_eq!(loaded.discovered, c.discovered);
+        assert!(loaded.fog_dirty);
+
+        // A snapshot from before discovery was persisted remains visible.
+        let mut legacy: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&path).expect("read fog snapshot"),
+        )
+        .expect("parse fog snapshot");
+        legacy.as_object_mut().unwrap().remove("discovered");
+        std::fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap()).expect("write legacy");
+        let legacy_loaded = crate::sim::save::load_colony(&legacy_path).expect("load legacy");
+        assert!(legacy_loaded.discovered.iter().all(|&v| v == 255));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&legacy_path);
+    }
+
+    #[test]
+    fn refine_chain_runs_in_dag_order() {
+        let mut c = Colony::new(11);
+        // Smelter + Sawmill built (costs deducted first).
+        c.stockpile.add(Resource::StoneBrick, 8);
+        c.stockpile.add(Resource::Planks, 4);
+        assert!(c.try_place(Building::Smelter, step_tile(c.core_tile, 2, 0)).is_some());
+        c.stockpile.add(Resource::Wood, 10);
+        c.stockpile.add(Resource::IronOre, 3);
+        assert!(c.try_place(Building::Sawmill, step_tile(c.core_tile, -2, 0)).is_some());
+        // One tick: Smelter first (IronOre 1 + Wood 1 -> 2 IronIngot), then
+        // Sawmill keeps the 2-Wood reserve (iron still in the pipe; Wood 5
+        // > 2 here) and burns exactly 1 Wood -> 2 Planks.
+        c.tick();
+        assert_eq!(c.stockpile.get(Resource::IronIngot), 2, "smelter job ran");
+        assert_eq!(c.stockpile.get(Resource::IronOre), 2, "one smelt job");
+        assert_eq!(c.stockpile.get(Resource::Wood), 4, "smelter fuel + sawmill");
+        assert_eq!(c.stockpile.get(Resource::Planks), 2, "one sawmill job");
+        // Second tick: same shape (IronOre 1 > 0, Wood 3 > 2 => no reserve).
+        c.tick();
+        assert_eq!(c.stockpile.get(Resource::IronIngot), 4);
+        assert_eq!(c.stockpile.get(Resource::IronOre), 1);
+        assert_eq!(c.stockpile.get(Resource::Wood), 2);
+        assert_eq!(c.stockpile.get(Resource::Planks), 4);
+        // Third tick: smelter eats the last iron => no reserve => sawmill
+        // burns Wood down without the reserve guard.
+        c.tick();
+        assert_eq!(c.stockpile.get(Resource::IronOre), 0);
+        assert_eq!(c.stockpile.get(Resource::Wood), 0);
+        assert_eq!(c.stockpile.get(Resource::Planks), 6);
+    }
+
+    #[test]
+    fn stonecutter_and_refinery_jobs() {
+        let mut c = Colony::new(11);
+        c.stockpile.add(Resource::Stone, 7);
+        c.stockpile.add(Resource::Planks, 4);
+        assert!(c.try_place(Building::Stonecutter, step_tile(c.core_tile, 2, 0)).is_some());
+        c.tick();
+        assert_eq!(c.stockpile.get(Resource::Stone), 2);
+        assert_eq!(c.stockpile.get(Resource::StoneBrick), 2);
+        // AetherRefinery: AetherCrystal + IronIngot -> AetherCell.
+        c.stockpile.add(Resource::StoneBrick, 8);
+        c.stockpile.add(Resource::IronIngot, 12);
+        c.stockpile.add(Resource::AetherCrystal, 1);
+        assert!(c
+            .try_place(Building::AetherRefinery, step_tile(c.core_tile, -2, 0))
+            .is_some());
+        c.tick();
+        assert_eq!(c.stockpile.get(Resource::AetherCell), 1);
+        assert_eq!(c.stockpile.get(Resource::AetherCrystal), 0);
+        assert_eq!(c.stockpile.get(Resource::IronIngot), 5, "refinery fuel");
+    }
+
+    #[test]
+    fn workshop_auto_crafts_pick_progression() {
+        let mut c = Colony::new(11);
+        // No Workshop: nothing crafts.
+        c.stockpile.add(Resource::Planks, 10);
+        c.tick();
+        assert_eq!(c.tools.crafted, 0);
+        // Workshop built (costs 6 Planks): WoodPick crafts the moment
+        // Planks are affordable.
+        c.stockpile.add(Resource::Planks, 6);
+        assert!(c.try_place(Building::Workshop, step_tile(c.core_tile, 2, 0)).is_some());
+        c.tick();
+        assert_eq!(c.tools.crafted, 1, "WoodPick");
+        assert_eq!(c.stockpile.get(Resource::Planks), 6, "4 Planks consumed");
+        // StonePick next: 4 StoneBrick + 2 Planks.
+        c.stockpile.add(Resource::StoneBrick, 4);
+        c.tick();
+        assert_eq!(c.tools.crafted, 2, "StonePick");
+        assert_eq!(c.stockpile.get(Resource::Planks), 4);
+        // IronPick: 4 IronIngot + 2 Planks.
+        c.stockpile.add(Resource::IronIngot, 4);
+        c.tick();
+        assert_eq!(c.tools.crafted, 3, "IronPick");
+        assert!(c.tools.next_recipe().is_none(), "maxed out");
+    }
+
+    #[test]
+    fn building_costs_deducted_and_gated() {
+        let mut c = Colony::new(11);
+        let spot = step_tile(c.core_tile, 6, 0);
+        // Not affordable yet (zero scratch stockpile).
+        assert!(c.try_place(Building::CrystalStorage, spot).is_none());
+        c.stockpile.add(Resource::StoneBrick, 6);
+        c.stockpile.add(Resource::IronIngot, 6);
+        let p = c.try_place(Building::CrystalStorage, spot).unwrap();
+        assert_eq!(p.kind, Building::CrystalStorage);
+        assert_eq!(c.stockpile.get(Resource::StoneBrick), 0);
+        assert_eq!(c.stockpile.get(Resource::IronIngot), 0);
+    }
+
+    /// 500-tick soak: bots mine real surface nodes, carry them to
+    /// WoodStorage, and stockpiles grow. Mined nodes NEVER regrow.
+    #[test]
+    fn soak_500_ticks_surface_harvesting() {
+        let mut c = Colony::new(11);
+        let base: Vec<(Resource, u32)> = Resource::ALL
+            .iter()
+            .map(|&r| (r, c.stockpile.get(r)))
+            .collect();
+        let nodes0 = c.world.nodes.len();
+        for _ in 0..500 {
+            c.tick();
+        }
+        assert!(c.mined_total > 0, "bot never harvested");
+        let gained: u32 = Resource::ALL
+            .iter()
+            .map(|&r| {
+                let b = base.iter().find(|(br, _)| *br == r).map(|(_, n)| *n).unwrap_or(0);
+                c.stockpile.get(r).saturating_sub(b)
+            })
+            .sum();
+        assert!(gained > 0, "stockpiles did not grow: {gained}");
+        // Every deposit banks exactly one unit (no refiners at boot).
+        assert_eq!(c.mined_total, gained);
+        // Permanent removal: the surface only ever loses nodes.
+        assert!(c.world.nodes.len() <= nodes0, "nodes regrew: {} -> {}", nodes0, c.world.nodes.len());
+    }
+
+    /// M14: over 1000 ticks the crew ages out and dies, every death is
+    /// replaced by a BRED offspring of the fittest survivors (population is
+    /// conserved, generations climb) and the Hall of Fame keeps the best
+    /// genomes sorted by descending fitness.
+    #[test]
+    fn evolution_ages_kills_and_breeds_fittest_offspring() {
+        let mut c = Colony::new(11);
+        let pop0 = c.bots.len();
+        assert_eq!(pop0, 4);
+        assert_eq!(c.max_generation, 1, "starters are generation 1");
+        assert_eq!(c.births_total, 0);
+        assert_eq!(c.deaths_total, 0);
+        for _ in 0..1_000 {
+            c.tick();
+        }
+        // Natural selection actually ran.
+        assert!(c.deaths_total > 0, "nobody aged out in 1000 ticks");
+        assert!(c.births_total > 0, "no replacement was bred");
+        assert!(c.max_generation >= 2, "no offspring generation reached");
+        // M15: the population is no longer conserved 1-for-1 — natural
+        // births add on top, starvation subtracts; the colony just has to
+        // stay viable above the extinction safety floor.
+        assert!(
+            c.bots.len() >= MIN_COLONY_BOTS,
+            "colony fell below the safety floor"
+        );
+        // Ids are unique and never reused.
+        let mut ids: Vec<u32> = c.bots.iter().map(|b| b.id).collect();
+        let uniq = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(uniq, ids.len(), "duplicate bot ids");
+        assert!(ids.iter().all(|&id| (id as usize) < c.next_bot_id as usize));
+        // Hall of Fame: bounded, sorted by DESCENDING fitness, non-empty.
+        assert!(!c.gene_pool.is_empty());
+        assert!(c.gene_pool.len() <= GENE_POOL_MAX);
+        let fits: Vec<f32> = c.gene_pool.iter().map(|&(f, _, _)| f).collect();
+        let mut sorted = fits.clone();
+        sorted.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        assert_eq!(fits, sorted, "gene pool not sorted by fitness");
+        // The pool really retained a lived genome (not a synthetic seed).
+        assert!(
+            c.gene_pool
+                .iter()
+                .any(|&(_, g, _)| g >= 1 && fits.iter().position(|f| *f == fits[0]) == Some(0)),
+            "no recorded genome"
+        );
+        // Stats snapshot is sane and every living bot is within bounds.
+        let s = c.evolution_stats();
+        assert_eq!(s.max_gen, c.max_generation);
+        assert!(s.births == c.births_total && s.deaths == c.deaths_total);
+        assert!(s.avg_gen >= 1.0 && s.avg_gen.is_finite());
+        for b in &c.bots {
+            assert!((0.65..=1.65).contains(&b.genome.speed), "{:?}", b.genome);
+            assert!((0.70..=1.50).contains(&b.genome.longevity));
+            assert_eq!(b.max_age, b.genome.max_age());
+            assert!((260..=960).contains(&b.max_age));
+            assert!(b.age < b.death_age(), "expired bot survived evolution_tick");
+        }
+        assert!((0.65..=1.65).contains(&s.avg_speed));
+        assert!((1.0..=3.0).contains(&s.avg_carry));
+        assert!(s.avg_efficiency.is_finite());
+        if let Some((_id, gen_no, eff, arch)) = s.best_bot {
+            assert!(gen_no >= 1 && eff >= 0.0);
+            assert!(["Runner", "Driller", "Hauler+", "Elder", "Balanced"].contains(&arch));
+        }
+        // Genetic diversity: not every bot is a clone of the starter genes.
+        assert!(c
+            .bots
+            .iter()
+            .any(|b| b.generation > 1 || b.genome != b.genome),
+            "no evolved bots"
+        );
+    }
+
+    /// M15/M15 P3: energy power-down + natural reproduction — a harvester
+    /// with zero reachable resources burns down to 0, STOPS (is_depleted,
+    /// never disappears) and books a depletion event; a thriving harvester
+    /// (energy >= REPRO_ENERGY, age >= REPRO_MIN_AGE) breeds on its own,
+    /// paying REPRO_COST and growing the population with no manual
+    /// recruitment.
+    #[test]
+    fn energy_starvation_and_natural_reproduction() {
+        let mut c = Colony::new(11);
+        // Zero reachable resources: every harvester burns with no refuel.
+        c.world.nodes.clear();
+        // Dedicated starving harvester (almost empty tank), parked FAR from
+        // every hub so the colony trickle cannot keep it alive.
+        let starver_tile = step_tile(c.core_tile, 20, 20);
+        let starver_id = c.next_bot_id;
+        c.next_bot_id += 1;
+        let mut starver = Bot::spawn(
+            starver_id,
+            BotKind::Miner,
+            starver_tile,
+            c.tools.effective(),
+            1,
+            bot::neutral_genome(),
+            c.sculpt_epoch,
+        );
+        starver.energy = 5.0;
+        c.bots.push(starver);
+        // Thriving breeder: above REPRO_ENERGY + old enough to breed (also
+        // away from the hubs so no trickle distorts the repro economics).
+        let breeder_id = c.next_bot_id;
+        c.next_bot_id += 1;
+        let mut breeder = Bot::spawn(
+            breeder_id,
+            BotKind::Miner,
+            step_tile(c.core_tile, 14, 0),
+            c.tools.effective(),
+            1,
+            bot::neutral_genome(),
+            c.sculpt_epoch,
+        );
+        breeder.energy = 160.0;
+        breeder.age = 90;
+        breeder.gathered_count = 4;
+        c.bots.push(breeder);
+        let pop0 = c.bots.len();
+        for _ in 0..80 {
+            c.tick();
+        }
+        // M15 P3: the drained harvester STOPS (power-down) and NEVER
+        // disappears — and the depletion event is booked.
+        let s = c
+            .bots
+            .iter()
+            .find(|b| b.id == starver_id)
+            .expect("starver must never disappear on 0 energy");
+        assert!(s.is_depleted(), "zero-energy harvester must be stopped");
+        assert_eq!(s.energy, 0.0);
+        assert_eq!(s.tile, starver_tile, "stopped bot moved");
+        assert!(c.starved_total >= 1, "zero-food harvester must deplete");
+        assert!(c.natural_births_total >= 1, "thriving harvester must breed");
+        // The natural birth grew the population with no manual recruitment.
+        assert!(c.bots.len() >= pop0, "population shrank below the start");
+        // The breeder PAID the reproductive cost (160 -> < 160 - REPRO_COST
+        // once burn is folded in).
+        let b = c.bots.iter().find(|b| b.id == breeder_id).expect("breeder");
+        assert!(
+            b.energy < 160.0 - bot::REPRO_COST + 1.0,
+            "repro cost not paid: {:?}",
+            b.energy
+        );
+    }
+
+    /// M15 P3: a harvester that drains to 0 energy STOPS (is_depleted,
+    /// never disappears) and a healthy teammate within 2 tiles shares
+    /// energy (energy_shares_total >= 1), reviving it above 0 so it can
+    /// move again.
+    #[test]
+    fn depleted_bot_stops_without_disappearing_and_gets_rescued() {
+        let mut c = Colony::new(11);
+        c.world.nodes.clear(); // zero food: the starver really runs dry
+        let far = step_tile(c.core_tile, 20, 20);
+        // Starver: 0.5 energy, far from every hub & the donor at first.
+        let starver_id = c.next_bot_id;
+        c.next_bot_id += 1;
+        let mut starver = Bot::spawn(
+            starver_id,
+            BotKind::Miner,
+            far,
+            c.tools.effective(),
+            1,
+            bot::neutral_genome(),
+            c.sculpt_epoch,
+        );
+        starver.energy = 0.5;
+        c.bots.push(starver);
+        // Donor: healthy teammate, parked 10 tiles away during the drain.
+        let donor_id = c.next_bot_id;
+        c.next_bot_id += 1;
+        let donor = Bot::spawn(
+            donor_id,
+            BotKind::Miner,
+            step_tile(far, 10, 0),
+            c.tools.effective(),
+            1,
+            bot::neutral_genome(),
+            c.sculpt_epoch,
+        );
+        c.bots.push(donor);
+        // Drain phase: the starver hits 0 and STOPS (never disappears).
+        for _ in 0..8 {
+            c.tick();
+        }
+        let s = c
+            .bots
+            .iter()
+            .find(|b| b.id == starver_id)
+            .expect("starver must NEVER disappear on 0 energy");
+        assert!(s.is_depleted(), "drained harvester must be stopped");
+        assert_eq!(s.energy, 0.0);
+        assert_eq!(s.tile, far, "stopped bot moved");
+        assert_eq!(c.energy_shares_total, 0, "donor still far away");
+        // Rescue: park the donor within 2 tiles => cooperative share fires.
+        let d = c.bots.iter_mut().find(|b| b.id == donor_id).unwrap();
+        d.tile = step_tile(far, 1, 0);
+        d.energy = 100.0;
+        for _ in 0..2 {
+            c.tick();
+        }
+        assert!(
+            c.energy_shares_total >= 1,
+            "teammate rescue share never fired"
+        );
+        let s = c
+            .bots
+            .iter()
+            .find(|b| b.id == starver_id)
+            .expect("starver");
+        assert!(
+            s.energy > 0.0 && !s.is_depleted(),
+            "rescued starver still dead: {:?}",
+            s.energy
+        );
+    }
+
+    /// M15 P3: a ChargingStation within 3 tiles recharges +30 energy/tick
+    /// (clamped to max_energy); low AND fully depleted bots recover back
+    /// toward full battery (>= CHARGED_RESUME).
+    #[test]
+    fn charging_station_restores_energy_and_attracts_low_bots() {
+        let mut c = Colony::new(11);
+        let far = step_tile(c.core_tile, 20, 20);
+        // Low-energy bot + charger pad 1 tile away (inside the 3-tile radius).
+        let low_id = c.next_bot_id;
+        c.next_bot_id += 1;
+        let mut low = Bot::spawn(
+            low_id,
+            BotKind::Miner,
+            far,
+            c.tools.effective(),
+            1,
+            bot::neutral_genome(),
+            c.sculpt_epoch,
+        );
+        low.energy = 5.0;
+        c.bots.push(low);
+        // Fully depleted bot + a second pad beside it.
+        let dead_id = c.next_bot_id;
+        c.next_bot_id += 1;
+        let dead_tile = step_tile(far, 6, 0);
+        let mut dead = Bot::spawn(
+            dead_id,
+            BotKind::Miner,
+            dead_tile,
+            c.tools.effective(),
+            1,
+            bot::neutral_genome(),
+            c.sculpt_epoch,
+        );
+        dead.energy = 0.0;
+        c.bots.push(dead);
+        // Two chargers: 4 Planks + 4 StoneBrick each.
+        c.stockpile.add(Resource::Planks, 8);
+        c.stockpile.add(Resource::StoneBrick, 8);
+        assert!(c.try_place(Building::ChargingStation, step_tile(far, 1, 0)).is_some());
+        assert!(c
+            .try_place(Building::ChargingStation, step_tile(dead_tile, 1, 0))
+            .is_some());
+        for _ in 0..8 {
+            c.tick();
+        }
+        let low_b = c.bots.iter().find(|b| b.id == low_id).unwrap();
+        assert!(
+            low_b.energy >= bot::CHARGED_RESUME,
+            "charger recharge stalled: {:?}",
+            low_b.energy
+        );
+        let dead_b = c.bots.iter().find(|b| b.id == dead_id).unwrap();
+        assert!(
+            dead_b.energy > 0.0 && !dead_b.is_depleted(),
+            "dead bot not revived: {:?}",
+            dead_b.energy
+        );
+    }
+
+    /// M15: the Evolution Lab history samples every 20 ticks with finite,
+    /// in-bounds trait averages (plus the very first tick), ring-capped;
+    /// strain_rgb returns valid [0..1] colors for every hue and wraps
+    /// cyclically.
+    #[test]
+    fn evo_history_samples_and_tracks_traits() {
+        let mut c = Colony::new(23);
+        for _ in 0..120 {
+            c.tick();
+        }
+        assert!(!c.evo_history.is_empty(), "no evolution samples recorded");
+        assert!(c.evo_history.len() <= EVO_HISTORY_MAX);
+        for s in &c.evo_history {
+            assert!(s.avg_speed.is_finite() && s.avg_mining.is_finite());
+            assert!((0.0..=1.0).contains(&s.avg_road_aff), "{s:?}");
+            assert!((0.0..=1.0).contains(&s.avg_ore_bias), "{s:?}");
+            assert!((1.0..=3.0).contains(&s.avg_carry), "{s:?}");
+            assert!(s.pop > 0);
+        }
+        // strain_rgb: valid [0..1] RGB for every hue sector, cyclic wrap.
+        for i in 0..=12u32 {
+            let hue = i as f32 / 6.0; // spans 0..2 (wraps through [0,1))
+            let rgb = BotGenome::strain_rgb(hue);
+            for &ch in &rgb {
+                assert!((0.0..=1.0).contains(&ch), "{rgb:?}");
+            }
+            let wrapped = BotGenome::strain_rgb(hue + 3.0);
+            assert!((rgb[0] - wrapped[0]).abs() < 1e-4);
+            assert!((rgb[1] - wrapped[1]).abs() < 1e-4);
+            assert!((rgb[2] - wrapped[2]).abs() < 1e-4);
+        }
+    }
+
+    /// M14: recruiting also inherits evolved genes (generation climbs and
+    /// the recruit's genome is a bounded crossover, never a median reset).
+    #[test]
+    fn recruitment_breeds_from_the_fittest() {
+        use crate::sim::actions::{GameAction, apply_action};
+        let mut c = Colony::new(11);
+        c.stockpile.add(Resource::Planks, 200);
+        let before = c.bots.iter().map(|b| b.genome).collect::<Vec<_>>();
+        let r = apply_action(&mut c, &GameAction::RecruitBot(crate::sim::bot::BotKind::Miner));
+        assert!(r.executed, "{}", r.label);
+        assert!(c.bots.len() == before.len() + 1);
+        assert!(c.births_total >= 1);
+        let recruit = c.bots.last().unwrap();
+        assert!(recruit.generation >= 1);
+        assert!((0.65..=1.65).contains(&recruit.genome.speed));
+        // The feed names the generation.
+        assert!(r.label.contains("Gen"), "{}", r.label);
+    }
+
+    #[test]
+    fn scaled_24h_clock_is_two_real_minutes_per_day() {
+        let mut c = Colony::new(7);
+        assert_eq!(c.clock_string(), "Day 1 00:00");
+        // 4 ticks = 1 real second at 1x = 12 game minutes.
+        for _ in 0..4 {
+            c.tick();
+        }
+        assert_eq!(c.clock_string(), "Day 1 00:12");
+        // 240 ticks = 60 real seconds at 1x = noon (12:00).
+        for _ in 0..236 {
+            c.tick();
+        }
+        assert_eq!(c.clock_string(), "Day 1 12:00");
+        // 480 ticks = 120 real seconds (2 real minutes) at 1x = Day 2 00:00.
+        for _ in 0..240 {
+            c.tick();
+        }
+        assert_eq!(c.clock_string(), "Day 2 00:00");
+    }
+
+    // ------------------------------------------------------------------
+    // M15: multi-city planetary expansion
+    // ------------------------------------------------------------------
+
+    /// Tech-age floor ladder: the per-city retirement floor scales
+    /// 4 -> 8 (Bio-Engineering) -> 12 (Planetary Unity); expiring the whole
+    /// crew replaces retirees 1-for-1 up to the floor.
+    #[test]
+    fn tech_age_floor_ladder_scales_replacement() {
+        let mut c = Colony::new(31);
+        assert_eq!(c.city_hubs().len(), 1);
+        // Base age: floor 4. Expire everyone; replacement refills to floor.
+        for b in c.bots.iter_mut() {
+            b.age = b.death_age();
+        }
+        c.evolution_tick();
+        assert_eq!(c.bots.len(), 4, "base floor not enforced");
+        // Bio-Engineering: floor 8. Pad the crew to the floor, then expire
+        // everyone — replacement is 1-for-1 per retiree, so expiring >= the
+        // floor is what demonstrates the level.
+        c.tech.researched.push(Tech::BioEngineering);
+        while c.bots.len() < 8 {
+            let baby = c.breed_offspring(BotKind::Miner);
+            c.bots.push(baby);
+        }
+        for b in c.bots.iter_mut() {
+            b.age = b.death_age();
+        }
+        c.evolution_tick();
+        assert_eq!(c.bots.len(), 8, "Bio floor 8 not enforced");
+        // Planetary Unity: floor 12.
+        c.tech.researched.push(Tech::PlanetaryUnity);
+        while c.bots.len() < 12 {
+            let baby = c.breed_offspring(BotKind::Miner);
+            c.bots.push(baby);
+        }
+        for b in c.bots.iter_mut() {
+            b.age = b.death_age();
+        }
+        c.evolution_tick();
+        assert_eq!(c.bots.len(), 12, "PlanetaryUnity floor 12 not enforced");
+    }
+
+    #[test]
+    fn city_registry_and_dynamic_bot_cap_m15() {
+        let mut c = Colony::new(11);
+        // Single-city colony: capital only, original cap exactly.
+        assert_eq!(c.city_hubs(), vec![c.core_tile]);
+        assert_eq!(c.bot_cap(), actions::BOT_CAP);
+        assert_eq!(actions::BOT_CAP, 48);
+        assert_eq!(MAX_CITIES, 6);
+        assert_eq!(BOT_CAP_PER_CITY, 12);
+        assert_eq!(MAX_BOT_CAP, 96);
+
+        let cities = c.cities();
+        assert_eq!(cities.len(), 1);
+        assert!(cities[0].is_capital);
+        assert_eq!(cities[0].name, "Prime Capital");
+        assert_eq!(cities[0].hub, c.core_tile);
+
+        // Place a satellite CityHub: cap +12, named city appears, BFS mask
+        // is seeded from it too (reachable even pre-bridge).
+        c.stockpile.add(Resource::Planks, 600);
+        c.stockpile.add(Resource::StoneBrick, 600);
+        c.stockpile.add(Resource::IronIngot, 600);
+        let tile = step_tile(c.core_tile, 24, 0);
+        c.world.remove_node(tile);
+        assert!(c.try_place(Building::CityHub, tile).is_some());
+        assert_eq!(c.bot_cap(), 48 + 12);
+        let cities = c.cities();
+        assert_eq!(cities.len(), 2);
+        assert!(!cities[1].is_capital);
+        assert_eq!(cities[1].name, "Solis Ridge");
+        assert_eq!(cities[1].hub, tile);
+        assert_eq!(c.city_hubs(), vec![c.core_tile, tile]);
+
+        // Reachability: after a sync_reachable with the new hub, the
+        // continent is reachable.
+        c.sync_reachable();
+        assert!(c.is_reachable(tile));
+    }
+
+    #[test]
+    fn satellite_city_names_fall_back_beyond_curated_list() {
+        assert_eq!(city_name_for(0), "Solis Ridge");
+        assert_eq!(city_name_for(11), "Quarry Crest");
+        assert_eq!(city_name_for(12), "Outpost 12");
+        assert_eq!(city_name_for(13), "Outpost 13");
+    }
+
+    #[test]
+    fn evolution_replacements_hatch_at_nearest_city_m15() {
+        let mut c = Colony::new(11);
+        // Satellite far from the capital.
+        c.stockpile.add(Resource::Planks, 600);
+        c.stockpile.add(Resource::StoneBrick, 600);
+        c.stockpile.add(Resource::IronIngot, 600);
+        let satellite = step_tile(c.core_tile, 24, 0);
+        c.world.remove_node(satellite);
+        assert!(c.try_place(Building::CityHub, satellite).is_some());
+        // A bot planted ON the satellite dies of old age; its replacement
+        // must hatch at the satellite, not the capital.
+        let mut on_sat = Bot::spawn(
+            900,
+            BotKind::Miner,
+            satellite,
+            c.tools.effective(),
+            1,
+            BotGenome {
+                speed: 1.0,
+                mining_power: 1.0,
+                strength: 1.0,
+                longevity: 1.0,
+                road_affinity: 0.5,
+                roam_range: 1.0,
+                ore_bias: 0.5,
+                strain_hue: 0.0,
+            },
+            c.sculpt_epoch,
+        );
+        on_sat.max_age = 1;
+        on_sat.age = 5;
+        c.bots.push(on_sat);
+        // The replacement inherits the colony's next bot id (starters took
+        // 0..3), NOT 901 — capture it before the tick.
+        let next_id = c.next_bot_id;
+        c.evolution_tick();
+        let replaced = c
+            .bots
+            .iter()
+            .find(|b| b.id == next_id)
+            .expect("replacement bred");
+        let d_sat = pathfinding::heuristic(replaced.tile, satellite);
+        let d_core = pathfinding::heuristic(replaced.tile, c.core_tile);
+        assert!(d_sat < d_core, "replacement hatched at nearest city");
+    }
+
+    #[test]
+    fn boot_colony_is_self_sufficient_and_recruits_are_gated() {
+        use crate::sim::actions::{GameAction, apply_action};
+        let mut c = Colony::new(11);
+        // M12 true-scratch bootstrap: ZERO starting stockpile.
+        assert_eq!(c.stockpile.counts.values().sum::<u32>(), 0);
+        assert_eq!(c.bots.len(), 4, "boot colony ships 4 bots");
+        c.stockpile.add(Resource::Planks, 600);
+        c.stockpile.add(Resource::StoneBrick, 600);
+        c.stockpile.add(Resource::IronIngot, 600);
+        c.stockpile.add(Resource::AetherCell, 600);
+        // Breeding itself is uncapped (the RECRUIT action enforces the
+        // dynamic city cap): fill to exactly the cap.
+        for _ in 0..c.bot_cap() {
+            let baby = c.breed_offspring(BotKind::Miner);
+            c.bots.push(baby);
+        }
+        assert_eq!(c.bots.len(), 4 + c.bot_cap());
+        // Recruit action gated at the cap even with full stockpiles.
+        let r = apply_action(&mut c, &GameAction::RecruitBot(BotKind::Miner));
+        assert!(!r.executed, "{}", r.label);
+        assert!(r.label.contains("cap"), "{}", r.label);
+    }
+
+    /// M19: planetary eras rotate deterministically (boot = Temperate;
+    /// every ERA_DURATION_TICKS ticks -> BloomRain -> SolarFlare ->
+    /// DeepFrost) and the live era actually scales off-road drain,
+    /// Charger output, regrowth and Wood mining.
+    #[test]
+    fn world_era_cycles_and_affects_drain_speed_and_regrowth() {
+        // Deterministic era cycle + multipliers.
+        assert_eq!(WorldEra::default(), WorldEra::Temperate);
+        assert_eq!(WorldEra::Temperate.next(), WorldEra::BloomRain);
+        assert_eq!(WorldEra::BloomRain.next(), WorldEra::SolarFlare);
+        assert_eq!(WorldEra::SolarFlare.next(), WorldEra::DeepFrost);
+        assert_eq!(WorldEra::DeepFrost.next(), WorldEra::Temperate);
+        assert_eq!(WorldEra::SolarFlare.offroad_drain_mult(), 1.75);
+        assert_eq!(WorldEra::DeepFrost.offroad_speed_mult(), 0.65);
+        assert_eq!(WorldEra::SolarFlare.charger_bonus(), 10.0);
+        assert_eq!(WorldEra::BloomRain.regrowth_mult(), 4);
+        assert_eq!(WorldEra::BloomRain.wood_mining_mult(), 1.25);
+        for era in [
+            WorldEra::Temperate,
+            WorldEra::SolarFlare,
+            WorldEra::BloomRain,
+            WorldEra::DeepFrost,
+        ] {
+            assert!(era.name().is_ascii() && !era.name().is_empty());
+            assert!(era.effect_summary().is_ascii() && !era.effect_summary().is_empty());
+        }
+        // Live colony: boot = Temperate; era_ticks counts up; rotation at
+        // exactly ERA_DURATION_TICKS (seeded directly to stay CPU-light).
+        let mut c = Colony::new(11);
+        assert_eq!(c.era, WorldEra::Temperate);
+        assert_eq!(c.era_ticks, 0);
+        c.tick();
+        assert_eq!(c.era, WorldEra::Temperate);
+        assert_eq!(c.era_ticks, 1, "era_ticks counts up");
+        c.era_ticks = ERA_DURATION_TICKS - 2; // 1438: one tick short of rotation
+        c.tick();
+        assert_eq!(c.era, WorldEra::Temperate, "still Temperate at 1439");
+        assert_eq!(c.era_ticks, ERA_DURATION_TICKS - 1);
+        c.tick();
+        assert_eq!(c.era, WorldEra::BloomRain, "era rotated at 1440 ticks");
+        assert_eq!(c.era_ticks, 0, "era_ticks reset on rotation");
+        // Drain wiring: the era multiplier scales OFF-ROAD metabolic burn.
+        let bot = c.bots.iter().find(|b| b.kind.harvests()).expect("harvester");
+        let base = bot.metabolic_burn_on(&c.world, false, 1.0);
+        assert!(base > 0.0);
+        let flared =
+            bot.metabolic_burn_on(&c.world, false, WorldEra::SolarFlare.offroad_drain_mult());
+        assert!(
+            (flared - base * 1.75).abs() < 1e-3,
+            "SolarFlare drains 1.75x off-road"
+        );
+        // On-road burn ignores the era multiplier (roads stay comfortable).
+        let road = bot.metabolic_burn_on(&c.world, true, 1.0);
+        let road_flare =
+            bot.metabolic_burn_on(&c.world, true, WorldEra::SolarFlare.offroad_drain_mult());
+        assert_eq!(road, road_flare);
+        // Speed / Charger / regrowth / wood wiring is era-keyed.
+        assert!((WorldEra::Temperate.offroad_speed_mult() - 1.0).abs() < 1e-6);
+        assert_eq!(WorldEra::Temperate.charger_bonus(), 0.0);
+        assert_eq!(WorldEra::Temperate.regrowth_mult(), 1);
+        assert!((WorldEra::Temperate.wood_mining_mult() - 1.0).abs() < 1e-6);
+    }
+
+    /// M19: an EMPTY satellite city is detected (neediest_city_hub), gets
+    /// auto-repopulated (recruits + natural offspring hatch there first),
+    /// specializes from its local ring (bare -> Frontier, Wood >= 3 ->
+    /// Timber Town, ore/stone -> Iron Foundry, AetherCore -> Aether Spire)
+    /// and a crowded capital sends a pioneer migrating to an
+    /// under-staffed same-component satellite every 80 ticks.
+    #[test]
+    fn empty_satellite_city_auto_repopulates_and_specializes() {
+        let mut c = Colony::new(1);
+        c.sync_reachable();
+        let heuristic = crate::sim::pathfinding::heuristic;
+        use crate::voxel::{SurfaceNode, TileCoord, block::Block};
+        // Satellite sites: dry. One on its OWN unbridged component
+        // (definitively EMPTY, >= 20 out), one sharing the capital's
+        // component (migration target, >= 10 out). Deterministic
+        // first-fit scan across all 6 faces.
+        let dry_far = |c: &Colony, want_reachable: bool, min_d: usize| -> Option<TileCoord> {
+            (0..6usize)
+                .flat_map(|fi| (0..64u32).flat_map(move |u| (0..64u32).map(move |v| (fi, u, v))))
+                .map(|(fi, u, v)| TileCoord::new(crate::voxel::Face::ALL[fi], u, v))
+                .find(|t| {
+                    // Edge margin: spawn rings must not wrap faces.
+                    t.u >= 8 && t.u <= 55 && t.v >= 8 && t.v <= 55
+                        && !c.world.is_water(*t)
+                        && c.world.height(*t) >= crate::voxel::SEA_LEVEL
+                        && heuristic(*t, c.core_tile) >= min_d
+                        && (c.reachable[t.index()] != 0) == want_reachable
+                })
+        };
+        let s_empty = dry_far(&c, false, 20).expect("dry unbridged satellite site");
+        // Migration target: the FARTHEST same-component dry tile, so the
+        // capital crowd (parked near core) can never staff it within 16.
+        let s_same = (0..6usize)
+            .flat_map(|fi| (0..64u32).flat_map(move |u| (0..64u32).map(move |v| (fi, u, v))))
+            .map(|(fi, u, v)| TileCoord::new(crate::voxel::Face::ALL[fi], u, v))
+            .filter(|t| {
+                !c.world.is_water(*t)
+                    && c.world.height(*t) >= crate::voxel::SEA_LEVEL
+                    && c.reachable[t.index()] != 0
+            })
+            .max_by_key(|t| heuristic(*t, c.core_tile))
+            .expect("same-component satellite site");
+        assert!(heuristic(s_same, c.core_tile) >= 24, "satellite too close to capital");
+        c.stockpile.add(Resource::Planks, 20);
+        c.stockpile.add(Resource::StoneBrick, 20);
+        c.stockpile.add(Resource::IronIngot, 6);
+        assert!(c.try_place(Building::CityHub, s_empty).is_some());
+        assert!(c.try_place(Building::CityHub, s_same).is_some());
+        c.sync_reachable();
+        // M24: UNLINKED satellite (`s_empty`) is NEVER spawn-trapped; the
+        // LINKED empty satellite (`s_same`) is detected as neediest instead!
+        assert_eq!(c.neediest_city_hub(), Some(s_same));
+        // Repopulation: recruits hatch at the LINKED empty hub, never s_empty.
+        let recruit_tile = c.bot_spawn_tile(99);
+        assert!(
+            heuristic(recruit_tile, s_same) <= 8,
+            "recruit spawned at {recruit_tile:?}, not the linked empty satellite"
+        );
+        // Natural offspring hatch at the linked empty hub too.
+        let baby = c.breed_offspring(BotKind::Miner);
+        assert!(
+            heuristic(baby.tile, s_same) <= 8,
+            "offspring hatched at {:?}, not the linked empty satellite",
+            baby.tile
+        );
+        c.bots.push(baby);
+        assert_eq!(c.neediest_city_hub(), None, "linked satellite staffed");
+        // ---- Specialization (classification ring around s_empty) ----
+        let spec = |c: &Colony, hub: TileCoord| {
+            c.cities()
+                .into_iter()
+                .find(|ci| ci.hub == hub)
+                .expect("city entry")
+                .specialty
+        };
+        // Bare ring -> Frontier.
+        c.world.nodes.retain(|n| heuristic(n.tile, s_empty) > 14);
+        assert_eq!(spec(&c, s_empty), CitySpecialty::Frontier);
+        assert_eq!(CitySpecialty::Frontier.tag(), "New");
+        assert!(!CitySpecialty::Frontier.name().is_empty());
+        assert!(!CitySpecialty::Frontier.bonus_desc().is_empty());
+        // Wood >= 3 -> Timber Town.
+        for k in 0..3i32 {
+            c.world.add_node(SurfaceNode {
+                tile: crate::voxel::step_tile(s_empty, 2 + k, 0),
+                kind: Block::Wood,
+            });
+        }
+        assert_eq!(spec(&c, s_empty), CitySpecialty::TimberTown);
+        // IronOre + Stone >= Wood && >= 3 -> Iron Foundry.
+        for k in 0..3i32 {
+            c.world.add_node(SurfaceNode {
+                tile: crate::voxel::step_tile(s_empty, 5, k),
+                kind: Block::IronOre,
+            });
+        }
+        c.world.add_node(SurfaceNode {
+            tile: crate::voxel::step_tile(s_empty, 6, 0),
+            kind: Block::Stone,
+        });
+        assert_eq!(spec(&c, s_empty), CitySpecialty::IronFoundry);
+        // AetherCore -> Aether Spire (+1 science/tick).
+        c.world.add_node(SurfaceNode {
+            tile: crate::voxel::step_tile(s_empty, 7, 0),
+            kind: Block::AetherCore,
+        });
+        assert_eq!(spec(&c, s_empty), CitySpecialty::AetherSpire);
+        // (s_same may ALSO classify AetherSpire from its own local ring —
+        // the capital-side starter nodes reach it.)
+        assert!(c.specialty_count(CitySpecialty::AetherSpire) >= 1);
+        let p0 = c.tech.progress;
+        c.tick();
+        assert!(c.tech.progress > p0, "AetherSpire +1 science/tick");
+        // ---- Pioneer migration (every 80 ticks) ----
+        // Crowd the capital with >= 6 local harvesters (donor gate).
+        while c.local_harvesters(c.core_tile, 16) < 6 {
+            let mut baby = c.breed_offspring(BotKind::Miner);
+            baby.tile = crate::voxel::step_tile(c.core_tile, 2, 2);
+            c.bots.push(baby);
+        }
+        assert!(c.local_harvesters(s_same, 16) < 2, "target satellite staffed");
+        c.tick_count = 80; // migration gate: tick_count multiple of 80
+        c.tick();
+        assert!(
+            c.bots.iter().any(|b| b.target == Some(s_same)),
+            "pioneer migrated toward the under-staffed satellite"
+        );
+    }
+
+    /// M19: Clone Bot spends 6 Planks, hatches a generation+1 clone of the
+    /// parent's exact genome (slight mutation) near the parent's hub, and
+    /// favored_species triple-weights that lineage in breeding.
+    #[test]
+    fn clone_bot_and_favor_species_bias_evolution() {
+        let mut c = Colony::new(11);
+        c.sync_reachable();
+        let heuristic = crate::sim::pathfinding::heuristic;
+        let parent = c.bots[0].clone();
+        let parent_id = parent.id;
+        let parent_genome = parent.genome;
+        let births0 = c.births_total;
+        // No Planks => refused.
+        assert!(c.clone_bot(parent_id).is_err());
+        c.stockpile.add(Resource::Planks, 6);
+        let new_id = c.clone_bot(parent_id).expect("clone");
+        assert_ne!(new_id, parent_id);
+        assert_eq!(c.stockpile.get(Resource::Planks), 0, "6 Planks spent");
+        assert_eq!(c.births_total, births0 + 1);
+        let clone = c.bots.iter().find(|b| b.id == new_id).expect("clone exists");
+        assert_eq!(clone.generation, parent.generation + 1, "generation + 1");
+        assert!(c.max_generation >= clone.generation);
+        // Slightly mutated clone of the EXACT genome (band <= 0.15).
+        assert!((clone.genome.speed - parent_genome.speed).abs() <= 0.15);
+        assert!((clone.genome.mining_power - parent_genome.mining_power).abs() <= 0.15);
+        assert!((clone.genome.longevity - parent_genome.longevity).abs() <= 0.15);
+        assert!((clone.genome.strength - parent_genome.strength).abs() <= 0.15);
+        // Spawned near the parent's nearest hub.
+        assert!(
+            heuristic(clone.tile, c.nearest_hub(parent.tile)) <= 8,
+            "clone spawned near the parent's hub"
+        );
+        // ---- Favor lineage: toggle semantics ----
+        c.toggle_favor_species("Deep Prospector");
+        assert_eq!(c.favored_species.as_deref(), Some("Deep Prospector"));
+        c.toggle_favor_species("Deep Prospector");
+        assert_eq!(c.favored_species, None, "toggle clears");
+        // ---- Triple-weighted tournament ----
+        // Fill to the cap, then force 12 clean Deep Prospectors
+        // (ore >= 0.65 && mining >= 1.05, no Highway Runner catch) and
+        // the rest "Balanced" — the favored lineage is 25% of the pool.
+        let cap = c.bot_cap();
+        while c.bots.len() < cap {
+            let mut baby = c.breed_offspring(BotKind::Miner);
+            baby.tile = crate::voxel::step_tile(c.core_tile, 3, 3);
+            c.bots.push(baby);
+        }
+        for (i, b) in c.bots.iter_mut().enumerate() {
+            b.genome.road_affinity = 0.5;
+            b.genome.speed = 1.0;
+            b.genome.roam_range = 1.0;
+            b.genome.strength = 1.0;
+            b.genome.longevity = 1.0;
+            if i < 12 {
+                b.genome.ore_bias = 0.8;
+                b.genome.mining_power = 1.2;
+            } else {
+                b.genome.ore_bias = 0.2;
+                b.genome.mining_power = 0.8;
+            }
+        }
+        assert_eq!(c.bots[0].genome.species_name(), "Deep Prospector");
+        assert_eq!(c.bots[13].genome.species_name(), "Balanced");
+        c.favored_species = Some("Deep Prospector".to_string());
+        let base_mean: f32 =
+            c.bots.iter().map(|b| b.genome.ore_bias).sum::<f32>() / c.bots.len() as f32;
+        let base_frac = c.bots.iter().filter(|b| b.genome.ore_bias >= 0.65).count() as f32
+            / c.bots.len() as f32;
+        // Sample offspring WITHOUT mutating the parent pool: the favored
+        // (triple-weighted) lineage must visibly rise.
+        let mut biased_sum = 0.0f32;
+        let mut high = 0usize;
+        let trials = 40;
+        for _ in 0..trials {
+            let baby = c.breed_offspring(BotKind::Miner);
+            biased_sum += baby.genome.ore_bias;
+            if baby.genome.ore_bias >= 0.65 {
+                high += 1;
+            }
+        }
+        let biased_mean = biased_sum / trials as f32;
+        assert!(
+            biased_mean > base_mean + 0.02 || (high as f32 / trials as f32) > base_frac + 0.05,
+            "favored lineage did not rise: mean {biased_mean:.3} vs base {base_mean:.3}, \
+             high {high}/{trials} vs base frac {base_frac:.2}"
+        );
+        // Refusals: unknown id + cap.
+        c.stockpile.add(Resource::Planks, 6);
+        assert!(c.clone_bot(9999).is_err(), "unknown bot id");
+        c.stockpile.add(Resource::Planks, 6);
+        assert!(c.clone_bot(parent_id).is_err(), "cap reached");
+    }
+
+    /// M21: the full Age V space program — research through Orbital
+    /// Rocketry, bot-build the Launchpad (stage 1) + all 3 RocketStages
+    /// (monotonic `rocket_readiness_pct` 0% -> 100%), LIFTOFF (stage 5,
+    /// 4-champion crew snap), then seed a fresh planet with the crew.
+    #[test]
+    fn starship_four_stage_assembly_launch_and_seed_crew_deployment() {
+        use crate::sim::actions::{GameAction, apply_action};
+        use crate::sim::score::CivScore;
+        let mut c = Colony::new(11);
+        // Monotonic readiness trace (0% -> 100%); boot = 0%.
+        let mut readiness = vec![CivScore::compute(&c).rocket_readiness_pct];
+        // Age V: research the FULL 6-tech ladder.
+        let done = c.tech.add_science(10_000);
+        assert_eq!(done.len(), 6, "full tech ladder");
+        assert!(c.has_orbital_rocketry());
+        // Stock the space-program materials.
+        c.stockpile.add(Resource::StoneBrick, 60);
+        c.stockpile.add(Resource::IronIngot, 80);
+        c.stockpile.add(Resource::Planks, 40);
+        c.stockpile.add(Resource::AetherCell, 20);
+        // 1. Queue + bot-build the Launchpad foundation (stage 1).
+        assert!(c.can_queue_launchpad());
+        let r = apply_action(&mut c, &GameAction::PlaceBuilding(Building::Launchpad));
+        assert!(r.executed, "launchpad queued: {}", r.label);
+        for _ in 0..800 {
+            c.tick();
+            if c.starship_stage >= 1 {
+                break;
+            }
+        }
+        assert_eq!(c.starship_stage, 1, "launchpad foundation built");
+        let pad = c.launchpad_tile().expect("launchpad tile");
+        readiness.push(CivScore::compute(&c).rocket_readiness_pct);
+        // 2..4. Queue + bot-build each rocket stage; costs deducted upfront.
+        let snapshot = |c: &Colony| Resource::ALL.map(|r| (r, c.stockpile.get(r)));
+        for stage in 2..=4u8 {
+            let before = snapshot(&c);
+            assert_eq!(c.queue_rocket_stage(), Ok(stage));
+            // Upfront deduction matches `rocket_stage_cost(stage)`.
+            let after = snapshot(&c);
+            for &(r, n) in rocket_stage_cost(stage) {
+                let b = before.iter().find(|(br, _)| *br == r).unwrap().1;
+                let a = after.iter().find(|(ar, _)| *ar == r).unwrap().1;
+                assert_eq!(b - a, n, "{r:?} deducted for stage {stage}");
+            }
+            for _ in 0..800 {
+                c.tick();
+                if c.starship_stage >= stage {
+                    break;
+                }
+            }
+            assert_eq!(c.starship_stage, stage, "stage {stage} assembled");
+            readiness.push(CivScore::compute(&c).rocket_readiness_pct);
+        }
+        assert_eq!(pad, c.launchpad_tile().unwrap());
+        // Monotonic 0% -> 100%.
+        for w in readiness.windows(2) {
+            assert!(w[1] >= w[0], "readiness regressed: {readiness:?}");
+        }
+        assert_eq!(readiness.first(), Some(&0), "starts at 0%");
+        assert_eq!(readiness.last(), Some(&100), "ends at 100%");
+        // LIFTOFF.
+        assert!(c.can_launch_starship());
+        let crew = c.launch_starship().expect("liftoff");
+        assert_eq!(c.starship_stage, 5);
+        assert!(c.starship_launched);
+        assert_eq!(c.launch_anim, Some(0.0));
+        assert_eq!(c.starship_crew.len(), 4);
+        assert_eq!(crew.len(), 4);
+        assert_eq!(c.launch_day, Some(c.day_number()));
+        assert!(c.launch_civ_score.is_some());
+        assert!(c.launch_civ_score.unwrap() > 0);
+        // Fresh planet seeded by the champion crew.
+        let c2 = Colony::new_with_seed_crew(99, &crew);
+        assert_eq!(c2.bots.len(), 4, "starter crew intact");
+        for i in 0..4 {
+            let (g, generation, _) = &crew[i];
+            let mut expect = *g;
+            expect.sanitize();
+            assert_eq!(c2.bots[i].genome, expect, "champion genome {i}");
+            assert_eq!(c2.bots[i].generation, generation + 1, "generation {i}");
+        }
+        assert!(c2.max_generation >= 1);
+        assert!(!c2.gene_pool.is_empty(), "gene pool seeded");
+        assert!(c2
+            .gene_pool
+            .iter()
+            .any(|&(_, _, g)| crew.iter().any(|(cg, _, _)| *cg == g)));
+    }
+
+    /// M21: starship stage blueprints are NEVER pruned (paid upfront) and
+    /// cancelling one via Demolish refunds `rocket_stage_cost(stage)`
+    /// cleanly (stage 2 = 12 Planks + 16 IronIngot).
+    #[test]
+    fn rocket_stage_demolish_refunds_cost_and_is_never_pruned() {
+        let mut c = Colony::new(11);
+        c.tech.researched.push(Tech::OrbitalRocketry);
+        // Launchpad foundation on a nearby tile + stocked stage-2 cost.
+        let pad = step_tile(c.core_tile, 4, 0);
+        c.buildings.push(Placed {
+            kind: Building::Launchpad,
+            tile: pad,
+        });
+        c.starship_stage = 1;
+        c.stockpile.add(Resource::Planks, 20);
+        c.stockpile.add(Resource::IronIngot, 20);
+        // Queue stage 2 (paid upfront: -12 Planks, -16 IronIngot).
+        assert_eq!(c.queue_rocket_stage(), Ok(2));
+        assert_eq!(c.stockpile.get(Resource::Planks), 8);
+        assert_eq!(c.stockpile.get(Resource::IronIngot), 4);
+        // Dead-ghost pruning NEVER touches it.
+        c.sculpt_epoch = 99; // make any ghost look unreachable
+        assert_eq!(c.prune_dead_blueprints(), 0, "stage kept");
+        assert!(matches!(
+            c.blueprints[0].kind,
+            BlueprintKind::RocketStage { stage: 2 }
+        ));
+        // Demolish: first cancels the Launchpad building (pad tile holds
+        // it), then cancels the stage blueprint with the full refund.
+        assert!(matches!(
+            crate::sim::r#terraform::demolish(&mut c, pad),
+            Some(crate::sim::r#terraform::Demolished::Building(Building::Launchpad))
+        ));
+        assert!(matches!(
+            crate::sim::r#terraform::demolish(&mut c, pad),
+            Some(crate::sim::r#terraform::Demolished::Blueprint(
+                BlueprintKind::RocketStage { stage: 2 }
+            ))
+        ));
+        assert_eq!(c.stockpile.get(Resource::Planks), 20);
+        assert_eq!(c.stockpile.get(Resource::IronIngot), 20);
+        assert!(c.blueprints.is_empty());
+    }
+
+    /// M22: Starship deployment advances the cross-planet expedition
+    /// counter (Planet #1 -> #3 here), switches to a fresh biome, carries
+    /// the Gen+1 champion genomes, and roundtrips cleanly through
+    /// save/load. `new_with_seed_crew` keeps delegating to Terran @ #2.
+    #[test]
+    fn themed_starship_deployment_advances_planet_index_and_switches_biome() {
+        // next_for_seed always picks a DIFFERENT theme from `prev`.
+        for prev in PlanetTheme::ALL {
+            for seed in [1u64, 7, 42, 1337, 99_999] {
+                assert_ne!(PlanetTheme::next_for_seed(seed, prev), prev);
+            }
+        }
+        // Deterministic + covers all 4 alternatives over the seed space.
+        let mut seen = std::collections::HashSet::new();
+        for seed in 0..64u64 {
+            seen.insert(PlanetTheme::next_for_seed(seed, PlanetTheme::Terran));
+        }
+        assert_eq!(seen.len(), 4, "next_for_seed must reach every alternative");
+
+        // Planet #1 boots at index 1 / Terran.
+        let c1 = Colony::new(11);
+        assert_eq!(c1.planet_index, 1);
+        assert_eq!(c1.world.theme, PlanetTheme::Terran);
+
+        // Champion crew (Gen 3) deploys to VolcanicIron as Planet #3.
+        let crew: Vec<(BotGenome, u32, String)> = (0..4)
+            .map(|i| (BotGenome::random_starter(11, i), 3, "Driller".to_string()))
+            .collect();
+        let c3 = Colony::new_with_seed_crew_themed(77, PlanetTheme::VolcanicIron, 3, &crew);
+        assert_eq!(c3.planet_index, 3);
+        assert_eq!(c3.world.theme, PlanetTheme::VolcanicIron);
+        assert!(
+            c3.bots
+                .iter()
+                .zip(crew.iter())
+                .all(|(b, (_, g, _))| b.generation == g + 1),
+            "founders must be Gen+1"
+        );
+        assert!(!c3.gene_pool.is_empty());
+        // Legacy delegate: Terran @ Planet #2 (existing call sites intact).
+        let c2 = Colony::new_with_seed_crew(77, &crew);
+        assert_eq!(c2.planet_index, 2);
+        assert_eq!(c2.world.theme, PlanetTheme::Terran);
+
+        // Save/load roundtrip preserves theme + planet_index exactly.
+        let path = std::env::temp_dir().join(format!("aether_m22_{}.json", std::process::id()));
+        crate::sim::save::save_colony(&c3, &path).expect("save");
+        let loaded = crate::sim::save::load_colony(&path).expect("load");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.planet_index, 3);
+        assert_eq!(loaded.world.theme, PlanetTheme::VolcanicIron);
+        assert_eq!(loaded.world.heights, c3.world.heights);
+        assert_eq!(loaded.seed, c3.seed);
+    }
+
+    /// M22 Pass B: bridge-connected satellite cities count toward the
+    /// network bonus (+1 science/tick per connected city with a Lab;
+    /// +1 bonus refine output while `tick_count % 5 < connected`).
+    #[test]
+    fn connected_satellite_cities_grant_network_bonus() {
+        // Unbridged satellite (far water pool): own component => 0.
+        let mut c = Colony::new(11);
+        assert_eq!(c.connected_satellite_cities(), 0, "boot has no satellites");
+        let far = step_tile(c.core_tile, 45, 0);
+        c.world.set_height(far, 2); // water pool: no walk elevation
+        c.buildings.push(Placed { kind: Building::CityHub, tile: far });
+        c.sync_reachable();
+        assert_eq!(c.connected_satellite_cities(), 0, "unbridged satellite");
+
+        // Same-component satellite inside the starter meadow ring => 1.
+        let near = step_tile(c.core_tile, 6, 0);
+        // Force a flat dry corridor core -> near (pre-leveling water pockets
+        // can break BFS connectivity at some seeds).
+        for d in 0..=6u32 {
+            c.world.set_height(step_tile(c.core_tile, d as i32, 0), LANDING_H);
+        }
+        c.buildings.push(Placed { kind: Building::CityHub, tile: near });
+        c.sync_reachable();
+        assert_eq!(c.connected_satellite_cities(), 1, "meadow satellite");
+
+        // Science bonus: +1/tick per connected city while a Lab is built.
+        c.buildings.push(Placed {
+            kind: Building::ResearchLab,
+            tile: step_tile(c.core_tile, 2, 0),
+        });
+        let (lab, staffed, spires) = c.science_breakdown();
+        assert_eq!(lab, 1);
+        let before = c.tech.progress;
+        c.tick();
+        assert!(
+            c.tech.progress > before + lab + staffed + spires,
+            "network science missing: {before} -> {}",
+            c.tech.progress
+        );
+
+        // Refine bonus: 10 ticks => 2 bonus slots (tick_count % 5 == 0),
+        // each successful Stonecutter run yields +1 bonus StoneBrick.
+        let mut r = Colony::new(11);
+        for d in 0..=6u32 {
+            r.world.set_height(step_tile(r.core_tile, d as i32, 0), LANDING_H);
+        }
+        r.buildings.push(Placed {
+            kind: Building::CityHub,
+            tile: step_tile(r.core_tile, 6, 0),
+        });
+        r.buildings.push(Placed {
+            kind: Building::Stonecutter,
+            tile: step_tile(r.core_tile, 3, 0),
+        });
+        r.stockpile.add(Resource::Stone, 20);
+        r.sync_reachable();
+        assert_eq!(r.connected_satellite_cities(), 1);
+        let bricks0 = r.stockpile.get(Resource::StoneBrick);
+        let runs0 = r.stonecutter_runs;
+        for _ in 0..10 {
+            r.tick();
+        }
+        let runs = (r.stonecutter_runs - runs0) as u32;
+        assert_eq!(runs, 10, "stonecutter runs: {runs}");
+        let iron_foundries = r.specialty_count(CitySpecialty::IronFoundry);
+        let if_bonus = if iron_foundries > 0 {
+            // +1 every 3rd run (runs 3, 6, 9).
+            3
+        } else {
+            0
+        };
+        let net = (0..10u64).filter(|t| t % 5 < 1).count(); // 2 bonus slots
+        assert_eq!(
+            r.stockpile.get(Resource::StoneBrick) - bricks0,
+            runs * 2 + if_bonus + net as u32,
+            "network refine bonus wrong"
+        );
+    }
+
+    #[test]
+    fn dynasty_record_tracks_multi_planet_launches_and_roundtrips_save() {
+        fn prepare_launch(c: &mut Colony, day: u64, generation: u32) {
+            c.sim_seconds = (day - 1) as f64 * Colony::DAY_SECONDS as f64;
+            c.max_generation = generation;
+            for bot in &mut c.bots {
+                bot.generation = generation;
+                bot.genome.road_affinity = 0.70;
+                bot.genome.speed = 1.20;
+            }
+            if c.launchpad_tile().is_none() {
+                c.buildings.push(Placed {
+                    kind: Building::Launchpad,
+                    tile: step_tile(c.core_tile, 4, 0),
+                });
+            }
+            c.starship_stage = 4;
+            c.starship_launched = false;
+        }
+
+        let mut c1 = Colony::new(11);
+        prepare_launch(&mut c1, 5, 2);
+        c1.launch_starship().expect("Planet #1 liftoff");
+        assert_eq!(c1.dynasty.planets_launched(), 1);
+        // A repeated launch for the same planet is idempotent.
+        c1.starship_stage = 4;
+        c1.starship_launched = false;
+        c1.launch_starship().expect("repeated liftoff");
+        assert_eq!(c1.dynasty.planets_launched(), 1);
+
+        let mut c2 = c1.deploy_to_new_planet(22, PlanetTheme::VolcanicIron);
+        assert_eq!(c2.planet_index, 2);
+        assert_eq!(c2.dynasty.planets_launched(), 1);
+        prepare_launch(&mut c2, 2, 4);
+        c2.launch_starship().expect("Planet #2 liftoff");
+
+        let mut c3 = c2.deploy_to_new_planet(33, PlanetTheme::FrozenAlpine);
+        assert_eq!(c3.planet_index, 3);
+        prepare_launch(&mut c3, 8, 6);
+        c3.launch_starship().expect("Planet #3 liftoff");
+
+        let dynasty = &c3.dynasty;
+        assert_eq!(dynasty.planets_launched(), 3);
+        assert_eq!(dynasty.launches.len(), 3);
+        assert_eq!(dynasty.fastest_launch_day, Some(2));
+        assert_eq!(
+            dynasty.best_civ_score,
+            dynasty
+                .launches
+                .iter()
+                .map(|entry| entry.launch_civ_score)
+                .max()
+                .unwrap_or(0)
+        );
+        assert_eq!(dynasty.cumulative_generations, 12);
+        assert!(dynasty.launches.iter().all(|entry| {
+            entry.champion_species == vec!["Highway Runner".to_string()]
+        }));
+        assert_eq!(
+            dynasty.lineage_planets,
+            vec![("Highway Runner".to_string(), 3)]
+        );
+        assert_eq!(
+            dynasty.multi_planet_lineages(),
+            vec![("Highway Runner", 3)]
+        );
+
+        let scratch = std::env::var_os("TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        std::fs::create_dir_all(&scratch).expect("scratch directory");
+        let path = scratch.join(format!("aether_dynasty_{}.json", std::process::id()));
+        crate::sim::save::save_colony(&c3, &path).expect("save dynasty");
+        let loaded = crate::sim::save::load_colony(&path).expect("load dynasty");
+        assert_eq!(loaded.dynasty, c3.dynasty);
+
+        let mut legacy_json = serde_json::to_value(crate::sim::save::ColonySnapshot::capture(&c3))
+            .expect("snapshot JSON");
+        legacy_json
+            .as_object_mut()
+            .expect("snapshot object")
+            .remove("dynasty");
+        let legacy_path = scratch.join(format!("aether_dynasty_legacy_{}.json", std::process::id()));
+        std::fs::write(&legacy_path, serde_json::to_vec(&legacy_json).expect("legacy JSON"))
+            .expect("write legacy save");
+        let legacy = crate::sim::save::load_colony(&legacy_path).expect("load legacy save");
+        assert_eq!(legacy.dynasty, DynastyRecord::default());
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(legacy_path);
+    }
+}

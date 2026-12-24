@@ -1,0 +1,296 @@
+// Aether Worlds — voxel chunk pipeline (opaque + water).
+// Golden rules: sun_dir points TOWARD the sun; shadow UV =
+// vec2(lp.x/lp.w*0.5+0.5, 0.5 - lp.y/lp.w*0.5); AO is baked in vertex color.
+// M2: ortho shadow frustum around focus (out-of-range / depth>1 => LIT),
+// brighter hemisphere fill, 16 dynamic point lights (night colony glow),
+// clean water surface pass (params.w = 1).
+// M5: procedural ±6% micro-grain per sub-voxel texel, warm golden sun vs
+// cool indigo ambient, animated ripple ocean + sapphire/turquoise depth +
+// Fresnel sky/sun glints + baked coastal foam (aux mask), deeper AO.
+// M8: the 256×256 continent wraps EXACTLY onto the tangent sphere of the
+// constant-size R=140 giant planet (curve.yzw = planet centre, curve.x =
+// wrap strength); outer cap edges sink under the globe's sea (no chopped
+// slab sides); the M7 dither dissolve is GONE — params.x is now voxel_fade
+// (1..0 over dist 240..320) for a clean alpha LOD handoff to the matched
+// continent texture on the very same sphere.
+
+struct Global {
+    view_proj: mat4x4<f32>,
+    light_view_proj: mat4x4<f32>,
+    sun_dir: vec4<f32>,   // xyz = direction TOWARD sun (normalized)
+    focus: vec4<f32>,     // xyz = camera focus (shadow frustum center)
+    params : vec4<f32>,    // x = voxel_fade (LOD handoff to globe), y = night, z = time, w = water flag
+    curve : vec4<f32>,     // x = wrap strength t, yzw = giant-planet centre (galaxy frame)
+    model_offset : vec4<f32>, // xyz = galaxy-frame offset of the voxel world
+    lights : array<vec4<f32>, 16>,       // xyz = pos, w = intensity (0 = off)
+    light_colors: array<vec4<f32>, 16>, // rgb = color
+    cam_pos: vec4<f32>,                  // xyz = camera eye (water fresnel)
+    era_tint : vec4<f32>,                // rgb = planetary era light tint (M19 Pass B)
+};
+
+@group(0) @binding(0) var<uniform> g : Global;
+@group(0) @binding(1) var shadow_map : texture_depth_2d;
+@group(0) @binding(2) var fog_atlas : texture_2d<f32>;
+@group(0) @binding(3) var fog_sampler : sampler;
+
+struct VSIn {
+    @location(0) pos      : vec3<f32>,
+    @location(1) color    : vec3<f32>,  // rgb * baked AO
+    @location(2) normal   : vec3<f32>,
+    @location(3) emissive : f32,
+    @location(4) aux      : f32,        // coastal foam mask (ocean shell)
+};
+
+struct VSOut {
+    @builtin(position) clip : vec4<f32>,
+    @location(0) color    : vec3<f32>,
+    @location(1) nrm      : vec3<f32>,
+    @location(2) emissive : f32,
+    @location(3) lp       : vec4<f32>,
+    @location(4) wpos     : vec3<f32>,
+    @location(5) aux      : f32,
+};
+
+// M11: NO wrap_to_globe — the voxel mesh vertices are ALREADY true 3D
+// spherical coordinates (cube_to_sphere around the planet centre); the mesh
+// IS the 360° planet at every zoom level.
+
+@vertex
+fn vs_main(i : VSIn) -> VSOut {
+    var o : VSOut;
+    let p = i.pos + g.model_offset.xyz;
+    let world = vec4<f32>(p, 1.0);
+    o.clip = g.view_proj * world;
+    o.lp = g.light_view_proj * world;
+    o.color = i.color;
+    // M11: vertex normals are already outward spherical normals.
+    o.nrm = i.normal;
+    o.emissive = i.emissive;
+    o.wpos = p;
+    o.aux = i.aux;
+    return o;
+}
+
+fn hash13(p : vec3<f32>) -> f32 {
+    let q = vec3<f32>(dot(p, vec3<f32>(127.1, 311.7, 74.7)),
+                      dot(p, vec3<f32>(269.5, 183.3, 246.1)),
+                      dot(p, vec3<f32>(113.5, 271.9, 124.6)));
+    return fract(sin(q.x * 12.9898 + q.y * 78.233 + q.z * 37.719) * 43758.5453);
+}
+
+// M9 Bug 2: large-scale smooth value noise (water depth variation) —
+// bilinearly interpolated hash lattice; slow-drifting blobs, never a
+// repeating stripe pattern at grazing angles.
+fn vnoise2(p : vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let u = f * f * (3.0 - 2.0 * f);
+    let n00 = hash13(vec3<f32>(i, 0.0));
+    let n10 = hash13(vec3<f32>(i + vec2<f32>(1.0, 0.0), 0.0));
+    let n01 = hash13(vec3<f32>(i + vec2<f32>(0.0, 1.0), 0.0));
+    let n11 = hash13(vec3<f32>(i + vec2<f32>(1.0, 1.0), 0.0));
+    return mix(mix(n00, n10, u.x), mix(n01, n11, u.x), u.y);
+}
+
+// M9 Bug 5: daytime sky horizon colour (matches background.wgsl `hor`) —
+// the distance-haze target so terrain dissolves into the horizon.
+const HAZE_DAY : vec3<f32> = vec3<f32>(0.30, 0.50, 0.82);
+
+fn shadow_factor(uv : vec2<f32>, depth : f32) -> f32 {
+    // Outside the shadow frustum => lit (no hard bisecting seam).
+    if uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 {
+        return 1.0;
+    }
+    // Beyond the far plane => lit as well.
+    if depth > 1.0 {
+        return 1.0;
+    }
+    let tex = vec2<i32>(vec2<f32>(uv * vec2<f32>(2048.0, 2048.0)));
+    let d = textureLoad(shadow_map, tex, 0);
+    // 3x3 PCF with depth bias.
+    var occ = 0.0;
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let dd = textureLoad(shadow_map, tex + vec2<i32>(dx, dy), 0);
+            if depth > dd + 0.0015 { occ = occ + 1.0; }
+        }
+    }
+    return 1.0 - 0.72 * (occ / 9.0);
+}
+
+// Inverse of the equiangular cube-sphere mapping in voxel/mod.rs. The
+// returned coordinates select one of six 64-pixel atlas strips.
+fn sample_fog_vis(wpos: vec3<f32>) -> f32 {
+    let d = normalize(wpos);
+    let ad = abs(d);
+    var face = 0.0;
+    var major = d.y;
+    var u_axis = vec3<f32>(0.0, 0.0, 1.0);
+    var v_axis = vec3<f32>(1.0, 0.0, 0.0);
+    if (ad.x >= ad.y && ad.x >= ad.z) {
+        major = d.x;
+        if (d.x > 0.0) {
+            face = 2.0;
+            u_axis = vec3<f32>(0.0, 1.0, 0.0);
+            v_axis = vec3<f32>(0.0, 0.0, 1.0);
+        } else {
+            face = 3.0;
+            u_axis = vec3<f32>(0.0, 0.0, 1.0);
+            v_axis = vec3<f32>(0.0, 1.0, 0.0);
+        }
+    } else if (ad.y >= ad.z) {
+        major = d.y;
+        if (d.y > 0.0) {
+            face = 0.0;
+            u_axis = vec3<f32>(0.0, 0.0, 1.0);
+            v_axis = vec3<f32>(1.0, 0.0, 0.0);
+        } else {
+            face = 1.0;
+            u_axis = vec3<f32>(1.0, 0.0, 0.0);
+            v_axis = vec3<f32>(0.0, 0.0, 1.0);
+        }
+    } else {
+        major = d.z;
+        if (d.z > 0.0) {
+            face = 4.0;
+            u_axis = vec3<f32>(1.0, 0.0, 0.0);
+            v_axis = vec3<f32>(0.0, 1.0, 0.0);
+        } else {
+            face = 5.0;
+            u_axis = vec3<f32>(0.0, 1.0, 0.0);
+            v_axis = vec3<f32>(1.0, 0.0, 0.0);
+        }
+    }
+    let inv = 1.0 / abs(major);
+    let pi = 3.14159265358979323846;
+    let au = (atan(dot(d, u_axis) * inv) / (pi * 0.25) + 1.0) * 32.0;
+    let av = (atan(dot(d, v_axis) * inv) / (pi * 0.25) + 1.0) * 32.0;
+    // Continuous bilinear coordinates clamped inside each face strip (smooth feathered fog).
+    let local_u = clamp(au / 64.0, 0.5 / 64.0, 63.5 / 64.0);
+    let local_v = clamp(av / 64.0, 0.5 / 64.0, 63.5 / 64.0);
+    let uv = vec2<f32>((face * 64.0 + local_u * 64.0) / 384.0, local_v);
+    return textureSample(fog_atlas, fog_sampler, uv).r;
+}
+
+fn apply_mist(col: vec3<f32>, wpos: vec3<f32>, vis: f32, local_night: f32, twilight: f32) -> vec3<f32> {
+    let fog = 1.0 - smoothstep(0.05, 0.95, vis);
+    if (fog <= 0.001) {
+        return col;
+    }
+    let p = normalize(wpos) * 14.0 + vec3<f32>(g.params.z * 0.18, -g.params.z * 0.11, g.params.z * 0.14);
+    let swirl = 0.5 + 0.5 * sin(p.x * 1.7 + sin(p.y * 1.3 + p.z))
+        * sin(p.y * 1.9 + sin(p.z * 1.1 - p.x)) * sin(p.z * 1.5 + p.x * 0.7);
+    let tone = 0.72 + 0.56 * swirl;
+    let day_mist = vec3<f32>(0.085, 0.095, 0.11) * tone;
+    let night_mist = vec3<f32>(0.012, 0.014, 0.020) * tone;
+    var mist = mix(night_mist, day_mist, 1.0 - local_night);
+    mist = mist + vec3<f32>(0.42, 0.16, 0.08) * twilight * 0.12;
+    return mix(col, mist, fog * (0.88 + 0.12 * swirl));
+}
+
+@fragment
+fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
+    let n = normalize(i.nrm);
+    let sun = normalize(g.sun_dir.xyz);
+    let ndl = max(dot(n, sun), 0.0);
+    let fog_vis = sample_fog_vis(i.wpos);
+    let t = g.params.z;
+    var local_night = g.params.y;
+    var twilight = 0.0;
+    if (g.era_tint.w > 0.5) {
+        let up = normalize(i.wpos);
+        let sun_elev = dot(up, sun);
+        local_night = smoothstep(0.16, -0.16, sun_elev);
+        twilight = exp(-pow(sun_elev * 5.5, 2.0));
+    }
+
+    // M5 procedural micro-grain: ±6% value variation per sub-voxel texel —
+    // grass gets blade texture, stone crisp mineral grain, ores sparkle.
+    let cell = floor(i.wpos * 4.0);
+    let grain = 0.94 + 0.12 * hash13(cell);
+    let albedo : vec3<f32> = i.color * grain;
+
+    // Hemisphere ambient: cool indigo ground bounce below, sky blue above —
+    // warm golden sun against indigo shadows makes blocks pop.
+    // M19 Pass B: ambient + sun gently tinted by the planetary era.
+    let hemi = mix(vec3<f32>(0.18, 0.24, 0.36), vec3<f32>(0.36, 0.44, 0.60), n.y * 0.5 + 0.5);
+    var amb = mix(hemi, hemi * 0.30, local_night) * g.era_tint.rgb;
+    let sun_i = mix(1.0, 0.16, local_night);
+    var sun_col = mix(vec3<f32>(1.0, 0.94, 0.82), vec3<f32>(0.55, 0.66, 0.98), local_night) * g.era_tint.rgb;
+    amb = amb + vec3<f32>(1.0, 0.48, 0.22) * twilight * 0.12;
+    sun_col = sun_col + vec3<f32>(1.0, 0.48, 0.22) * twilight * 0.65;
+
+    var col : vec3<f32> = albedo * (amb + sun_col * ndl * sun_i);
+    if g.params.w < 0.5 {
+        let uv = vec2<f32>(i.lp.x / i.lp.w * 0.5 + 0.5, 0.5 - i.lp.y / i.lp.w * 0.5);
+        col = col * shadow_factor(uv, i.lp.z / i.lp.w * 0.5 + 0.5);
+    }
+
+    // Dynamic point lights (ColonyCore / CityHub / Smelters / AetherRefinery).
+    var pl : vec3<f32> = vec3<f32>(0.0);
+    for (var li = 0; li < 16; li = li + 1) {
+        let inten = g.lights[li].w;
+        if inten <= 0.0 { continue; }
+        let d = g.lights[li].xyz - i.wpos;
+        let dist2 = dot(d, d);
+        let att = inten / (1.0 + dist2 * 0.05);
+        pl = pl + g.light_colors[li].rgb * att * max(dot(n, normalize(d)), 0.0);
+    }
+    col = col + albedo * pl * mix(0.4, 1.0, local_night);
+
+    // Emissive glow (AetherCore / Uranium / lanterns / lava) — stronger at night.
+    col = col + albedo * i.emissive * mix(0.55, 2.4, local_night);
+
+    if g.params.w > 0.5 {
+        // M9 Bug 2: soft MULTI-DIRECTIONAL wave ripples (three trains at
+        // different directions/frequencies — no single diagonal stripe at
+        // grazing angles), smooth turquoise<->sapphire depth variation from
+        // large-scale value noise (never a repeating band), gentle Fresnel
+        // sky reflection + sun glint. Water skips self-shadowing entirely
+        // (shadow_factor is gated to params.w < 0.5), so no acne stripes.
+        let v = normalize(g.cam_pos.xyz - i.wpos);
+        let wv = i.wpos.xz;
+        // Animated micro-ripples perturb the normal for a crisp moving glint.
+        let micro = vec3<f32>(
+            sin(i.wpos.x * 5.3 + i.wpos.z * 2.1 + t * 3.1),
+            0.0,
+            sin(i.wpos.z * 4.7 - i.wpos.x * 1.9 - t * 2.6)
+        );
+        let r1 = sin(wv.x * 0.85 + wv.y * 0.38 - t * 1.5);
+        let r2 = sin(wv.x * -0.31 + wv.y * 1.0 + t * 1.1);
+        let r3 = sin((wv.x + wv.y) * 0.5 - t * 0.7);
+        let rip = vec3<f32>(r1 * 0.5 + r3 * 0.22 + micro.x * 0.12, 0.0, r2 * 0.5 - r3 * 0.22 + micro.z * 0.12);
+        let n2 = normalize(n + rip * 0.055);
+        let ndl2 = max(dot(n2, sun), 0.0);
+        // Smooth depth gradient: slow value-noise blobs of turquoise <->
+        // sapphire (smoothstep keeps the transitions gentle, never banded).
+        let dn = vnoise2(wv * 0.023 + vec2<f32>(t * 0.010, -t * 0.007));
+        let deep = vec3<f32>(0.015, 0.13, 0.38);
+        let turq = vec3<f32>(0.09, 0.55, 0.64);
+        var wcol : vec3<f32> = mix(deep, turq, smoothstep(0.22, 0.86, dn)) * (0.52 + 0.62 * ndl2);
+        wcol = wcol + albedo * 0.30; // keep the kind's fluid tint (lava/ice)
+        // Fresnel sky reflection and a Blinn-Phong sun sparkle.
+        let fres = pow(1.0 - max(dot(n2, v), 0.0), 4.0);
+        wcol = wcol + vec3<f32>(0.30, 0.52, 0.72) * fres * (0.42 + 0.18 * (1.0 - local_night));
+        let h = normalize(sun + v);
+        let spec = pow(max(dot(n2, h), 0.0), 48.0);
+        wcol = wcol + sun_col * spec * (1.0 - local_night) * 0.85;
+        // Soft coastal foam (slow, low-frequency — no stripes).
+        let foam_n = 0.6 + 0.4 * sin(t * 2.2 + i.wpos.x * 0.5 + i.wpos.z * 0.4);
+        wcol = mix(wcol, vec3<f32>(0.92, 0.97, 1.0) * (0.5 + 0.5 * ndl2), i.aux * foam_n * 0.8);
+        // M9 Bug 5: gentle distance haze matched to the sky horizon.
+        let hz = smoothstep(90.0, 520.0, length(g.cam_pos.xyz - i.wpos)) * mix(0.5, 0.18, local_night);
+        wcol = mix(wcol, mix(HAZE_DAY, vec3<f32>(0.045, 0.06, 0.10), local_night), hz);
+        wcol = apply_mist(wcol, i.wpos, fog_vis, local_night, twilight);
+        return vec4<f32>(wcol, 0.86 * g.params.x);
+    }
+    // M9 Bug 5: gentle distance atmospheric haze matched to the sky horizon —
+    // distant terrain dissolves into the cerulean horizon so the planet feels
+    // vast and lush instead of hard-edged.
+    let hz = smoothstep(90.0, 520.0, length(g.cam_pos.xyz - i.wpos)) * mix(0.5, 0.18, local_night);
+    col = mix(col, mix(HAZE_DAY, vec3<f32>(0.045, 0.06, 0.10), local_night), hz);
+    col = apply_mist(col, i.wpos, fog_vis, local_night, twilight);
+    // M8: clean alpha LOD handoff (params.x = voxel_fade) — the matched
+    // R=140 globe texture takes over seamlessly at dist 240..320.
+    return vec4<f32>(col, g.params.x);
+}

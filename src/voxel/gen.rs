@@ -1,0 +1,836 @@
+//! M12 360° cube-sphere generator: 3D FBM noise sampled directly on
+//! `tile_normal(face, u, v)` — guaranteed seamless across all 6 faces with
+//! zero seams. Continents / oceans (`h < SEA_LEVEL`) / sandy beaches
+//! (`h == SEA_LEVEL`) / grasslands & forests (6..=9) / rocky hills (10..11)
+//! / alpine snow peaks (12..=14).
+//!
+//! Surface resource NODES — exactly the 4 harvestable types (trees, stone
+//! boulders, iron veins, aether crystal spires) — scatter across the
+//! continents with rich biome placement; a flat dry Grass landing plateau
+//! at `(Face::PosY, 32, 32)` (radius 4, height 7) is guaranteed with a
+//! generous starter ring (18 Wood / 14 Stone / 10 IronOre / 6 AetherCore)
+//! within 6–18 tiles so every colony boots from true scratch. Mined nodes
+//! NEVER regrow (permanent Minecraft-style removal).
+
+use noise::{Fbm, NoiseFn, Perlin};
+
+use super::{Face, MAX_H, SEA_LEVEL, TileCoord, World, cube_to_sphere};
+use super::PlanetTheme;
+use crate::voxel::block::Block;
+
+/// Guaranteed landing plateau: centre tile, forced height, flat radius.
+pub const LANDING: TileCoord = TileCoord {
+    face: Face::PosY,
+    u: 32,
+    v: 32,
+};
+pub const LANDING_H: u8 = 7;
+pub const PLATEAU_R: i64 = 4;
+/// Node scatter ring around the plateau (starter resources).
+pub const NODE_RING_MIN: i64 = 6;
+pub const NODE_RING_MAX: i64 = 18;
+/// M17: starter meadow ring — contiguous flat grass shelf at `LANDING_H`
+/// around the landing plateau (flat-only movement never soft-locks).
+pub const MEADOW_MIN: i64 = PLATEAU_R + 1;
+pub const MEADOW_MAX: i64 = PLATEAU_R + 4;
+
+/// Deterministic per-cell hash (node scatter, decoration).
+pub fn cell_hash(seed: u64, x: u64, y: u64, z: u64) -> u64 {
+    let mut h = seed ^ (x << 32) ^ (y << 16) ^ z ^ 0x9E37_79B9_7F4A_7C15;
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 29;
+    h
+}
+
+/// Height-band surface palette (pure; used by `World::surface_block`).
+/// Ocean floor / beaches => Sand, lowlands => kind top, rocky hills =>
+/// kind sub, alpine => Snow (Obsidian on Volcanic).
+pub fn surface_for(h: u8) -> Block {
+    if h <= SEA_LEVEL {
+        Block::Sand // ocean floor + beaches
+    } else if h <= 9 {
+        Block::Grass // grasslands / forests
+    } else if h <= 11 {
+        Block::Stone // rocky hills
+    } else {
+        Block::Snow // alpine peaks
+    }
+}
+
+/// 360° cube-sphere generation (rich Terran planet: oceans, beaches,
+/// grasslands, forests, hills, stone, iron ore, snow peaks, aether crystals).
+pub fn generate(world: &mut World, seed: u64) {
+    generate_themed(world, seed, world.theme);
+}
+
+/// M22 theme-aware generation. `PlanetTheme::Terran` reproduces the
+/// ORIGINAL terrain EXACTLY (zero determinism drift); the 4 new planet
+/// classes reshape geography / surface overlays / node abundance while
+/// ALWAYS keeping the universal guarantee: flat dry `LANDING` plateau +
+/// starter meadow ring with Wood / Stone / IronOre nodes.
+pub fn generate_themed(world: &mut World, seed: u64, theme: PlanetTheme) {
+    world.seed = seed;
+    world.theme = theme;
+    let s32 = seed as u32;
+
+    // ---- Seamless 3D FBM sampled on tile normals (all 6 faces) ----
+    let mut continent = Fbm::<Perlin>::new(s32 ^ 0xC077);
+    continent.octaves = 4;
+    continent.frequency = 1.0;
+    let mut hills = Fbm::<Perlin>::new(s32 ^ 0xA5A5);
+    hills.octaves = 3;
+    hills.frequency = 1.0;
+    let mut ridge = Fbm::<Perlin>::new(s32 ^ 0x9E1D);
+    ridge.octaves = 3;
+    ridge.frequency = 1.0;
+    let mut forest = Fbm::<Perlin>::new(s32 ^ 0xF0EE);
+    forest.octaves = 2;
+    forest.frequency = 1.0;
+    let iron_n = Perlin::new(s32 ^ 0x1E00);
+    let aether_n = Perlin::new(s32 ^ 0xA374);
+
+    // ---- Per-theme liquid palette (mesher + minimap read these) ----
+    match theme {
+        PlanetTheme::Terran => {
+            world.water_tint = [0.10, 0.52, 0.72];
+            world.ocean_glow = 0.05;
+        }
+        PlanetTheme::Archipelago => {
+            // Bright turquoise-emerald tropical water.
+            world.water_tint = [0.05, 0.66, 0.62];
+            world.ocean_glow = 0.07;
+        }
+        PlanetTheme::FrozenAlpine => {
+            // Deep glacial slate-blue water.
+            world.water_tint = [0.16, 0.38, 0.62];
+            world.ocean_glow = 0.05;
+        }
+        PlanetTheme::VolcanicIron => {
+            // Glowing molten lava seas (emissive liquid quads).
+            world.water_tint = [0.95, 0.30, 0.06];
+            world.ocean_glow = 0.85;
+        }
+        PlanetTheme::AetherDesert => {
+            // Deep oasis teal water.
+            world.water_tint = [0.06, 0.46, 0.50];
+            world.ocean_glow = 0.08;
+        }
+    }
+
+    // ---- M22 per-theme geography modifiers ----
+    // (continent offset, continent amplitude multiplier)
+    let (c_off, c_amp) = match theme {
+        PlanetTheme::Terran => (0.0, 1.0),
+        // ~55% ocean: dramatic island chains / atolls requiring bridges.
+        PlanetTheme::Archipelago => (-1.3, 1.0),
+        // Tall craggy ridges & peaks (h up to 13+).
+        PlanetTheme::FrozenAlpine => (0.0, 1.45),
+        // Lava seas stay `is_water` at low elevation (bridges required).
+        PlanetTheme::VolcanicIron => (0.0, 1.0),
+        // Raised sea floor: oceans shrink to oasis basins (~18% water).
+        PlanetTheme::AetherDesert => (1.9, 1.0),
+    };
+
+    // ---- Heightfield: continents + ridged alpine peaks + hills ----
+    for &face in &Face::ALL {
+        for u in 0..super::FACE_N {
+            for v in 0..super::FACE_N {
+                let d = cube_to_sphere(face, u as f32 + 0.5, v as f32 + 0.5);
+                let p = [d.x as f64, d.y as f64, d.z as f64];
+                let c = continent.get([p[0] * 1.7, p[1] * 1.7, p[2] * 1.7]);
+                let mut h = SEA_LEVEL as f64 + c * 6.5 * c_amp + c_off;
+                // Ridged alpine peaks masked by continentality.
+                if c > 0.12 {
+                    let r = (1.0 - ridge.get([p[0] * 2.3, p[1] * 2.3, p[2] * 2.3]).abs() * 2.4)
+                        .max(0.0);
+                    h += r * 6.5 * ((c - 0.12) / 0.35).min(1.0);
+                }
+                h += hills.get([p[0] * 5.0, p[1] * 5.0, p[2] * 5.0]) * 1.1;
+                let t = TileCoord::new(face, u, v);
+                world.heights[t.index()] = (h.round() as i64).clamp(1, MAX_H as i64) as u8;
+            }
+        }
+    }
+
+    // ---- M22 themed surface overlays (before the plateau/meadow so the
+    // universal starter ring always stays flat GRASS) ----
+    if theme != PlanetTheme::Terran {
+        for &face in &Face::ALL {
+            for u in 0..super::FACE_N {
+                for v in 0..super::FACE_N {
+                    let t = TileCoord::new(face, u, v);
+                    let h = world.height(t);
+                    if h < SEA_LEVEL {
+                        continue; // oceans stay clear
+                    }
+                    let overlay = match theme {
+                        PlanetTheme::FrozenAlpine if h >= 11 => Some(Block::Ice),
+                        PlanetTheme::FrozenAlpine if h >= 8 => Some(Block::Snow),
+                        PlanetTheme::VolcanicIron if h >= 10 => Some(Block::Obsidian),
+                        PlanetTheme::VolcanicIron if h >= 8 => Some(Block::Stone),
+                        PlanetTheme::VolcanicIron => Some(Block::Dirt), // dark ash valleys
+                        PlanetTheme::AetherDesert if (5..=8).contains(&h) => Some(Block::Sand), // rolling dunes
+                        _ => None,
+                    };
+                    if let Some(b) = overlay {
+                        world.overlay.insert(t, b);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Guaranteed flat dry Grass landing plateau ----
+    for du in -PLATEAU_R..=PLATEAU_R {
+        for dv in -PLATEAU_R..=PLATEAU_R {
+            let u = (LANDING.u as i64 + du) as u32;
+            let v = (LANDING.v as i64 + dv) as u32;
+            let t = TileCoord::new(Face::PosY, u, v);
+            world.heights[t.index()] = LANDING_H;
+            world.overlay.insert(t, Block::Grass);
+        }
+    }
+
+    // ---- Surface resource nodes: forests, boulders, iron veins, spires ----
+    scatter_nodes(world, seed, theme, &forest, &iron_n, &aether_n);
+    // ---- Guaranteed starter nodes within 6–18 tiles of the plateau ----
+    guarantee_starter_nodes(world, seed);
+    // ---- M17: flat starter meadow ring (flat-only movement guarantee) ----
+    guarantee_starter_meadow(world, seed);
+
+    // Mineral helpers edit heights directly during deterministic generation;
+    // rebuild every occupancy column once all terrain and nodes are final.
+    world.sync_solid_from_heights();
+    world.dirty_all();
+}
+
+/// M13: mineral nodes ARE full raised 1x1x1 terrain voxels: bump the tile
+/// +1 (capped at MAX_H) and paint the mineral as the surface block, so the
+/// resource reads as authentic Minecraft terrain instead of a floating
+/// pebble. The LANDING plateau is never altered (stays flat + grass).
+fn raise_mineral_voxel(world: &mut World, t: TileCoord, kind: Block) {
+    if t.face_dist(LANDING) <= PLATEAU_R {
+        return;
+    }
+    if world.height(t) < SEA_LEVEL {
+        return; // oceans stay clear
+    }
+    if world.overlay.get(&t) == Some(&kind) {
+        return;
+    }
+    let idx = t.index();
+    world.heights[idx] = (world.heights[idx] + 1).min(MAX_H);
+    world.overlay.insert(t, kind);
+}
+
+/// Push a surface node; mineral kinds additionally raise into full terrain
+/// voxels (M13). Wood/trees keep standing on the grass as before.
+fn place_node(world: &mut World, t: TileCoord, kind: Block) {
+    world.nodes.push(super::SurfaceNode { tile: t, kind });
+    if matches!(kind, Block::Stone | Block::IronOre | Block::AetherCore) {
+        raise_mineral_voxel(world, t, kind);
+    }
+}
+
+/// M22 per-theme node scatter tuning. `Terran` keeps the ORIGINAL
+/// probabilities EXACTLY (zero drift); the other classes shift wood /
+/// stone / iron / aether abundance per the milestone spec.
+struct NodeTune {
+    /// `hsh % 100 < wood_pct` gates forest trees.
+    wood_pct: u64,
+    /// Forest noise threshold for trees.
+    forest_min: f64,
+    /// Archipelago: extra wood right on the coast lines.
+    coastal_wood: bool,
+    /// Rocky boulder probability on hills (h >= 10).
+    stone_rocky: u64,
+    /// Scattered outcrop probability on any dry land.
+    stone_scatter: u64,
+    /// Iron band on rocky highlands: `iron_lo..iron_hi` (exclusive) of
+    /// `hsh % 100`. Terran keeps the ORIGINAL 22..38 exactly.
+    iron_lo: u64,
+    iron_hi: u64,
+    /// Iron noise-patch threshold.
+    iron_noise: f64,
+    /// Aether crystal noise threshold (lower = more veins).
+    aether_min: f64,
+}
+
+fn node_tune(theme: PlanetTheme) -> NodeTune {
+    match theme {
+        PlanetTheme::Terran => NodeTune {
+            wood_pct: 30,
+            forest_min: 0.02,
+            coastal_wood: false,
+            stone_rocky: 22,
+            stone_scatter: 3,
+            iron_lo: 22,
+            iron_hi: 38,
+            iron_noise: 0.44,
+            aether_min: 0.54,
+        },
+        // Rich coastal timber + plentiful bridges fuel.
+        PlanetTheme::Archipelago => NodeTune {
+            wood_pct: 48,
+            forest_min: -0.06,
+            coastal_wood: true,
+            stone_rocky: 22,
+            stone_scatter: 3,
+            iron_lo: 22,
+            iron_hi: 38,
+            iron_noise: 0.44,
+            aether_min: 0.54,
+        },
+        // +40% Stone & IronOre (scarcer timber on the ice).
+        PlanetTheme::FrozenAlpine => NodeTune {
+            wood_pct: 26,
+            forest_min: 0.02,
+            coastal_wood: false,
+            stone_rocky: 31,
+            stone_scatter: 4,
+            iron_lo: 31,
+            iron_hi: 53,
+            iron_noise: 0.31,
+            aether_min: 0.54,
+        },
+        // +60% IronOre, ~35% fewer Wood trees.
+        PlanetTheme::VolcanicIron => NodeTune {
+            wood_pct: 20,
+            forest_min: 0.02,
+            coastal_wood: false,
+            stone_rocky: 24,
+            stone_scatter: 3,
+            iron_lo: 35,
+            iron_hi: 61,
+            iron_noise: 0.27,
+            aether_min: 0.54,
+        },
+        // 2x AetherCore veins, scarcer oasis Wood clusters.
+        PlanetTheme::AetherDesert => NodeTune {
+            wood_pct: 18,
+            forest_min: 0.02,
+            coastal_wood: false,
+            stone_rocky: 22,
+            stone_scatter: 3,
+            iron_lo: 22,
+            iron_hi: 38,
+            iron_noise: 0.44,
+            aether_min: 0.27,
+        },
+    }
+}
+
+/// Scatter the 4 harvestable surface node types over every face
+/// (deterministic): trees in lush forests, boulders on hills, iron veins on
+/// rocky highlands, rare aether crystal spires (extra rich on CrystalWorld).
+fn scatter_nodes(
+    world: &mut World,
+    seed: u64,
+    theme: PlanetTheme,
+    forest: &Fbm<Perlin>,
+    iron_n: &Perlin,
+    aether_n: &Perlin,
+) {
+    let tune = node_tune(theme);
+    for &face in &Face::ALL {
+        for u in 0..super::FACE_N {
+            for v in 0..super::FACE_N {
+                let t = TileCoord::new(face, u, v);
+                let h = world.height(t);
+                if h < SEA_LEVEL {
+                    continue; // oceans stay clear
+                }
+                let d = t.normal();
+                let p = [d.x as f64, d.y as f64, d.z as f64];
+                let hsh = cell_hash(seed, t.index() as u64, 0, 0);
+                let plateau_clear = t.face_dist(LANDING) > PLATEAU_R + 1;
+                // M22 Archipelago: coastal tiles get a wood bonus.
+                let coastal = tune.coastal_wood
+                    && [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)]
+                        .iter()
+                        .any(|&(a, b)| world.height(super::step_tile(t, a, b)) <= SEA_LEVEL);
+                // Dense voxel forests on grassland (trees = bare-hands Wood).
+                if plateau_clear
+                    && (6..=9).contains(&h)
+                    && surface_for(h) == Block::Grass
+                    && (forest.get([p[0] * 2.6, p[1] * 2.6, p[2] * 2.6]) > tune.forest_min
+                        || (coastal && hsh % 100 < 45))
+                    && hsh % 100 < tune.wood_pct
+                {
+                    place_node(world, t, Block::Wood);
+                    continue;
+                }
+                // Rocky boulders on hills + scattered stone outcrops.
+                if (h >= 10 && hsh % 100 < tune.stone_rocky)
+                    || (hsh % 100 < tune.stone_scatter && h >= SEA_LEVEL)
+                {
+                    place_node(world, t, Block::Stone);
+                    continue;
+                }
+                // Iron veins: rocky hills/highlands + noise patches.
+                if (h >= 10 && (tune.iron_lo..tune.iron_hi).contains(&(hsh % 100)))
+                    || (h >= 7
+                        && iron_n.get([p[0] * 2.0, p[1] * 2.0, p[2] * 2.0]) > tune.iron_noise
+                        && hsh.is_multiple_of(3))
+                {
+                    place_node(world, t, Block::IronOre);
+                    continue;
+                }
+                // Rarer scenic aether crystal clusters (IronPick material).
+                if h >= 8
+                    && aether_n.get([p[0] * 1.5, p[1] * 1.5, p[2] * 1.5]) > tune.aether_min
+                    && hsh.is_multiple_of(3)
+                {
+                    place_node(world, t, Block::AetherCore);
+                }
+            }
+        }
+    }
+}
+
+/// BFS tile ring (step_tile across seams) around the plateau; force-place
+/// the generous M12 starter set (18 trees / 14 boulders / 10 iron veins /
+/// 6 aether spires) within NODE_RING_MIN..=NODE_RING_MAX tiles so every
+/// colony — on every planet kind — can bootstrap from true scratch.
+fn guarantee_starter_nodes(world: &mut World, seed: u64) {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::new();
+    queue.push_back((LANDING, 0i64));
+    seen.insert(LANDING);
+    let mut ring: Vec<(TileCoord, i64)> = Vec::new();
+    while let Some((t, d)) = queue.pop_front() {
+        if d >= NODE_RING_MAX {
+            continue;
+        }
+        if d >= NODE_RING_MIN && world.height(t) >= SEA_LEVEL {
+            ring.push((t, d));
+        }
+        for (du, dv) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+            let n = super::step_tile(t, du, dv);
+            if seen.insert(n) {
+                queue.push_back((n, d + 1));
+            }
+        }
+    }
+    // Deterministic candidate order.
+    ring.sort_by_key(|&(t, _)| cell_hash(seed ^ 0x51D4, t.index() as u64, 0, 0));
+    let need: [(Block, usize); 4] = [
+        (Block::Wood, 18),
+        (Block::Stone, 14),
+        (Block::IronOre, 10),
+        (Block::AetherCore, 6),
+    ];
+    let mut used: HashSet<TileCoord> = HashSet::new();
+    let mut placed: HashMap<Block, usize> = HashMap::new();
+    for &(t, _) in &ring {
+        for &(kind, want) in need.iter() {
+            if placed.get(&kind).copied().unwrap_or(0) >= want {
+                continue;
+            }
+            if used.contains(&t) || world.node_at(t).is_some() {
+                continue;
+            }
+            // Trees prefer grass; everything else any dry land.
+            if kind == Block::Wood {
+                let h = world.height(t);
+                if !(6..=9).contains(&h) || surface_for(h) != Block::Grass {
+                    continue;
+                }
+            }
+            place_node(world, t, kind);
+            used.insert(t);
+            *placed.entry(kind).or_insert(0) += 1;
+        }
+        if need.iter().all(|&(k, w)| placed.get(&k).copied().unwrap_or(0) >= w) {
+            break;
+        }
+    }
+    // Absolute guarantee: if the ring was too poor (tiny continents), force
+    // the remainder onto the nearest dry tiles regardless of preference.
+    let fallback: Vec<super::TileCoord> = ring.iter().map(|&(t, _)| t).filter(|t| !used.contains(t)).collect();
+    let mut fallback = fallback.into_iter();
+    for &(kind, want) in need.iter() {
+        let mut have = placed.get(&kind).copied().unwrap_or(0);
+        while have < want {
+            let Some(t) = fallback.next() else { break };
+            used.insert(t);
+            place_node(world, t, kind);
+            have += 1;
+        }
+        placed.insert(kind, have);
+    }
+}
+
+/// M17: level every dry tile of the BFS ring `MEADOW_MIN..=max_d` around
+/// the landing plateau to a contiguous flat grass shelf at `LANDING_H`
+/// (mineral-overlay tiles keep their mineral at ground level). Returns the
+/// leveled tiles in deterministic order.
+fn level_meadow_ring(world: &mut World, max_d: i64) -> Vec<TileCoord> {
+    use std::collections::{HashSet, VecDeque};
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::new();
+    queue.push_back((LANDING, 0i64));
+    seen.insert(LANDING);
+    let mut meadow: Vec<TileCoord> = Vec::new();
+    while let Some((t, d)) = queue.pop_front() {
+        if d >= max_d {
+            continue;
+        }
+        if d >= MEADOW_MIN && world.height(t) >= SEA_LEVEL {
+            meadow.push(t);
+        }
+        for (du, dv) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+            let n = super::step_tile(t, du, dv);
+            if seen.insert(n) {
+                queue.push_back((n, d + 1));
+            }
+        }
+    }
+    meadow.sort_by_key(|t| cell_hash(0x4D45_4144, t.index() as u64, 0, 0));
+    for &t in &meadow {
+        let keep_mineral = matches!(
+            world.overlay.get(&t),
+            Some(Block::Stone) | Some(Block::IronOre) | Some(Block::AetherCore)
+        );
+        world.heights[t.index()] = LANDING_H;
+        if !keep_mineral {
+            world.overlay.insert(t, Block::Grass);
+        }
+    }
+    meadow
+}
+
+/// M17: flat starter meadow — because off-road movement is strictly flat
+/// (Δh == 0), a fresh planet must NEVER soft-lock at tick 0: level a
+/// contiguous meadow ring to `LANDING_H` and force 12 Wood / 8 Stone /
+/// 6 IronOre / 3 AetherCore starter nodes onto it (all adjacent to flat
+/// ground). Tiny continents extend the leveled ring until it can host the
+/// forced set.
+fn guarantee_starter_meadow(world: &mut World, _seed: u64) {
+    use std::collections::HashSet;
+    let need: [(Block, usize); 4] = [
+        (Block::Wood, 12),
+        (Block::Stone, 8),
+        (Block::IronOre, 6),
+        (Block::AetherCore, 3),
+    ];
+    let want_total: usize = need.iter().map(|&(_, w)| w).sum();
+    let mut meadow = level_meadow_ring(world, MEADOW_MAX);
+    // Tiny continents: extend the leveled ring until it can host the set.
+    if meadow.len() < want_total {
+        let extra = level_meadow_ring(world, MEADOW_MAX + 6);
+        let mut seen: HashSet<TileCoord> = meadow.iter().copied().collect();
+        meadow.extend(extra.into_iter().filter(|t| seen.insert(*t)));
+    }
+    let mut placed: std::collections::HashMap<Block, usize> =
+        std::collections::HashMap::new();
+    let mut used: HashSet<TileCoord> = HashSet::new();
+    for &t in &meadow {
+        for &(kind, want) in need.iter() {
+            if placed.get(&kind).copied().unwrap_or(0) >= want {
+                continue;
+            }
+            if used.contains(&t) || world.node_at(t).is_some() {
+                continue;
+            }
+            place_node(world, t, kind);
+            used.insert(t);
+            *placed.entry(kind).or_insert(0) += 1;
+        }
+        if need.iter().all(|&(k, w)| placed.get(&k).copied().unwrap_or(0) >= w) {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk(seed: u64) -> World {
+        let mut w = World::new(seed);
+        generate(&mut w, seed);
+        w
+    }
+
+    #[test]
+    fn landing_plateau_is_flat_dry_and_grass() {
+        let w = mk(7);
+        for du in -PLATEAU_R..=PLATEAU_R {
+            for dv in -PLATEAU_R..=PLATEAU_R {
+                let t = TileCoord::new(Face::PosY, (LANDING.u as i64 + du) as u32, (LANDING.v as i64 + dv) as u32);
+                assert_eq!(w.height(t), LANDING_H, "plateau height {t:?}");
+                assert!(w.height(t) >= SEA_LEVEL, "plateau dry");
+                assert_eq!(w.surface_block(t), Block::Grass, "plateau grass {t:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn starter_nodes_ring_the_plateau() {
+        let w = mk(11);
+        let need = [
+            (Block::Wood, 18usize),
+            (Block::Stone, 14),
+            (Block::IronOre, 10),
+            (Block::AetherCore, 6),
+        ];
+        let census = w.node_census();
+        for (kind, want) in need {
+            let near = w
+                .nodes
+                .iter()
+                .filter(|n| n.kind == kind && n.tile.face_dist(LANDING) <= NODE_RING_MAX)
+                .count();
+            assert!(
+                near >= want,
+                "seed 11: {kind:?} near plateau: {near} < {want}"
+            );
+            assert!(census.get(&kind).copied().unwrap_or(0) >= want);
+        }
+        // M12: NO decorative ore nodes scattered any more.
+        assert_eq!(census.get(&Block::Coal).copied(), None);
+        assert_eq!(census.get(&Block::CopperOre).copied(), None);
+        assert_eq!(census.get(&Block::Quartz).copied(), None);
+        assert_eq!(census.get(&Block::TitaniumOre).copied(), None);
+    }
+
+    #[test]
+    fn starter_meadow_is_flat_and_stocked() {
+        let w = mk(7);
+        // BFS ring MEADOW_MIN..=MEADOW_MAX around LANDING.
+        use std::collections::{HashSet, VecDeque};
+        let mut seen = HashSet::new();
+        let mut queue = VecDeque::new();
+        queue.push_back((LANDING, 0i64));
+        seen.insert(LANDING);
+        let mut meadow: Vec<TileCoord> = Vec::new();
+        while let Some((t, d)) = queue.pop_front() {
+            if d >= MEADOW_MAX {
+                continue;
+            }
+            if d >= MEADOW_MIN && w.height(t) >= SEA_LEVEL {
+                meadow.push(t);
+            }
+            for (du, dv) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+                let n = crate::voxel::step_tile(t, du, dv);
+                if seen.insert(n) {
+                    queue.push_back((n, d + 1));
+                }
+            }
+        }
+        // Flat shelf: LANDING_H, or a mineral raised +1 (worked from the
+        // adjacent flat ground).
+        for &t in &meadow {
+            let h = w.height(t);
+            assert!(
+                (LANDING_H..=LANDING_H + 1).contains(&h),
+                "meadow {t:?} h={h}"
+            );
+            if h > LANDING_H {
+                assert!(matches!(
+                    w.overlay.get(&t),
+                    Some(Block::Stone) | Some(Block::IronOre) | Some(Block::AetherCore)
+                ));
+            }
+        }
+        // 12+ Wood / 8+ Stone / 6+ IronOre / 3+ AetherCore adjacent to the
+        // flat LANDING_H ground.
+        let flat_adjacent = |t: TileCoord| {
+            w.height(t) == LANDING_H
+                || [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)]
+                    .iter()
+                    .any(|&(du, dv)| w.height(crate::voxel::step_tile(t, du, dv)) == LANDING_H)
+        };
+        let near = |kind: Block| {
+            w.nodes
+                .iter()
+                .filter(|n| n.kind == kind && meadow.contains(&n.tile) && flat_adjacent(n.tile))
+                .count()
+        };
+        assert!(near(Block::Wood) >= 12, "wood: {}", near(Block::Wood));
+        assert!(near(Block::Stone) >= 8, "stone: {}", near(Block::Stone));
+        assert!(near(Block::IronOre) >= 6, "iron: {}", near(Block::IronOre));
+        assert!(near(Block::AetherCore) >= 3, "aether: {}", near(Block::AetherCore));
+    }
+
+    #[test]
+    fn continents_oceans_beaches_peaks_all_present() {
+        let w = mk(1337);
+        let mut ocean = 0usize;
+        let mut beach = 0usize;
+        let mut grass = 0usize;
+        let mut rocky = 0usize;
+        let mut snow = 0usize;
+        for &face in &Face::ALL {
+            for u in 0..crate::voxel::FACE_N {
+                for v in 0..crate::voxel::FACE_N {
+                    let h = w.height(TileCoord::new(face, u, v));
+                    match h {
+                        0..=4 => ocean += 1,
+                        5 => beach += 1,
+                        6..=9 => grass += 1,
+                        10..=11 => rocky += 1,
+                        _ => snow += 1,
+                    }
+                }
+            }
+        }
+        assert!(ocean > 2_000, "oceans: {ocean}");
+        assert!(beach > 100, "beaches: {beach}");
+        assert!(grass > 2_000, "grasslands: {grass}");
+        assert!(rocky > 100, "rocky hills: {rocky}");
+        assert!(snow > 100, "alpine peaks: {snow}");
+    }
+
+    #[test]
+    fn noise_is_seamless_across_face_edges() {
+        // 3D FBM on tile normals => continent noise must be continuous
+        // across every shared cube edge (no seams).
+        let mut continent = Fbm::<Perlin>::new(42 ^ 0xC077);
+        continent.octaves = 4;
+        continent.frequency = 1.0;
+        let eps = 1e-3;
+        for &face in &Face::ALL {
+            for f in [0.2, 0.5, 0.8] {
+                // Point just inside the u=N edge of `face`, and just outside
+                // (on the neighbour) — same geometric location, both sides.
+                let d_in = cube_to_sphere(face, crate::voxel::FACE_N as f32 - eps, f * crate::voxel::FACE_N as f32);
+                let outward = face.u_axis();
+                let d_out = (d_in + outward * 2.0 * eps).normalize();
+                let n_in = continent.get([d_in.x as f64, d_in.y as f64, d_in.z as f64]);
+                let n_out = continent.get([d_out.x as f64, d_out.y as f64, d_out.z as f64]);
+                assert!((n_in - n_out).abs() < 0.02, "seam {face:?} f={f}: {n_in} vs {n_out}");
+            }
+        }
+    }
+
+    #[test]
+    fn deterministic_and_themed() {
+        let a = mk(2026_1222);
+        let b = mk(2026_1222);
+        assert_eq!(a.heights, b.heights);
+        assert_eq!(a.nodes.len(), b.nodes.len());
+        let c = {
+            let mut w = World::new(2026_1223);
+            generate(&mut w, 2026_1223);
+            w
+        };
+        assert_ne!(a.heights, c.heights);
+
+        assert_eq!(surface_for(8), Block::Grass);
+        assert_eq!(surface_for(10), Block::Stone);
+        assert_eq!(surface_for(13), Block::Snow);
+        assert_eq!(surface_for(5), Block::Sand);
+        use crate::voxel::{LAYER_H, surface_pos_for};
+        let _ = surface_pos_for(TileCoord::new(Face::PosY, 0, 0), 5);
+        let _ = LAYER_H;
+    }
+
+    /// M22: ALL 5 planet classes generate valid playable surfaces — the
+    /// universal flat dry GRASS landing plateau + starter Wood/Stone/
+    /// IronOre nodes near it, distinct terrain statistics per class
+    /// (Archipelago wetter than AetherDesert; AetherDesert richer in
+    /// AetherCore; VolcanicIron richer in IronOre; FrozenAlpine richer
+    /// in Stone+IronOre), and non-empty watertight meshes on every face.
+    #[test]
+    fn all_five_planet_themes_generate_valid_play_surfaces() {
+        use crate::voxel::mesher::{MeshMode, mesh_face_chunk};
+        let seed = 2026_1223;
+        let idx = |t: PlanetTheme| PlanetTheme::ALL.iter().position(|&x| x == t).unwrap();
+        let mut ocean = [0usize; 5];
+        let mut aether = [0usize; 5];
+        let mut iron = [0usize; 5];
+        let mut stone_iron = [0usize; 5];
+        for (ti, &theme) in PlanetTheme::ALL.iter().enumerate() {
+            let mut w = World::new_themed(seed, theme);
+            generate_themed(&mut w, seed, theme);
+            // Universal guarantee: flat dry GRASS landing plateau.
+            for du in -PLATEAU_R..=PLATEAU_R {
+                for dv in -PLATEAU_R..=PLATEAU_R {
+                    let t = TileCoord::new(
+                        Face::PosY,
+                        (LANDING.u as i64 + du) as u32,
+                        (LANDING.v as i64 + dv) as u32,
+                    );
+                    assert_eq!(w.height(t), LANDING_H, "{theme:?} plateau {t:?}");
+                    assert!(w.height(t) >= SEA_LEVEL, "{theme:?} plateau dry");
+                    assert_eq!(w.surface_block(t), Block::Grass, "{theme:?} plateau grass");
+                }
+            }
+            // Universal guarantee: starter Wood / Stone / IronOre near the
+            // plateau (meadow-ring level counts).
+            let census = w.node_census();
+            for kind in [Block::Wood, Block::Stone, Block::IronOre] {
+                let near = w
+                    .nodes
+                    .iter()
+                    .filter(|n| n.kind == kind && n.tile.face_dist(LANDING) <= NODE_RING_MAX)
+                    .count();
+                assert!(near >= 6, "{theme:?}: only {near} {kind:?} near plateau");
+            }
+            // Distinct geography / resource statistics.
+            ocean[ti] = w
+                .heights
+                .iter()
+                .filter(|&&h| (h as usize) < SEA_LEVEL as usize)
+                .count();
+            aether[ti] = census.get(&Block::AetherCore).copied().unwrap_or(0);
+            iron[ti] = census.get(&Block::IronOre).copied().unwrap_or(0);
+            stone_iron[ti] = census.get(&Block::Stone).copied().unwrap_or(0)
+                + census.get(&Block::IronOre).copied().unwrap_or(0);
+            // Non-empty watertight meshes on all 6 faces (index sanity).
+            for &face in &Face::ALL {
+                let mut verts = 0usize;
+                let mut tris = 0usize;
+                for cx in 0..crate::voxel::FACE_CHUNKS {
+                    for cy in 0..crate::voxel::FACE_CHUNKS {
+                        let m = mesh_face_chunk(&w, face, cx, cy, MeshMode::Opaque);
+                        assert!(!m.vertices.is_empty(), "{theme:?} {face:?} empty chunk");
+                        assert_eq!(m.indices.len() % 3, 0, "{theme:?} partial triangles");
+                        assert!(
+                            m.indices.iter().all(|&i| (i as usize) < m.vertices.len()),
+                            "{theme:?} index overflow"
+                        );
+                        verts += m.vertices.len();
+                        tris += m.indices.len() / 3;
+                    }
+                }
+                assert!(verts > 0 && tris > 0, "{theme:?} {face:?} empty mesh");
+            }
+        }
+        // Archipelago (~55% ocean) >> AetherDesert (~18%) > Terran baseline.
+        let (terr, arch, alp, vol, des) = (
+            idx(PlanetTheme::Terran),
+            idx(PlanetTheme::Archipelago),
+            idx(PlanetTheme::FrozenAlpine),
+            idx(PlanetTheme::VolcanicIron),
+            idx(PlanetTheme::AetherDesert),
+        );
+        assert!(
+            ocean[arch] > ocean[des],
+            "arch {} vs des {}",
+            ocean[arch],
+            ocean[des]
+        );
+        assert!(ocean[des] < ocean[terr], "des {} < terran {}", ocean[des], ocean[terr]);
+        // AetherDesert: 2x AetherCore veins vs Terran.
+        assert!(
+            aether[des] > aether[terr],
+            "des {} vs terran {}",
+            aether[des],
+            aether[terr]
+        );
+        // VolcanicIron: +60% IronOre vs Terran.
+        assert!(iron[vol] > iron[terr], "vol {} vs terran {}", iron[vol], iron[terr]);
+        // FrozenAlpine: +40% Stone+IronOre vs Terran.
+        assert!(
+            stone_iron[alp] > stone_iron[terr],
+            "alp {} vs terran {}",
+            stone_iron[alp],
+            stone_iron[terr]
+        );
+    }
+}

@@ -1,0 +1,5078 @@
+//! M16 P2 egui HUD: top bars (resources / tool / tech + [Overview (Tab)] /
+//! speed / play modes + [Follow AI]), CITIES card (per-city fly-to + local
+//! bot counts), Civ Score & AI Strategy card (gold score + breakdown
+//! sparkline + Goal + Colony counts + milestones + color-coded clickable
+//! action feed), bottom sculpt/build dock (context-aware brush controls +
+//! rich build/recruit tooltips), the full Colony Overview dialog
+//! (5 tabs: Buildings / Resources / Tech & Quests / Bots & Evolution /
+//! Cities & World), controls pill, tooltip. Surface-only (no Slice
+//! slider — no underground digging yet).
+
+use egui::{Align, Color32, Pos2, RichText, Stroke, Vec2};
+
+use crate::sim::Colony;
+use crate::sim::actions::{FeedEntry, FeedKind};
+use crate::sim::bot::BotKind;
+use crate::sim::buildings::{BlueprintKind, Building, rocket_stage_cost, rocket_stage_name};
+use crate::sim::economy::Resource;
+use crate::sim::insights;
+use crate::sim::pathfinding::ROAD_SPEED;
+use crate::sim::r#terraform::Brush;
+use crate::sim::score;
+use crate::sim::tech::Tech;
+use crate::sim::tools::{recipe_for, tier_name};
+use crate::voxel::block::Block;
+use crate::voxel::{PlanetTheme, SEA_LEVEL, TileCoord, sphere_to_tile, tile_normal};
+
+/// Active sculpt / build tool (bottom dock). M17 P2 civil engineering:
+/// Inspect, Cut / Fill / Tunnel (physical blueprint queueing), Demolish
+/// (building or blueprint) + Build.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tool {
+    Inspect,
+    Cut,
+    Fill,
+    Tunnel,
+    Demolish,
+    /// M20: point-to-point smart highway planner (pin start, click goal).
+    Highway,
+    Build(Building),
+}
+
+impl Tool {
+    pub fn label(self) -> &'static str {
+        match self {
+            Tool::Inspect => "Inspect",
+            Tool::Cut => "Cut",
+            Tool::Fill => "Fill",
+            Tool::Tunnel => "Tunnel",
+            Tool::Demolish => "Demolish",
+            Tool::Highway => "Highway",
+            Tool::Build(k) => k.name(),
+        }
+    }
+
+    pub fn hotkey(self) -> &'static str {
+        match self {
+            Tool::Inspect => "1",
+            Tool::Cut => "2",
+            Tool::Fill => "3",
+            Tool::Tunnel => "4",
+            Tool::Demolish => "5",
+            Tool::Highway => "6",
+            Tool::Build(_) => "B",
+        }
+    }
+
+    /// M17 P2 hover tooltip (verbatim spec strings).
+    pub fn on_hover_text(self) -> &'static str {
+        match self {
+            Tool::Inspect => "Inspect [1]: select bots / buildings / tiles",
+            Tool::Cut => "Cut [2]: FREE — dig hills down 1 layer (yields +1 Dirt or +1 Stone for Fill!)",
+            Tool::Fill => "Fill [3]: Raise terrain 1 layer (costs 1 Dirt or Stone earned from Cut)",
+            Tool::Tunnel => {
+                "Tunnel [4]: Dig a flat mountain tunnel (requires WoodPick, yields +1 Stone)"
+            }
+            Tool::Demolish => "Demolish [5]: Remove a building or cancel a blueprint (full cost refund)",
+            Tool::Highway => {
+                "Highway [6]: Click start -> click destination to auto-plan roads/bridges/cuts (3.0x speed, 0.45x drain!)"
+            }
+            Tool::Build(_) => "",
+        }
+    }
+}
+
+/// Play modes: human manual play vs. the two spectator AI modes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PlayMode {
+    #[default]
+    Manual,
+    SimOptimal,
+    SimLearned,
+}
+
+impl PlayMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            PlayMode::Manual => "Manual",
+            PlayMode::SimOptimal => "Optimal",
+            PlayMode::SimLearned => "Learned AI",
+        }
+    }
+}
+
+/// Buildable structures shown in the dock (M16 P2 progression order +
+/// M15 CityHub + M15 P3 Charger + M21 Age V Launchpad; surface-only, no
+/// MineLift).
+pub const BUILD_ROW: [Building; 15] = [
+    Building::WoodStorage,
+    Building::Sawmill,
+    Building::Workshop,
+    Building::StoneStorage,
+    Building::Stonecutter,
+    Building::OreStorage,
+    Building::Smelter,
+    Building::CrystalStorage,
+    Building::AetherRefinery,
+    Building::ResearchLab,
+    Building::ChargingStation,
+    Building::CityHub,
+    Building::Road,
+    Building::Ramp,
+    Building::Launchpad,
+];
+
+/// M16 P2 Colony Overview tab selector (6 clear buttons).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum OverviewTab {
+    #[default]
+    Buildings,
+    Resources,
+    TechQuests,
+    BotsEvo,
+    CitiesWorld,
+    /// M18: planetary Survival Insights (strongest bot abilities + facts).
+    Insights,
+    /// #1: colony metabolism — the energy / road-burn / breeding-eligibility
+    /// loop made legible (per-bot burn multiplier + breed readiness + the
+    /// road-hover burn-reduction preview lives in the Highway tool readout).
+    Metabolism,
+}
+
+impl OverviewTab {
+    pub fn label(self) -> &'static str {
+        match self {
+            OverviewTab::Buildings => "Buildings",
+            OverviewTab::Resources => "Resources",
+            OverviewTab::TechQuests => "Tech & Quests",
+            OverviewTab::BotsEvo => "Bots & Evolution",
+            OverviewTab::CitiesWorld => "Cities & World",
+            OverviewTab::Insights => "Insights",
+            OverviewTab::Metabolism => "Metabolism",
+        }
+    }
+}
+
+/// M18: refresh cadence of the Survival Insights snapshot (ticks). The heavy
+/// 24,576-tile planet scan is cached separately by
+/// `(seed, sculpt_epoch, network_sig)`; only the cheap O(bots) ranking is
+/// throttled, and it is forced whenever the Insights tab is open.
+pub const INSIGHTS_REFRESH_TICKS: u64 = 16;
+
+/// M18 Survival Insights cache (see [`crate::sim::insights`]).
+#[derive(Clone, Debug, Default)]
+pub struct InsightsCache {
+    /// Cached heavy planet scan (keyed by seed / sculpt epoch / network size).
+    pub stats: Option<insights::WorldTerrainStats>,
+    /// Cached light ranking + facts snapshot.
+    pub insights: Option<insights::SurvivalInsights>,
+    pub last_tick: u64,
+}
+
+impl InsightsCache {
+    /// Refresh (terrain scan only when the key changed) and return the
+    /// current snapshot. `force` = the Insights tab is on screen.
+    pub fn ensure(&mut self, colony: &Colony, force: bool) -> Option<&insights::SurvivalInsights> {
+        let network_sig = colony.road_decks.len() + colony.tunnels.len();
+        let fresh = self
+            .stats
+            .is_some_and(|s| s.key() == (colony.seed, colony.sculpt_epoch, network_sig));
+        if !fresh {
+            self.stats = Some(insights::compute_world_terrain_stats(&colony.world, colony));
+        }
+        let stale = self.insights.is_none()
+            || colony.tick_count.saturating_sub(self.last_tick) >= INSIGHTS_REFRESH_TICKS;
+        if (force || stale)
+            && let Some(stats) = self.stats
+        {
+            self.insights = Some(insights::compute_survival_insights(colony, &stats));
+            self.last_tick = colony.tick_count;
+        }
+        self.insights.as_ref()
+    }
+}
+
+/// Feed colors: `[BUILD]` gold · `[BOT]` cyan · `[ROAD]` slate-blue ·
+/// `[TECH]` violet.
+fn feed_color(kind: FeedKind) -> Color32 {
+    match kind {
+        FeedKind::Build => Color32::from_rgb(255, 200, 90),
+        FeedKind::Bot => Color32::from_rgb(80, 220, 255),
+        FeedKind::Road => Color32::from_rgb(130, 150, 220),
+        FeedKind::Tech => Color32::from_rgb(190, 130, 255),
+    }
+}
+
+/// Can `kind` be placed on `tile` right now? (dry land, free, tech-gated,
+/// affordable). `None` = valid.
+pub fn build_check(colony: &Colony, kind: Building, tile: TileCoord) -> Option<String> {
+    let h = colony.world.height(tile);
+    if kind != Building::Road && (h < SEA_LEVEL || colony.world.is_water(tile)) {
+        return Some(format!("{} needs dry land", kind.name()));
+    }
+    if crate::sim::r#terraform::building_at(colony, tile).is_some() {
+        return Some("Tile occupied".into());
+    }
+    // M15: satellite city limit (clear reason next to the dock).
+    if kind == Building::CityHub && colony.city_hubs().len() >= crate::sim::MAX_CITIES {
+        return Some(format!("Max {} cities", crate::sim::MAX_CITIES));
+    }
+    // M21: the orbital Launchpad needs Age V Orbital Rocketry and is
+    // capped at ONE per planet.
+    if kind == Building::Launchpad {
+        if !colony.has_orbital_rocketry() {
+            return Some("Needs Orbital Rocketry".into());
+        }
+        if colony.count_or_planned(Building::Launchpad) > 0 {
+            return Some("Max 1 Launchpad".into());
+        }
+    }
+    if let Some(g) = kind.tech_gate()
+        && !colony.tech.researched.contains(&g)
+    {
+        return Some(format!("Needs {}", g.name()));
+    }
+    for (r, n) in kind.cost() {
+        if colony.stockpile.get(r) < n {
+            return Some(format!("{} {}/{} {}", r.name(), colony.stockpile.get(r), n, kind.name()));
+        }
+    }
+    None
+}
+
+/// Sort key for the right-hand Bot Roster overview card.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BotSort {
+    #[default]
+    Score,
+    Gen,
+    Energy,
+    Speed,
+}
+
+impl BotSort {
+    pub fn label(self) -> &'static str {
+        match self {
+            BotSort::Score => "Score",
+            BotSort::Gen => "Gen",
+            BotSort::Energy => "Eng",
+            BotSort::Speed => "Spd",
+        }
+    }
+}
+
+/// Equirectangular projection centered on `ColonyCore` (`+Y` = `(0.5, 0.5)`),
+/// so the starting continent sits cleanly at the center of the minimap with
+/// zero polar stretching while the entire 360-degree globe remains visible.
+pub fn dir_to_map_uv(dir: glam::Vec3) -> (f32, f32) {
+    let d = dir.normalize_or_zero();
+    let lon = d.x.atan2(d.y); // -PI..=PI, 0 at +Y (capital)
+    let lat = (-d.z).clamp(-1.0, 1.0).asin(); // -PI/2..=PI/2, 0 at +Y
+    let u = (lon / std::f32::consts::TAU + 0.5).rem_euclid(1.0);
+    let v = (0.5 - lat / std::f32::consts::PI).clamp(0.0, 1.0);
+    (u, v)
+}
+
+/// Exact inverse of [`dir_to_map_uv`]: converts a minimap `(u, v)` in
+/// `0..=1 x 0..=1` back to a unit surface normal on the 360-degree globe.
+pub fn map_uv_to_dir(u: f32, v: f32) -> glam::Vec3 {
+    let lon = (u.clamp(0.0, 1.0) - 0.5) * std::f32::consts::TAU;
+    let lat = (0.5 - v.clamp(0.0, 1.0)) * std::f32::consts::PI;
+    let c = lat.cos();
+    glam::Vec3::new(c * lon.sin(), c * lon.cos(), -lat.sin()).normalize()
+}
+
+/// Cached 160x80 RGBA terrain texture for the bottom-right globe minimap.
+/// Rebuilt only when `(seed, sculpt_epoch, planet theme)` changes (~0.3 ms)
+/// so rendering the minimap costs a single textured quad per frame at
+/// 144 FPS. M22: liquid + terrain palette follows the planet class.
+#[derive(Default)]
+pub struct MinimapCache {
+    key: (u64, u64, u8, u64, bool),
+    tex: Option<egui::TextureHandle>,
+}
+
+/// M22: minimap liquid (ocean / lava) colors per planet class —
+/// `(coastal shelf, deep basin)`.
+fn minimap_water(theme: PlanetTheme, coastal: bool) -> [u8; 3] {
+    match theme {
+        PlanetTheme::Terran => {
+            if coastal { [30, 86, 122] } else { [18, 48, 84] }
+        }
+        PlanetTheme::Archipelago => {
+            if coastal { [46, 178, 168] } else { [16, 96, 106] }
+        }
+        PlanetTheme::FrozenAlpine => {
+            if coastal { [128, 168, 208] } else { [58, 92, 138] }
+        }
+        // Molten orange lava seas.
+        PlanetTheme::VolcanicIron => {
+            if coastal { [242, 128, 24] } else { [178, 56, 10] }
+        }
+        PlanetTheme::AetherDesert => {
+            if coastal { [42, 158, 158] } else { [16, 88, 100] }
+        }
+    }
+}
+
+/// M22: minimap terrain colors per planet class for one surface block.
+fn minimap_terrain(theme: PlanetTheme, surf: Block) -> [u8; 3] {
+    match theme {
+        PlanetTheme::Terran => match surf {
+            Block::Sand => [146, 130, 92],
+            Block::Grass | Block::Dirt => [54, 108, 66],
+            Block::Wood => [38, 88, 48],
+            Block::Stone => [96, 104, 114],
+            Block::IronOre => [130, 92, 68],
+            Block::AetherCore => [68, 152, 178],
+            Block::Snow | Block::Ice => [168, 184, 202],
+            _ => [84, 88, 96],
+        },
+        PlanetTheme::Archipelago => match surf {
+            // Lush tropical islands + pale beaches.
+            Block::Sand => [196, 182, 138],
+            Block::Grass | Block::Dirt => [62, 148, 78],
+            Block::Wood => [44, 116, 58],
+            Block::Stone => [102, 112, 118],
+            Block::IronOre => [136, 96, 70],
+            Block::AetherCore => [70, 156, 180],
+            _ => [88, 92, 100],
+        },
+        PlanetTheme::FrozenAlpine => match surf {
+            // Bright ice-white highlands + cold blue-grey rock.
+            Block::Sand => [172, 176, 180],
+            Block::Grass | Block::Dirt => [86, 116, 104],
+            Block::Wood => [56, 92, 78],
+            Block::Stone => [88, 100, 122],
+            Block::IronOre => [116, 96, 92],
+            Block::AetherCore => [96, 158, 190],
+            Block::Snow | Block::Ice => [214, 228, 242],
+            _ => [92, 100, 116],
+        },
+        PlanetTheme::VolcanicIron => match surf {
+            // Charcoal basalt + smoky rust + hot ore.
+            Block::Sand => [74, 60, 48],
+            Block::Grass | Block::Dirt => [52, 44, 38],
+            Block::Wood => [60, 52, 40],
+            Block::Stone => [58, 50, 48],
+            Block::Obsidian => [34, 30, 38],
+            Block::IronOre => [158, 92, 48],
+            Block::AetherCore => [92, 148, 176],
+            Block::Snow | Block::Ice => [120, 116, 120],
+            _ => [48, 44, 46],
+        },
+        PlanetTheme::AetherDesert => match surf {
+            // Warm golden dunes + sun-baked terracotta ridges.
+            Block::Sand => [204, 162, 76],
+            Block::Grass | Block::Dirt => [122, 128, 66],
+            Block::Wood => [96, 110, 56],
+            Block::Stone => [158, 92, 56],
+            Block::IronOre => [168, 100, 56],
+            Block::AetherCore => [86, 160, 178],
+            Block::Snow | Block::Ice => [196, 190, 168],
+            _ => [120, 96, 66],
+        },
+    }
+}
+
+impl MinimapCache {
+    const W: usize = 160;
+    const H: usize = 80;
+
+    fn ensure(
+        &mut self,
+        ctx: &egui::Context,
+        colony: &Colony,
+        fog_enabled: bool,
+    ) -> &egui::TextureHandle {
+        let key = (
+            colony.seed,
+            colony.sculpt_epoch,
+            colony.world.theme as u8,
+            colony.fog_epoch,
+            fog_enabled,
+        );
+        if self.tex.is_none() || self.key != key {
+            let theme = colony.world.theme;
+            let mut rgba = vec![0u8; Self::W * Self::H * 4];
+            for py in 0..Self::H {
+                let v = (py as f32 + 0.5) / Self::H as f32;
+                for px in 0..Self::W {
+                    let u = (px as f32 + 0.5) / Self::W as f32;
+                    let tile = sphere_to_tile(map_uv_to_dir(u, v));
+                    let h = colony.world.height(tile);
+                    let mut rgb = if colony.world.is_water(tile) {
+                        minimap_water(theme, h + 1 >= SEA_LEVEL)
+                    } else {
+                        let elev = ((h as i32 - SEA_LEVEL as i32).clamp(-2, 10)) as f32;
+                        let shade = (0.86 + elev * 0.032).clamp(0.75, 1.25);
+                        let base: [f32; 3] = minimap_terrain(theme, colony.world.surface_block(tile))
+                            .map(|c| c as f32);
+                        [
+                            (base[0] * shade).clamp(0.0, 255.0) as u8,
+                            (base[1] * shade).clamp(0.0, 255.0) as u8,
+                            (base[2] * shade).clamp(0.0, 255.0) as u8,
+                        ]
+                    };
+                    if fog_enabled {
+                        let disc = colony.discovered.get(tile.index()).copied().unwrap_or(255);
+                        if disc < 128 {
+                            let mist = 1.0 - disc as f32 / 255.0;
+                            let mist_col = [25.0, 38.0, 58.0];
+                            for (channel, fog_channel) in rgb.iter_mut().zip(mist_col) {
+                                *channel = ((*channel as f32) * (1.0 - mist)
+                                    + fog_channel * mist)
+                                    .clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                    }
+                    let idx = (py * Self::W + px) * 4;
+                    rgba[idx] = rgb[0];
+                    rgba[idx + 1] = rgb[1];
+                    rgba[idx + 2] = rgb[2];
+                    rgba[idx + 3] = 255;
+                }
+            }
+            let img = egui::ColorImage::from_rgba_unmultiplied([Self::W, Self::H], &rgba);
+            self.tex = Some(ctx.load_texture(
+                "globe_minimap_tex",
+                img,
+                egui::TextureOptions::LINEAR,
+            ));
+            self.key = key;
+        }
+        self.tex.as_ref().expect("minimap texture initialized")
+    }
+}
+
+/// Planetary lighting mode. Orbit follows the simulation day/night cycle;
+/// Day and Night are locked lighting modes for building and screenshots.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SunMode {
+    #[default]
+    Orbit,
+    Day,
+    Night,
+}
+
+impl SunMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Orbit => Self::Day,
+            Self::Day => Self::Night,
+            Self::Night => Self::Orbit,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Orbit => "Sun: Orbit",
+            Self::Day => "Sun: Day",
+            Self::Night => "Sun: Night",
+        }
+    }
+}
+
+pub struct HudState {
+    pub speed: u32,
+    pub last_speed: u32,
+    /// Legacy lock used by older callers; SunMode is the authoritative mode.
+    pub night: bool,
+    pub sun_mode: SunMode,
+    pub fog_of_war: bool,
+    pub tunnel_cutaway: bool,
+    pub follow_bot_id: Option<u32>,
+    pub muted: bool,
+    pub volume: f32,
+    pub tool: Tool,
+    pub brush: Brush,
+    /// Red-ghost reason shown next to the dock ("Need 4 Stone", ...).
+    pub build_reason: Option<String>,
+    /// M16 P2: the full Colony Overview dialog (Tab hotkey / top bar).
+    pub overview_open: bool,
+    /// M16 P2: active tab inside the Colony Overview dialog.
+    pub overview_tab: OverviewTab,
+    /// M16 P2: cycles through built instances when clicking [Locate].
+    pub locate_building_idx: usize,
+    /// App consumes + clears (New Seed request).
+    pub new_planet: bool,
+    /// M22: app consumes + clears — boot a fresh planet of this class
+    /// (the compact Biome cycle button / destination selector).
+    pub new_themed_planet: Option<PlanetTheme>,
+    /// M22: chosen destination biome for Starship deployment
+    /// (`None` = "Auto (New Biome)": deterministic fresh biome from seed).
+    pub next_planet_theme: Option<PlanetTheme>,
+    pub prev_stock: Vec<(Resource, u32)>,
+    pub prev_tick: u64,
+    /// Sim ticks per second at 1x speed (for +/s rates).
+    pub tick_rate: f32,
+    /// App consumes + clears (Home button -> glide back to the colony).
+    pub home_request: bool,
+    // ---- M10/M11 spectator + strategy visibility ----
+    /// Play Mode selector (Manual / Optimal / Learned AI).
+    pub play_mode: PlayMode,
+    /// Rolling civ-score history (sampled every 10 ticks by the app).
+    pub score_hist: score::ScoreHistory,
+    /// [Follow AI] camera toggle (ON by default in spectator modes).
+    pub follow_ai: bool,
+    /// Color-coded action timeline (newest first, max 6; click = fly to).
+    pub feed: Vec<FeedEntry>,
+    /// App consumes + clears: jump the camera to a feed entry's tile.
+    pub jump_request: Option<TileCoord>,
+    /// App consumes + clears (Recruit Bot dock button).
+    pub recruit_request: Option<BotKind>,
+    // ---- M13 selection / inspection ----
+    /// Building selected with the Inspect tool (golden ring + inspector).
+    pub selected_building: Option<TileCoord>,
+    /// Tile selected with the Inspect tool (compact tile inspector).
+    pub selected_tile: Option<TileCoord>,
+    // ---- M14 bot inspection ----
+    /// Bot selected with the Inspect tool (id key; golden ring tracks its
+    /// live tile + the Bot Inspector card shows its genome/lifespan).
+    pub selected_bot: Option<u32>,
+    // ---- M15 evolution lab & bot roster ----
+    /// Evolution Lab window toggle (live trait chart + active strains).
+    pub evo_graph_open: bool,
+    /// Right-hand Bot Roster overview panel toggle (expanded by default).
+    pub roster_open: bool,
+    /// Active sort column for the right-hand Bot Roster.
+    pub roster_sort: BotSort,
+    // ---- M18 planetary Survival Insights ----
+    /// Cached planet scan + ability ranking / facts (see [`InsightsCache`]).
+    pub insights_cache: InsightsCache,
+    // ---- Bottom-right clickable 360-degree globe minimap ----
+    /// Expanded by default; click [-] to collapse to a compact pill.
+    pub minimap_open: bool,
+    /// App consumes + clears: smoothly rotate globe camera to this direction.
+    pub minimap_dir_request: Option<glam::Vec3>,
+    /// Cached 160x80 terrain texture keyed by `(seed, sculpt_epoch)`.
+    pub minimap_cache: MinimapCache,
+    // ---- M19 Pass B: minimap resource overlays + god-game requests ----
+    /// Minimap overlay: draw living-bot dots (default ON).
+    pub map_show_bots: bool,
+    /// Minimap overlay: draw ore nodes (IronOre copper / AetherCore cyan).
+    pub map_show_ores: bool,
+    /// Minimap overlay: draw forest (Wood) nodes as bright-green dots.
+    pub map_show_forests: bool,
+    /// App consumes + clears: `Some(Some(tile))` sets the Rally Banner,
+    /// `Some(None)` clears it (minimap RMB / [Clear Rally]).
+    pub rally_request: Option<Option<TileCoord>>,
+    /// App consumes + clears: clone this bot id for 6 Planks.
+    pub clone_bot_request: Option<u32>,
+    /// App consumes + clears: LIFTOFF the fully assembled Colony Starship.
+    pub launch_request: bool,
+    // ---- M21 Pass B: starship stage build + mission complete modal ----
+    /// App consumes + clears: queue the next Colony Starship stage
+    /// (`GameAction::BuildRocketStage`, paid upfront).
+    pub build_rocket_stage_request: bool,
+    /// PLANET MASTERY — STARSHIP LAUNCHED! modal open (auto-opens ~3.2s
+    /// after liftoff; re-openable via [Mission Summary / Deploy]).
+    pub victory_modal_open: bool,
+    /// Prevents the auto-modal re-opening after [Keep Exploring].
+    pub victory_modal_shown: bool,
+    /// App consumes + clears: boot a FRESH planet seeded by the champion
+    /// crew (`Colony::new_with_seed_crew`).
+    pub deploy_new_planet_request: bool,
+    /// App consumes + clears: toggle favored species (triple breed weight).
+    pub favor_species_request: Option<String>,
+    /// App consumes + clears: save the colony to saves/colony_save.json.
+    pub save_request: bool,
+    /// App consumes + clears: load the saved colony.
+    pub load_request: bool,
+    /// App consumes + clears: rotate the planetary era (Era badge click).
+    pub cycle_era_request: bool,
+    // ---- M22 Pass B: F1 Cinema / Photo Mode ----
+    /// F1 hides ALL HUD panels (bars / minimap / modals) so the player can
+    /// admire the 360° planet, gliding bots, weather & liftoff unobstructed;
+    /// a tiny corner pill stays visible ("Cinema Mode — F1 to show HUD").
+    pub cinema_mode: bool,
+    // ---- M20 manual highway planner + modular autonomy ----
+    /// Pinned highway start tile (Tool::Highway; None = awaiting first click).
+    pub highway_start: Option<TileCoord>,
+    /// #1: live highway hover-preview tiles `(tile, kind)` mirrored from the
+    /// app each frame so the HUD can show the predicted ROAD-BURN reduction
+    /// (off-road drain x -> paved 0.45x) while the Highway tool is active.
+    pub highway_preview: Vec<(TileCoord, BlueprintKind)>,
+    /// M20: modular autonomy — auto building construction sites.
+    pub auto_build: bool,
+    /// M20: modular autonomy — auto roads / highways / earthworks.
+    pub auto_roads: bool,
+    /// M20: modular autonomy — auto bot recruitment.
+    pub auto_recruit: bool,
+}
+
+fn panel() -> egui::Frame {
+    egui::Frame::default()
+        .fill(Color32::from_rgba_unmultiplied(12, 16, 24, 214))
+        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(90, 110, 140, 120)))
+        .corner_radius(8.0)
+        .inner_margin(8.0)
+}
+
+/// One top-bar row: `|` separators + labelled buttons/toggles.
+fn bar_row(ui: &mut egui::Ui, row: impl FnOnce(&mut egui::Ui)) {
+    egui::Panel::top("hud_top").frame(panel()).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            row(ui);
+        });
+    });
+}
+
+fn sep(ui: &mut egui::Ui) {
+    ui.label(RichText::new("|").color(Color32::from_rgb(90, 105, 125)));
+}
+
+/// Colored toggle button (active = amber). Returns the raw egui Response
+/// so callers can read `.clicked()` and hang hover tooltips on it.
+fn toggle_btn(ui: &mut egui::Ui, active: bool, text: &str) -> egui::Response {
+    if active {
+        ui.add(
+            egui::Button::new(RichText::new(text).color(Color32::from_rgb(10, 14, 22)).strong())
+                .fill(Color32::from_rgb(110, 195, 255)),
+        )
+    } else {
+        ui.button(RichText::new(text))
+    }
+}
+
+/// M22: HUD accent color per planet class (expedition badges / selectors).
+fn theme_color(theme: PlanetTheme) -> Color32 {
+    match theme {
+        PlanetTheme::Terran => Color32::from_rgb(110, 235, 130),
+        PlanetTheme::Archipelago => Color32::from_rgb(60, 215, 195),
+        PlanetTheme::FrozenAlpine => Color32::from_rgb(150, 205, 255),
+        PlanetTheme::VolcanicIron => Color32::from_rgb(255, 130, 50),
+        PlanetTheme::AetherDesert => Color32::from_rgb(240, 190, 80),
+    }
+}
+
+/// Draw the whole HUD. `st` carries the app-synced state; requests flow back
+/// through it (app consumes + clears).
+pub fn draw(
+    ctx: &egui::Context,
+    colony: &Colony,
+    st: &mut HudState,
+    cam_dist: f32,
+    cam_focus_dir: glam::Vec3,
+) {
+    ctx.root_ui(|ui| {
+    // ---- M22 Pass B: Cinema / Photo Mode (F1) — skip EVERY HUD panel and
+    // render only a tiny, ultra-subtle corner pill so the player can admire
+    // the full 360° voxel planet, gliding bots, weather & Starship liftoff. ----
+    if st.cinema_mode {
+        egui::Area::new(egui::Id::unique("cinema_mode_pill"))
+            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(8.0, -8.0))
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                egui::Frame::default()
+                    .fill(Color32::from_rgba_unmultiplied(12, 16, 24, 120))
+                    .corner_radius(8.0)
+                    .inner_margin(6.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Cinema Mode — F1 to show HUD")
+                                .color(Color32::from_rgba_unmultiplied(150, 165, 185, 200))
+                                .size(10.5),
+                        );
+                    });
+            });
+        return;
+    }
+    // ---- #1: ROAD-BURN hover preview (Highway tool): predicted burn
+    // reduction along the planned corridor (off-road drain x -> paved 0.45x).
+    if st.tool == Tool::Highway && !st.highway_preview.is_empty() {
+        let era_drain = colony.era.offroad_drain_mult();
+        let theme_drain = colony.world.theme.offroad_drain_mult();
+        let n = st.highway_preview.len();
+        let paved = st
+            .highway_preview
+            .iter()
+            .filter(|(_, k)| matches!(k, BlueprintKind::Road { .. } | BlueprintKind::Ramp))
+            .count();
+        let sum_off: f32 = st
+            .highway_preview
+            .iter()
+            .map(|(t, _)| {
+                colony.world.surface_block(*t).energy_drain_mult() * era_drain * theme_drain
+            })
+            .sum();
+        let avg_off = (sum_off / n as f32).max(0.01);
+        let reduction = (1.0 - 0.45 / avg_off) * 100.0;
+        egui::Area::new(egui::Id::unique("road_burn_preview"))
+            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(8.0, -112.0))
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                panel().show(ui, |ui| {
+                    ui.label(
+                        RichText::new("ROAD BURN PREVIEW")
+                            .strong()
+                            .size(11.5)
+                            .color(Color32::from_rgb(120, 235, 255)),
+                    );
+                    ui.label(
+                        RichText::new(format!("{n} tiles ({paved} paved Road/Ramp)"))
+                            .size(10.5)
+                            .color(Color32::from_rgb(205, 215, 230)),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "off-road drain ~{avg_off:.2}x avg -> paved 0.45x"
+                        ))
+                        .size(10.5)
+                        .color(Color32::from_rgb(255, 200, 90)),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "burn reduction -{reduction:.0}%  (BridgeRunner -35% more)"
+                        ))
+                        .size(10.5)
+                        .color(Color32::from_rgb(120, 235, 165)),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "era {} x{era_drain:.2} | theme x{theme_drain:.2}",
+                            colony.era.name()
+                        ))
+                        .size(9.5)
+                        .color(Color32::from_rgb(150, 165, 185)),
+                    );
+                });
+            });
+    }
+    // ---- top bar 1: Raw | Refined | Tool | Tech (ASCII-only) ----
+    bar_row(ui, |ui| {
+        for r in Resource::ALL {
+            if r == Resource::Planks {
+                // Raw | Refined separator.
+                sep(ui);
+            }
+            let have = colony.stockpile.get(r);
+            let rate = st
+                .prev_stock
+                .iter()
+                .find(|(pr, _)| *pr == r)
+                .map(|(_, v)| have as i64 - *v as i64)
+                .unwrap_or(0);
+            let mut txt = format!("{} {}", r.name(), have);
+            if rate > 0 {
+                txt.push_str(&format!(" (+{})", rate));
+            }
+            ui.label(RichText::new(txt).color(Color32::from_rgb(225, 232, 240)));
+        }
+        sep(ui);
+        let eff_tier = colony.tools.effective();
+        let has_ws = colony.buildings.iter().any(|b| b.kind == Building::Workshop);
+        let tool_tip = match eff_tier {
+            0 if !has_ws => "Current pickaxe: BareHands (Wood only)\nBuild a Workshop (6 Planks) to auto-craft WoodPick -> StonePick -> IronPick!".to_string(),
+            0 => "Workshop auto-crafts WoodPick as soon as you have 4 Planks (unlocks Stone mining)".to_string(),
+            1 => "Workshop auto-crafts StonePick as soon as you have 4 Planks + 4 StoneBricks (unlocks IronOre)".to_string(),
+            2 => "Workshop auto-crafts IronPick as soon as you have 4 Planks + 4 IronIngots (unlocks AetherCore!)".to_string(),
+            _ => "Max pickaxe tier (IronPick) — bots can mine Wood, Stone, IronOre, and AetherCore!".to_string(),
+        };
+        ui.label(
+            RichText::new(format!(
+                "Tool: {}",
+                crate::sim::tools::tier_name(eff_tier)
+            ))
+            .color(Color32::from_rgb(255, 210, 130)),
+        )
+        .on_hover_text(tool_tip);
+        sep(ui);
+        let next = colony.tech.next();
+        let tech_txt = match next {
+            Some(t) => format!(
+                "Tech: {} {} ({}/{})",
+                t.name(),
+                if colony.tech.researched.contains(&t) { "[x]" } else { "" },
+                colony.tech.progress,
+                t.cost()
+            ),
+            None => "Tech: all researched".into(),
+        };
+        let (lab_sci, res_sci, spire_sci) = colony.science_breakdown();
+        let total_sci = lab_sci + res_sci + spire_sci;
+        ui.label(RichText::new(tech_txt).color(Color32::from_rgb(170, 210, 255)))
+            .on_hover_text(format!(
+                "Science rate: +{total_sci}/tick (Labs +{lab_sci} | Staffed Researchers +{res_sci} | Aether Spires +{spire_sci})\nEach ResearchLab can staff up to 2 Researcher bots (+1 science/tick each)!"
+            ));
+        if toggle_btn(ui, st.overview_open, "Overview (Tab)").clicked() {
+            st.overview_open = !st.overview_open;
+        }
+    });
+
+    // ---- top bar 2: pause + 1x..1000x log slider / 24h clock / era / night / mute / seed / play / auto ----
+    bar_row(ui, |ui| {
+        ui.spacing_mut().slider_width = 62.0;
+        ui.spacing_mut().item_spacing.x = 5.0;
+        if ui.button(if st.speed == 0 { ">" } else { "||" }).clicked() {
+            if st.speed == 0 {
+                st.speed = st.last_speed.max(1);
+            } else {
+                st.last_speed = st.speed;
+                st.speed = 0;
+            }
+        }
+        let mut spd = if st.speed == 0 { st.last_speed.max(1) } else { st.speed };
+        let resp = ui.add(
+            egui::Slider::new(&mut spd, 1..=1000)
+                .logarithmic(true)
+                .suffix("x")
+                .clamping(egui::SliderClamping::Always),
+        );
+        if resp.changed() {
+            st.speed = spd;
+            st.last_speed = spd;
+        }
+        sep(ui);
+        ui.label(
+            RichText::new(colony.clock_string())
+                .color(Color32::from_rgb(255, 220, 140))
+                .strong(),
+        );
+        // ---- M19 Pass B: planetary Era badge (era-colored; click = rotate
+        // era; hover = remaining days/time + full effect summary) ----
+        let era = colony.era;
+        let (era_txt, era_col) = match era {
+            crate::sim::WorldEra::Temperate => ("Era: Temperate", Color32::from_rgb(205, 235, 210)),
+            crate::sim::WorldEra::SolarFlare => ("Era: Solar Flare", Color32::from_rgb(255, 180, 80)),
+            crate::sim::WorldEra::BloomRain => ("Era: Bloom Rain", Color32::from_rgb(90, 235, 190)),
+            crate::sim::WorldEra::DeepFrost => ("Era: Deep Frost", Color32::from_rgb(150, 205, 255)),
+        };
+        let era_resp = ui.add(
+            egui::Label::new(RichText::new(era_txt).color(era_col).strong().size(11.5))
+                .sense(egui::Sense::click()),
+        );
+        // Remaining era time: ERA_DURATION_TICKS = 1,440 ticks = 3 in-game
+        // days at 480 ticks/day; 20 ticks = 1 in-game hour.
+        let rem = crate::sim::ERA_DURATION_TICKS.saturating_sub(colony.era_ticks);
+        let era_resp = era_resp.on_hover_text(format!(
+            "{} era | {}d {}h remaining\n{}\nClick: rotate to the next era",
+            era.name(),
+            rem / 480,
+            (rem % 480) / 20,
+            era.effect_summary()
+        ));
+        if era_resp.clicked() {
+            st.cycle_era_request = true;
+        }
+        sep(ui);
+        if ui.button(st.sun_mode.label()).on_hover_text(
+            "Cycle planetary sunlight: Orbit -> Day -> Night -> Orbit",
+        ).clicked() {
+            st.set_sun_mode(st.sun_mode.next());
+        }
+        sep(ui);
+        if toggle_btn(ui, st.fog_of_war, "Fog").clicked() {
+            st.fog_of_war = !st.fog_of_war;
+        }
+        if toggle_btn(ui, st.tunnel_cutaway, "Cutaway")
+            .on_hover_text("Toggle tunnel roof cutaway view (U) to see inside carved mountain tunnels")
+            .clicked()
+        {
+            st.tunnel_cutaway = !st.tunnel_cutaway;
+        }
+        sep(ui);
+        if toggle_btn(ui, st.muted, if st.muted { "Mute" } else { "Vol" }).clicked() {
+            st.muted = !st.muted;
+        }
+        ui.add(egui::Slider::new(&mut st.volume, 0.0..=1.0).show_value(false));
+        sep(ui);
+        if ui.button("New Seed").on_hover_text("Generate a fresh random planet seed").clicked() {
+            st.new_planet = true;
+        }
+        // ---- M22: compact Biome cycle button (~58px) — click cycles the
+        // planet class (Terran -> Ocean -> Alpine -> Volcanic -> Desert)
+        // and immediately boots a fresh planet of that class. ----
+        let cur_theme = colony.world.theme;
+        let next_theme = PlanetTheme::ALL
+            .iter()
+            .position(|&t| t == cur_theme)
+            .map(|i| PlanetTheme::ALL[(i + 1) % PlanetTheme::ALL.len()])
+            .unwrap_or(PlanetTheme::Archipelago);
+        let biome_tip = format!(
+            "Planet classes: {}\nClick: boot a fresh {} planet",
+            PlanetTheme::ALL
+                .iter()
+                .map(|t| t.short_tag())
+                .collect::<Vec<_>>()
+                .join(" / "),
+            next_theme.name()
+        );
+        let biome_resp = ui.add(
+            egui::Button::new(
+                RichText::new(cur_theme.short_tag())
+                    .color(theme_color(cur_theme))
+                    .strong()
+                    .size(11.0),
+            )
+            .min_size(Vec2::new(58.0, 0.0)),
+        );
+        // (egui 0.38: on_hover_text consumes the Response.)
+        let biome_resp = biome_resp.on_hover_text(biome_tip);
+        if biome_resp.clicked() {
+            st.new_themed_planet = Some(next_theme);
+        }
+        // ---- M19 Pass B: save / load the colony ----
+        let save_resp = ui.button("Save").on_hover_text("Save colony to saves/colony_save.json");
+        if save_resp.clicked() {
+            st.save_request = true;
+        }
+        let load_resp = ui.button("Load").on_hover_text("Load saved colony");
+        if load_resp.clicked() {
+            st.load_request = true;
+        }
+        sep(ui);
+        ui.label("Play:");
+        for mode in [PlayMode::Manual, PlayMode::SimOptimal, PlayMode::SimLearned] {
+            if toggle_btn(ui, st.play_mode == mode, mode.label()).clicked() {
+                st.play_mode = mode;
+                // M20: Play Mode buttons double as 1-click autonomy presets.
+                match mode {
+                    PlayMode::Manual => {
+                        st.auto_build = false;
+                        st.auto_roads = false;
+                        st.auto_recruit = false;
+                    }
+                    PlayMode::SimOptimal => {
+                        st.auto_build = true;
+                        st.auto_roads = true;
+                        st.auto_recruit = true;
+                    }
+                    PlayMode::SimLearned => {}
+                }
+                // Follow AI defaults ON when switching to a spectator mode.
+                if mode != PlayMode::Manual {
+                    st.follow_ai = true;
+                }
+            }
+        }
+        // M20: modular autonomy toggles beside the Play modes (hidden for
+        // Learned AI — its learned policy drives everything).
+        if st.play_mode != PlayMode::SimLearned {
+            // If code switched to Optimal programmatically with all 3 flags still
+            // false (e.g. playtest), honor Optimal by enabling all three.
+            if st.play_mode == PlayMode::SimOptimal
+                && !st.auto_build
+                && !st.auto_roads
+                && !st.auto_recruit
+            {
+                st.auto_build = true;
+                st.auto_roads = true;
+                st.auto_recruit = true;
+            }
+            sep(ui);
+            ui.label("Auto:");
+            let mut auto_changed = false;
+            if toggle_btn(ui, st.auto_build, "Build")
+                .on_hover_text("Auto-place buildings, Chargers, Labs & satellite CityHubs")
+                .clicked()
+            {
+                st.auto_build = !st.auto_build;
+                auto_changed = true;
+            }
+            if toggle_btn(ui, st.auto_roads, "Roads")
+                .on_hover_text("Auto-plan highways, bridges, cuts, fills & tunnels")
+                .clicked()
+            {
+                st.auto_roads = !st.auto_roads;
+                auto_changed = true;
+            }
+            if toggle_btn(ui, st.auto_recruit, "Bots")
+                .on_hover_text("Auto-recruit Miners, Haulers & Researchers")
+                .clicked()
+            {
+                st.auto_recruit = !st.auto_recruit;
+                auto_changed = true;
+            }
+            if auto_changed {
+                // Keep PlayMode in sync: ANY toggle ON => Optimal, ALL OFF => Manual.
+                st.play_mode = if st.auto_build || st.auto_roads || st.auto_recruit {
+                    PlayMode::SimOptimal
+                } else {
+                    PlayMode::Manual
+                };
+            }
+        }
+        // M16 P2: [Follow] only matters when autonomy or Learned AI is active.
+        if st.play_mode != PlayMode::Manual {
+            sep(ui);
+            if toggle_btn(ui, st.follow_ai, "Follow")
+                .on_hover_text("Follow AI camera to newest action beacon")
+                .clicked()
+            {
+                st.follow_ai = !st.follow_ai;
+            }
+        }
+    });
+
+    // ---- bottom dock: tools + brush + build row + recruit ----
+    egui::Panel::bottom("hud_dock").frame(panel()).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Tool:");
+            for tool in [
+                Tool::Inspect,
+                Tool::Cut,
+                Tool::Fill,
+                Tool::Tunnel,
+                Tool::Demolish,
+                Tool::Highway,
+            ] {
+                let resp = toggle_btn(ui, st.tool == tool, &format!("{} [{}]", tool.label(), tool.hotkey()));
+                if resp.clicked() {
+                    st.tool = tool;
+                    st.build_reason = None;
+                    // M20: leaving the Highway tool clears any pinned start.
+                    if tool != Tool::Highway {
+                        st.highway_start = None;
+                    }
+                }
+                resp.on_hover_text(tool.on_hover_text());
+            }
+            // M17 P2: context-aware brush controls — Brush only appears for
+            // the tools that actually use them (clean Inspect/Build).
+            if matches!(st.tool, Tool::Cut | Tool::Fill | Tool::Demolish) {
+                sep(ui);
+                ui.label("Brush:");
+                for b in [Brush::B1, Brush::B3] {
+                    if toggle_btn(ui, st.brush == b, b.label()).clicked() {
+                        st.brush = b;
+                    }
+                }
+            }
+            sep(ui);
+            ui.label("Build:");
+            for kind in BUILD_ROW {
+                let active = st.tool == Tool::Build(kind);
+                let resp = if active {
+                    ui.add(
+                        egui::Button::new(
+                            RichText::new(kind.name())
+                                .color(Color32::from_rgb(10, 14, 22))
+                                .strong(),
+                        )
+                        .fill(Color32::from_rgb(110, 195, 255)),
+                    )
+                } else {
+                    ui.button(kind.name())
+                };
+                if resp.clicked() {
+                    st.tool = Tool::Build(kind);
+                    st.build_reason = None;
+                    st.highway_start = None;
+                }
+                // M16 P2: rich hover tooltip (Name | Category + cost + effect).
+                let cost_txt = kind
+                    .cost()
+                    .iter()
+                    .map(|(r, n)| format!("{n} {}", r.name()))
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+                let cost_txt = if cost_txt.is_empty() {
+                    "Pre-built".to_string()
+                } else {
+                    cost_txt
+                };
+                resp.on_hover_text(format!(
+                    "{} | {}\nCost: {}\nEffect: {}",
+                    kind.name(),
+                    kind.category(),
+                    cost_txt,
+                    kind.recipe_summary()
+                ));
+            }
+            sep(ui);
+            ui.label("Recruit:");
+            for kind in [BotKind::Miner, BotKind::Hauler, BotKind::Researcher] {
+                let resp = ui.button(kind.name());
+                if resp.clicked() {
+                    st.recruit_request = Some(kind);
+                }
+                // M16 P2: exact recruitment cost + role in the tooltip.
+                let cost_txt = crate::sim::actions::recruit_cost(kind)
+                    .iter()
+                    .map(|(r, n)| format!("{n} {}", r.name()))
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+                let role = match kind {
+                    BotKind::Miner => "Chops Wood, mines Stone/Ore/Crystal",
+                    BotKind::Hauler => "Hauls deposits to storage + refiners",
+                    BotKind::Researcher => "Patrols + generates Science",
+                };
+                resp.on_hover_text(format!(
+                    "{} | Cost: {}\nRole: {role}",
+                    kind.name(),
+                    cost_txt
+                ));
+            }
+            if let Some(reason) = &st.build_reason {
+                ui.label(RichText::new(reason).color(Color32::from_rgb(255, 120, 100)));
+            }
+        });
+    });
+
+    // ---- Civ Score & AI Strategy card (floating top-right) ----
+    let civ_resp = egui::Area::new(egui::Id::unique("civ_score_card"))
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 74.0))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            panel().show(ui, |ui| {
+                ui.set_width(230.0);
+                let max_h = (ctx.content_rect().height() - 28.0).max(220.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("civ_score_scroll")
+                    .max_height(max_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+            let s = score::CivScore::compute(colony);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("CIV SCORE").color(Color32::from_rgb(255, 200, 90)));
+                ui.with_layout(egui::Layout::right_to_left(Align::RIGHT), |ui| {
+                    ui.label(RichText::new(format!("Total {}", score::commas(s.total))).color(Color32::WHITE));
+                });
+            });
+            ui.separator();
+            // 4-category breakdown.
+            let cats = [
+                ("Structures", s.structures),
+                ("Resources", s.resources),
+                ("Population", s.population),
+                ("Technology", s.technology),
+            ];
+            // Age I..V + Quest ladder progress on one crisp header row.
+            let quests = crate::ai::strategy::all_quests(colony);
+            let qdone = quests.iter().filter(|q| q.done).count();
+            let (_age_num, age_label) = crate::sim::tech::current_age(colony);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Age {age_label}"))
+                        .color(Color32::from_rgb(130, 220, 255))
+                        .strong()
+                        .size(11.0),
+                );
+                ui.with_layout(egui::Layout::right_to_left(Align::RIGHT), |ui| {
+                    ui.label(
+                        RichText::new(format!("Quests {qdone}/{}", quests.len()))
+                            .color(Color32::from_rgb(255, 200, 90))
+                            .size(11.0),
+                    );
+                });
+            });
+            for (name, v) in cats {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(name).color(Color32::from_rgb(180, 195, 215)));
+                    ui.with_layout(egui::Layout::right_to_left(Align::RIGHT), |ui| {
+                        ui.label(score::commas(v));
+                    });
+                });
+            }
+            // M21: Space Program score + always-visible Starship Stage N/4
+            // progress bar so both Age and Rocket Stage are clear from Day 1.
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Space Program").color(Color32::from_rgb(255, 175, 110)));
+                ui.with_layout(egui::Layout::right_to_left(Align::RIGHT), |ui| {
+                    ui.label(score::commas(s.space_program));
+                });
+            });
+            let stage_txt = if colony.starship_launched {
+                "Starship LAUNCHED (100%)".to_string()
+            } else if let Some((st_num, frac)) = colony.rocket_stage_in_progress() {
+                format!(
+                    "Starship Stage {}/4 -> S{} ({:.0}%)",
+                    colony.starship_stage.min(4),
+                    st_num,
+                    frac * 100.0
+                )
+            } else {
+                format!(
+                    "Starship Stage {}/4 ({}%)",
+                    colony.starship_stage.min(4),
+                    s.rocket_readiness_pct
+                )
+            };
+            let bar_col = if colony.starship_launched {
+                Color32::from_rgb(90, 235, 165)
+            } else if colony.can_launch_starship() {
+                Color32::from_rgb(255, 205, 80)
+            } else {
+                Color32::from_rgb(235, 130, 65)
+            };
+            ui.add(
+                egui::ProgressBar::new(s.rocket_readiness_pct as f32 / 100.0)
+                    .desired_height(14.0)
+                    .fill(bar_col)
+                    .text(
+                        RichText::new(stage_txt)
+                            .color(Color32::from_rgb(245, 248, 255))
+                            .size(10.5)
+                            .strong(),
+                    ),
+            );
+            // M21 Pass B: one-click starship stage assembly (Manual AND
+            // Optimal modes) — the exact upfront cost lives in the
+            // hover tooltip; clicking queues `BuildRocketStage`.
+            if let Some(next) = colony.next_rocket_stage() {
+                let afford = colony.can_afford_rocket_stage(next);
+                let cost_txt = rocket_stage_cost(next)
+                    .iter()
+                    .map(|(r, n)| format!("{n} {}", r.name()))
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+                let resp = ui
+                    .button(RichText::new(format!(
+                        "[Build Stage {next}: {}]",
+                        rocket_stage_name(next)
+                    ))
+                    .color(if afford {
+                        Color32::from_rgb(120, 230, 140)
+                    } else {
+                        Color32::from_rgb(150, 165, 185)
+                    }))
+                    .on_hover_text(format!("Cost: {cost_txt}"));
+                if resp.clicked() && afford {
+                    st.build_rocket_stage_request = true;
+                }
+            }
+            // M21 Pass B: re-open the mission summary / deploy modal
+            // anytime after liftoff.
+            if colony.starship_launched
+                && ui
+                    .button(RichText::new("[Mission Summary / Deploy]").color(Color32::from_rgb(255, 200, 90)))
+                    .clicked()
+            {
+                st.victory_modal_open = true;
+            }
+            // M21: the player's final click — LIFTOFF!
+            if colony.can_launch_starship()
+                && ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("[LAUNCH STARSHIP!]")
+                                .strong()
+                                .color(Color32::from_rgb(12, 16, 24)),
+                        )
+                        .fill(Color32::from_rgb(255, 195, 75)),
+                    )
+                    .clicked()
+            {
+                st.launch_request = true;
+            }
+            // Filled sparkline with min/max labels.
+            let hist = &st.score_hist.history;
+            if hist.len() >= 2 {
+                let (lo, hi) = hist.iter().fold((u64::MAX, 0u64), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+                ui.label(
+                    RichText::new(format!("min {} - max {}", score::commas(lo), score::commas(hi)))
+                        .color(Color32::from_rgb(150, 165, 185))
+                        .size(11.0),
+                );
+                let (resp, _) = ui.allocate_exact_size(Vec2::new(210.0, 34.0), egui::Sense::hover());
+                let span = (hi.saturating_sub(lo)).max(1) as f32;
+                let pts: Vec<Pos2> = hist
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| {
+                        let x = resp.left() + resp.width() * i as f32 / (hist.len() - 1).max(1) as f32;
+                        let y = resp.bottom() - resp.height() * (v.saturating_sub(lo)) as f32 / span;
+                        Pos2::new(x, y)
+                    })
+                    .collect();
+                // Filled area under the line.
+                let mut fill = pts.clone();
+                fill.push(Pos2::new(resp.right(), resp.bottom()));
+                fill.push(Pos2::new(resp.left(), resp.bottom()));
+                ui.painter().add(egui::Shape::convex_polygon(
+                    fill,
+                    Color32::from_rgba_unmultiplied(255, 200, 90, 60),
+                    Stroke::NONE,
+                ));
+                for w in pts.windows(2) {
+                    ui.painter().add(egui::Shape::LineSegment {
+                        points: [w[0], w[1]],
+                        stroke: Stroke::new(1.5, Color32::from_rgb(255, 200, 90)),
+                    });
+                }
+            }
+            ui.separator();
+            // ---- AI strategy: Goal + Colony counts + milestones ----
+            if st.play_mode == PlayMode::SimOptimal {
+                let goal = crate::ai::strategy::OptimalAgent::current_goal(colony);
+                ui.label(RichText::new(format!("Goal: {goal}")).color(Color32::from_rgb(140, 230, 160)));
+            } else if st.play_mode == PlayMode::SimLearned {
+                let goal = crate::ai::learner::learned_goal(colony);
+                ui.label(RichText::new(format!("Goal: {goal}")).color(Color32::from_rgb(140, 230, 160)));
+            }
+            let count = |k: Building| colony.buildings.iter().filter(|b| b.kind == k).count();
+            ui.label(
+                RichText::new(format!(
+                    "Tool: {} | Cities: {} | Bots: {}/{}",
+                    crate::sim::tools::tier_name(colony.tools.effective()),
+                    colony.cities().len(),
+                    colony.bots.len(),
+                    colony.bot_cap(),
+                ))
+                .color(Color32::from_rgb(255, 210, 130))
+                .size(11.0),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "Store W{} S{} O{} C{} | Refine Saw{} Cut{} Smelt{} Ref{} | Lab{}",
+                    count(Building::WoodStorage),
+                    count(Building::StoneStorage),
+                    count(Building::OreStorage),
+                    count(Building::CrystalStorage),
+                    count(Building::Sawmill),
+                    count(Building::Stonecutter),
+                    count(Building::Smelter),
+                    count(Building::AetherRefinery),
+                    count(Building::ResearchLab),
+                ))
+                .color(Color32::from_rgb(190, 205, 225))
+                .size(11.0),
+            );
+            // Contextual strategy hint (only shown when a key bottleneck hits,
+            // making Workshop auto-crafting, road penalties, Dirt/Cut, and
+            // GLOBE MAP [Ores] + Rally intuitive without HUD clutter).
+            let any_low = colony.bots.iter().any(|b| b.is_depleted());
+            let tip: Option<&'static str> = if colony.can_launch_starship() {
+                Some("Tip: Press [LAUNCH STARSHIP!] to deploy Top 4 bots to a new world")
+            } else if any_low && count(Building::ChargingStation) == 0 {
+                Some("Tip: Build Charger (4P+4B) & Roads — off-road drains 3-8x faster!")
+            } else if colony.tools.effective() == 0
+                && count(Building::Sawmill) >= 1
+                && count(Building::Workshop) == 0
+            {
+                Some("Tip: Build Workshop (6P) — auto-crafts picks as materials arrive")
+            } else if count(Building::Stonecutter) >= 1
+                && colony.stockpile.get(Resource::StoneBrick) == 0
+                && colony.stockpile.get(Resource::Dirt) == 0
+            {
+                Some("Tip: Cut [2] on hills is free & yields Dirt to Fill [3] beaches/valleys")
+            } else if count(Building::AetherRefinery) >= 1
+                && colony.stockpile.get(Resource::AetherCell) < 14
+                && colony.starship_stage < 4
+            {
+                Some("Tip: Toggle GLOBE MAP [Ores] + RMB Rally Banner on cyan Aether veins")
+            } else {
+                None
+            };
+            if let Some(t) = tip {
+                ui.label(
+                    RichText::new(t)
+                        .color(Color32::from_rgb(135, 225, 210))
+                        .size(10.5),
+                );
+            }
+            let milestones = crate::ai::strategy::OptimalAgent::colony_milestones(colony);
+            // ---- M13 NEXT QUEST (gold header; visible in ALL modes) ----
+            let q = crate::ai::strategy::current_quest(colony);
+            ui.label(
+                RichText::new(format!("QUEST [{}/{}]: {}", q.step, q.total, q.title))
+                    .color(Color32::from_rgb(255, 190, 70))
+                    .size(11.0),
+            );
+            ui.label(
+                RichText::new(format!("Unlocks: {}", q.unlocks))
+                    .color(Color32::from_rgb(205, 180, 120))
+                    .size(11.0),
+            );
+            ui.label(
+                RichText::new(&q.progress)
+                    .color(Color32::from_rgb(210, 220, 235))
+                    .size(11.0),
+            );
+            if !milestones.is_empty() {
+                ui.label(RichText::new("Milestones:").color(Color32::from_rgb(160, 175, 195)).size(11.0));
+                for m in milestones.iter().take(3) {
+                    ui.label(RichText::new(format!("> {m}")).color(Color32::from_rgb(210, 220, 235)).size(11.0));
+                }
+            }
+            // ---- M14/M15 EVOLUTION readout + Evolution Lab toggle ----
+            let evo = colony.evolution_stats();
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "EVO: Gen {} | Born {} | Low {}",
+                        evo.max_gen, evo.births, evo.depleted_count
+                    ))
+                    .color(Color32::from_rgb(150, 235, 200))
+                    .size(11.0),
+                );
+                if toggle_btn(ui, st.evo_graph_open, "[Lab]").clicked() {
+                    st.evo_graph_open = !st.evo_graph_open;
+                }
+                if toggle_btn(ui, st.roster_open, "[Bots]").clicked() {
+                    st.roster_open = !st.roster_open;
+                }
+                // M18: [Insights] opens the Colony Overview straight on the
+                // Survival Insights tab (and toggles it off when already open).
+                let insights_active =
+                    st.overview_open && st.overview_tab == OverviewTab::Insights;
+                if toggle_btn(ui, insights_active, "[Insights]").clicked() {
+                    if insights_active {
+                        st.overview_open = false;
+                    } else {
+                        st.overview_tab = OverviewTab::Insights;
+                        st.overview_open = true;
+                    }
+                }
+            });
+            ui.label(
+                RichText::new(format!(
+                    "Spd {:.2} Mine {:.2} Road {:.0}% Ore {:.0}%",
+                    evo.avg_speed,
+                    evo.avg_mining,
+                    evo.avg_road_affinity * 100.0,
+                    evo.avg_ore_bias * 100.0
+                ))
+                .color(Color32::from_rgb(140, 215, 185))
+                .size(11.0),
+            );
+            // ---- M18: 1-line teaser for the #1 strongest survival ability on
+            // this planet (cached: planet scan keyed by sculpt/network epoch,
+            // ranking refreshed every INSIGHTS_REFRESH_TICKS ticks). ----
+            let insights_open = st.overview_open && st.overview_tab == OverviewTab::Insights;
+            if let Some(ins) = st.insights_cache.ensure(colony, insights_open)
+                && let Some(top) = ins.abilities.first()
+            {
+                ui.label(
+                    RichText::new(format!(
+                        "Top Ability: {} ({:.0}/100)",
+                        top.name, top.score
+                    ))
+                    .color(Color32::from_rgb(255, 210, 130))
+                    .size(11.0),
+                );
+            }
+            // ---- color-coded action feed (click = fly to tile) ----
+            ui.separator();
+            ui.label(RichText::new("Action Feed").color(Color32::from_rgb(160, 175, 195)).size(11.0));
+            if st.feed.is_empty() {
+                ui.label(RichText::new("(no actions yet)").color(Color32::from_rgb(120, 132, 150)).size(11.0));
+            }
+            for entry in st.feed.iter().take(3) {
+                let tag = entry.kind.tag();
+                let col = feed_color(entry.kind);
+                let txt = format!("{tag} {}", entry.label);
+                let resp = ui.horizontal(|ui| {
+                    ui.label(RichText::new(&txt).color(col).size(11.0))
+                }).response;
+                if resp.clicked() && entry.tile.is_some() {
+                    st.jump_request = entry.tile;
+                }
+            }
+                });
+            });
+        });
+
+    // ---- Right-hand Bot Roster overview (all bots with score + attributes) ----
+    bot_roster_card(ctx, colony, st, civ_resp.response.rect);
+
+    // ---- Bottom-right clickable 360-degree Globe Minimap (shows all bots,
+    // cities & roads; click or drag to rotate the globe straight to them) ----
+    globe_minimap_card(ctx, colony, st, cam_focus_dir, civ_resp.response.rect);
+
+    // ---- M16 P2 CITIES card (floating top-left under bars): clean,
+    // dedicated city list — each row glides the camera to that city and
+    // shows its local bot count so the player sees WHERE the bots are. ----
+    egui::Area::new(egui::Id::unique("cities_card_float"))
+        .anchor(egui::Align2::LEFT_TOP, egui::vec2(8.0, 74.0))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            panel().show(ui, |ui| {
+                ui.set_width(155.0);
+                let cities = colony.cities();
+                // ---- M22 expedition badge: Planet #N | <class> ----
+                let ptheme = colony.world.theme;
+                let dynasty_badge = if colony.dynasty.planets_launched() > 0 {
+                    format!(" | Dynasty: {}", colony.dynasty.planets_launched())
+                } else {
+                    String::new()
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "Planet #{} | {}{}",
+                        colony.planet_index,
+                        ptheme.short_tag(),
+                        dynasty_badge
+                    ))
+                    .color(theme_color(ptheme))
+                    .strong()
+                    .size(11.0),
+                )
+                .on_hover_text(format!("{}\n{}", ptheme.name(), ptheme.description()));
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "CITIES ({}/{})",
+                            cities.len(),
+                            crate::sim::MAX_CITIES
+                        ))
+                        .color(Color32::from_rgb(255, 200, 90))
+                        .strong()
+                        .size(11.5),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::RIGHT), |ui| {
+                        if ui.small_button("[Overview]").clicked() {
+                            st.overview_tab = OverviewTab::CitiesWorld;
+                            st.overview_open = true;
+                        }
+                    });
+                });
+                ui.separator();
+                for city in &cities {
+                    // Local bots within radius 14 of the hub (at-a-glance
+                    // bot distribution across cities).
+                    let local_bots = colony
+                        .bots
+                        .iter()
+                        .filter(|b| crate::sim::pathfinding::heuristic(b.tile, city.hub) <= 14)
+                        .count();
+                    // M19 Pass B: city specialization tag next to the bot
+                    // count; hover shows the full specialty + live bonus.
+                    // M22 Pass B: satellite rows carry a tiny link badge —
+                    // [Link] (vivid emerald-cyan) when the hub shares the
+                    // capital's flat-walkable component, [Unlinked] (muted
+                    // grey) otherwise.
+                    let (badge, badge_col): (&str, Option<Color32>) = if city.is_capital {
+                        ("", None)
+                    } else if colony.same_component(colony.core_tile, city.hub) {
+                        (" [Link]", Some(Color32::from_rgb(80, 255, 210)))
+                    } else {
+                        (" [Unlinked]", Some(Color32::from_rgb(130, 140, 155)))
+                    };
+                    let label = if city.is_capital {
+                        format!("* {} ({local_bots}) [{}]", city.name, city.specialty.tag())
+                    } else {
+                        format!(
+                            "{} ({local_bots}) [{}]{}",
+                            city.name,
+                            city.specialty.tag(),
+                            badge
+                        )
+                    };
+                    let mut text = RichText::new(&label).size(11.0);
+                    if let Some(c) = badge_col {
+                        text = text.color(c);
+                    }
+                    let resp = ui.add(egui::Button::new(text)).on_hover_text(format!(
+                        "{} [{}]\n{}",
+                        city.specialty.name(),
+                        city.specialty.tag(),
+                        if city.is_capital {
+                            city.specialty.bonus_desc().to_string()
+                        } else if badge_col == Some(Color32::from_rgb(80, 255, 210)) {
+                            format!(
+                                "{}\nBridge-connected to Capital! +20% Refining & +1 Science/tick",
+                                city.specialty.bonus_desc()
+                            )
+                        } else {
+                            format!(
+                                "{}\nBuild a highway/bridge to Capital for +20% network bonus",
+                                city.specialty.bonus_desc()
+                            )
+                        }
+                    ));
+                    if resp.clicked() {
+                        st.jump_request = Some(city.hub);
+                    }
+                }
+                // M22 Pass B: 1-line network bonus summary (connected cities).
+                let connected = colony.connected_satellite_cities();
+                if connected > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "Network Bonus: +{}% Refine | +{} Sci/t",
+                            connected * 20,
+                            connected
+                        ))
+                        .color(Color32::from_rgb(80, 255, 210))
+                        .strong()
+                        .size(10.5),
+                    );
+                }
+                ui.separator();
+                if ui.small_button("Home (colony)").clicked() {
+                    st.home_request = true;
+                }
+            });
+        });
+
+    // ---- M14 Bot Inspector / M13 Building+Tile Inspector ----
+    if !bot_inspector(ctx, colony, st) {
+        building_inspector(ctx, colony, st);
+    }
+
+    // ---- M15 Evolution Lab (live trait chart + active strains) ----
+    if st.evo_graph_open {
+        evo_lab_window(ctx, colony, st);
+    }
+
+    // ---- M16 P2: full Colony Overview dialog (Tab hotkey / [Overview]) ----
+    if st.overview_open {
+        colony_overview_window(ctx, colony, st);
+    }
+
+    // ---- M21 Pass B: PLANET MASTERY — STARSHIP LAUNCHED! modal ----
+    if st.victory_modal_open {
+        victory_modal_window(ctx, colony, st);
+    }
+
+    // ---- controls pill (above bottom dock, never overlapping) ----
+    egui::Area::new(egui::Id::unique("controls_pill"))
+        .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(8.0, -76.0))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            egui::Frame::default()
+                .fill(Color32::from_rgba_unmultiplied(12, 16, 24, 200))
+                .corner_radius(8.0)
+                .inner_margin(6.0)
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("LMB drag turn globe / click inspect - RMB orbit - WASD glide - Wheel zoom - Tab overview - Esc close - H home - F1 cinema")
+                            .color(Color32::from_rgb(150, 165, 185))
+                            .size(11.0),
+                    );
+                });
+        });
+
+    // ---- stockpile rate bookkeeping ----
+    if st.prev_tick != colony.tick_count {
+        st.prev_tick = colony.tick_count;
+        st.prev_stock = Resource::ALL.iter().map(|r| (*r, colony.stockpile.get(*r))).collect();
+    }
+    let _ = cam_dist;
+    }); // root_ui
+}
+/// Compact live ecological-niche readout shared by the Lab and overview.
+fn ecological_niches_ui(ui: &mut egui::Ui, counts: [usize; 4]) {
+    use crate::sim::bot::EvoNiche;
+
+    ui.separator();
+    ui.label(
+        RichText::new("Ecological Niches")
+            .strong()
+            .color(Color32::from_rgb(150, 235, 200))
+            .size(11.0),
+    );
+    for niche in [
+        EvoNiche::BridgeRunner,
+        EvoNiche::TunnelDriller,
+        EvoNiche::AltruistMedic,
+        EvoNiche::Generalist,
+    ] {
+        ui.label(
+            RichText::new(format!(
+                "{} [{}] x{}: {}",
+                niche.name(),
+                niche.short_tag(),
+                counts[niche as usize],
+                niche.payoff_desc()
+            ))
+            .color(Color32::from_rgb(190, 220, 215))
+            .size(9.5),
+        );
+    }
+}
+
+/// M15: the Evolution Lab — live trait chart over `colony.evo_history`
+/// (speed / mining / road affinity / ore bias / population) + the Active
+/// Strains table. ASCII-only, opaque window, opened from the CIV SCORE
+/// card's `[Lab]` toggle. M19 Pass B: favored strain readout + per-strain
+/// [Favor] buttons (triple parent weight in breeds).
+fn evo_lab_window(ctx: &egui::Context, colony: &Colony, st: &mut HudState) {
+    let modal_frame = egui::Frame::default()
+        .fill(Color32::from_rgba_unmultiplied(10, 14, 22, 248))
+        .stroke(Stroke::new(1.5, Color32::from_rgba_unmultiplied(110, 165, 215, 185)))
+        .corner_radius(10.0)
+        .inner_margin(10.0);
+    egui::Window::new("Evolution Lab")
+        .resizable(false)
+        .collapsible(false)
+        .fade_in(false)
+        .order(egui::Order::Tooltip)
+        .default_pos(egui::pos2(340.0, 96.0))
+        .frame(modal_frame)
+        .show(ctx, |ui| {
+            let s = colony.evolution_stats();
+            ui.label(
+                RichText::new(format!(
+                    "Gen {} | Pop {}/{} | Natural Births {} | Starved {} | Energy Shares: {} | Stopped (0% Eng): {}",
+                    s.max_gen,
+                    colony.bots.len(),
+                    colony.bot_cap(),
+                    s.natural_births,
+                    s.starved,
+                    s.energy_shares,
+                    s.depleted_count
+                ))
+                .color(Color32::from_rgb(150, 235, 200))
+                .size(11.0),
+            );
+            ecological_niches_ui(ui, s.niche_counts);
+            // ---- multi-line live trait chart (280 x 110) ----
+            let (chart, _) = ui.allocate_exact_size(Vec2::new(280.0, 110.0), egui::Sense::hover());
+            {
+                let painter = ui.painter();
+                painter.rect_stroke(
+                    chart,
+                    4.0,
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(90, 110, 140, 170)),
+                    egui::StrokeKind::Inside,
+                );
+                // Subtle horizontal grid lines at 0.25 / 0.50 / 0.75.
+                for g in [0.25f32, 0.50, 0.75] {
+                    let y = chart.bottom() - chart.height() * g;
+                    painter.add(egui::Shape::LineSegment {
+                        points: [egui::pos2(chart.left(), y), egui::pos2(chart.right(), y)],
+                        stroke: Stroke::new(1.0, Color32::from_rgba_unmultiplied(70, 85, 105, 120)),
+                    });
+                }
+                let hist = &colony.evo_history;
+                if hist.len() >= 2 {
+                    let cap = colony.bot_cap().max(1) as f32;
+                    // Time-accurate x-axis from the SAMPLE TICKS (not index).
+                    let t0 = hist.first().map(|s| s.tick).unwrap_or(0);
+                    let t1 = hist.last().map(|s| s.tick).unwrap_or(t0);
+                    let span = t1.saturating_sub(t0).max(1) as f32;
+                    let x_at = |s: &crate::sim::EvoSample| {
+                        chart.left() + chart.width() * s.tick.saturating_sub(t0) as f32 / span
+                    };
+                    let y_at = |v: f32| chart.bottom() - chart.height() * v.clamp(0.0, 1.0);
+                    // (color, value extractor): Speed/Mining normalized over
+                    // the 0.65..1.65 gene band, RoadAff/OreBias are 0..1
+                    // fractions, Pop is pop / bot_cap.
+                    type CurveFn = fn(&crate::sim::EvoSample, f32) -> f32;
+                    let curves: [(Color32, CurveFn); 5] = [
+                        (Color32::from_rgb(80, 220, 255), |s, _| (s.avg_speed - 0.65) / 1.0),
+                        (Color32::from_rgb(255, 200, 80), |s, _| (s.avg_mining - 0.65) / 1.0),
+                        (Color32::from_rgb(90, 235, 145), |s, _| s.avg_road_aff),
+                        (Color32::from_rgb(235, 120, 235), |s, _| s.avg_ore_bias),
+                        (Color32::from_rgb(200, 210, 225), |s, cap| s.pop as f32 / cap),
+                    ];
+                    for (col, f) in curves {
+                        for pair in hist.windows(2) {
+                            painter.add(egui::Shape::LineSegment {
+                                points: [
+                                    egui::pos2(x_at(&pair[0]), y_at(f(&pair[0], cap))),
+                                    egui::pos2(x_at(&pair[1]), y_at(f(&pair[1], cap))),
+                                ],
+                                stroke: Stroke::new(1.4, col),
+                            });
+                        }
+                    }
+                } else {
+                    painter.text(
+                        chart.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "collecting evolution samples...",
+                        egui::FontId::monospace(10.0),
+                        Color32::from_rgb(120, 132, 150),
+                    );
+                }
+            }
+            // ---- compact color-coded legend row ----
+            let (legend, _) =
+                ui.allocate_exact_size(Vec2::new(280.0, 14.0), egui::Sense::hover());
+            {
+                let painter = ui.painter();
+                let mut lx = legend.left();
+                for (name, col) in [
+                    ("Speed", Color32::from_rgb(80, 220, 255)),
+                    ("Mining", Color32::from_rgb(255, 200, 80)),
+                    ("RoadAff", Color32::from_rgb(90, 235, 145)),
+                    ("OreBias", Color32::from_rgb(235, 120, 235)),
+                    ("Pop", Color32::from_rgb(200, 210, 225)),
+                ] {
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(
+                            egui::pos2(lx, legend.center().y - 3.0),
+                            Vec2::new(8.0, 6.0),
+                        ),
+                        1.0,
+                        col,
+                    );
+                    lx += 11.0;
+                    painter.text(
+                        egui::pos2(lx, legend.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        name,
+                        egui::FontId::monospace(9.5),
+                        col,
+                    );
+                    lx += name.len() as f32 * 6.0 + 9.0;
+                }
+            }
+            // ---- Active Strains (top 4 species by live bot count) ----
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Active Strains:")
+                        .color(Color32::from_rgb(160, 175, 195))
+                        .size(11.0),
+                );
+                // M19 Pass B: favored strain readout (if any).
+                if let Some(sp) = &colony.favored_species {
+                    ui.label(
+                        RichText::new(format!("Favored: {sp}"))
+                            .color(Color32::from_rgb(120, 240, 255))
+                            .size(11.0)
+                            .strong(),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("(no favored strain)")
+                            .color(Color32::from_rgb(120, 132, 150))
+                            .size(10.0),
+                    );
+                }
+            });
+            if s.top_species.is_empty() {
+                ui.label(
+                    RichText::new("(no living bots)")
+                        .color(Color32::from_rgb(120, 132, 150))
+                        .size(11.0),
+                );
+            }
+            for (name, count, rgb) in s.top_species.iter().take(4) {
+                let swatch = Color32::from_rgb(
+                    (rgb[0].clamp(0.0, 1.0) * 255.0) as u8,
+                    (rgb[1].clamp(0.0, 1.0) * 255.0) as u8,
+                    (rgb[2].clamp(0.0, 1.0) * 255.0) as u8,
+                );
+                let (row, _) =
+                    ui.allocate_exact_size(Vec2::new(280.0, 15.0), egui::Sense::hover());
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(row.min, Vec2::new(9.0, 9.0)),
+                    2.0,
+                    swatch,
+                );
+                ui.painter().text(
+                    egui::pos2(row.left() + 14.0, row.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    format!("{name}: {count} bots"),
+                    egui::FontId::monospace(10.5),
+                    Color32::from_rgb(210, 220, 235),
+                );
+                // M19 Pass B: [Favor] this strain (toggle).
+                let favored = colony.favored_species.as_deref() == Some(name);
+                let fb = ui.put(
+                    egui::Rect::from_min_size(
+                        egui::pos2(row.right() - 44.0, row.center().y - 7.0),
+                        Vec2::new(44.0, 14.0),
+                    ),
+                    egui::Button::new(
+                        RichText::new(if favored { "[*Favor]" } else { "[Favor]" })
+                            .color(if favored {
+                                Color32::from_rgb(120, 240, 255)
+                            } else {
+                                Color32::from_rgb(210, 220, 235)
+                            })
+                            .size(9.5),
+                    ),
+                );
+                let fb = fb.on_hover_text(format!(
+                    "Favor \"{name}\" breeding: triple parent weight in breeds"
+                ));
+                if fb.clicked() {
+                    st.favor_species_request = Some(name.to_string());
+                }
+            }
+        });
+}
+
+/// M14: Bot Inspector card (same LEFT_TOP slot as the building inspector,
+/// width 225): lineage + archetype, lifespan bar, efficiency/delivered
+/// ledger, the 4 genome traits and the bot's live status. Returns true when
+/// a card was drawn (so the building/tile inspector stays hidden).
+fn bot_inspector(ctx: &egui::Context, colony: &Colony, st: &mut HudState) -> bool {
+    let Some(id) = st.selected_bot else {
+        return false;
+    };
+    let Some(bot) = colony.bots.iter().find(|b| b.id == id) else {
+        st.selected_bot = None; // died / retired
+        return false;
+    };
+    let g = bot.genome;
+    let cap = g.carry_cap();
+    let remaining = bot.max_age.saturating_sub(bot.age);
+    let life_frac = (bot.age as f32 / bot.max_age.max(1) as f32).clamp(0.0, 1.0);
+    // M15 P3: depleted bots read as STOPPED (awaiting charge/share);
+    // awake low-energy harvesters with Chargers around read as SEEKING.
+    let chargers_exist = colony
+        .buildings
+        .iter()
+        .any(|b| b.kind == Building::ChargingStation);
+    let ok_col = Color32::from_rgb(150, 235, 200);
+    let (status, status_col) = if bot.is_depleted() {
+        (
+            "Stopped (Low Battery - awaiting charge/share)".to_string(),
+            Color32::from_rgb(255, 95, 60),
+        )
+    } else if bot.kind.harvests()
+        && bot.energy < crate::sim::bot::LOW_ENERGY_SEEK
+        && chargers_exist
+    {
+        ("Seeking Charger".to_string(), Color32::from_rgb(255, 170, 80))
+    } else if let Some((res, amt)) = bot.carrying {
+        (
+            format!("Carrying {amt}/{cap} {}", res.name()),
+            ok_col,
+        )
+    } else if bot.mining_accum > 0.0 {
+        let node = bot
+            .target
+            .and_then(|t| colony.world.node_at(t))
+            .map(|n| n.kind.name())
+            .unwrap_or("node");
+        (format!("Mining {node}"), ok_col)
+    } else if colony.tunnels.contains_key(&bot.tile) {
+        // M17 P2: bot is boring through a mountain tunnel right now.
+        ("In Tunnel".to_string(), Color32::from_rgb(130, 200, 255))
+    } else if colony.blueprints.iter().any(|bp| bp.tile == bot.tile)
+        || colony
+            .blueprints
+            .iter()
+            .any(|bp| crate::sim::pathfinding::heuristic(bp.tile, bot.tile) <= 1)
+    {
+        // M17 P2: bot is on / next to a queued blueprint it is constructing.
+        ("Building blueprint".to_string(), Color32::from_rgb(255, 190, 90))
+    } else if !bot.path.is_empty() {
+        ("Walking".to_string(), ok_col)
+    } else {
+        ("Idle".to_string(), ok_col)
+    };
+    egui::Area::new(egui::Id::unique("bot_inspector"))
+        .anchor(egui::Align2::LEFT_TOP, egui::vec2(164.0, 74.0))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            egui::Frame::default()
+                .fill(Color32::from_rgba_unmultiplied(10, 14, 22, 240))
+                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 235, 190, 130)))
+                .corner_radius(8.0)
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.set_width(225.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Bot #{} ({}) - Gen {}",
+                                bot.id,
+                                bot.kind.name(),
+                                bot.generation
+                            ))
+                            .color(Color32::from_rgb(120, 235, 190))
+                            .strong(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(Align::RIGHT), |ui| {
+                            if ui.button(RichText::new("[X]")).clicked() {
+                                st.selected_bot = None;
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "Trait: {} | Tile {} ({},{})",
+                            g.archetype(),
+                            bot.tile.face.name(),
+                            bot.tile.u,
+                            bot.tile.v
+                        ))
+                        .color(Color32::from_rgb(170, 185, 205))
+                        .size(11.0),
+                    );
+                    // M15: SPECIES badge with the bot's strain color dot.
+                    let strain = crate::sim::bot::BotGenome::strain_rgb(g.strain_hue);
+                    let strain32 = Color32::from_rgb(
+                        (strain[0].clamp(0.0, 1.0) * 255.0) as u8,
+                        (strain[1].clamp(0.0, 1.0) * 255.0) as u8,
+                        (strain[2].clamp(0.0, 1.0) * 255.0) as u8,
+                    );
+                    ui.horizontal(|ui| {
+                        let (dot, _) =
+                            ui.allocate_exact_size(Vec2::new(10.0, 10.0), egui::Sense::hover());
+                        ui.painter().rect_filled(dot, 5.0, strain32);
+                        ui.label(
+                            RichText::new(format!("Species: {}", g.species_name()))
+                                .color(strain32)
+                                .strong()
+                                .size(11.0),
+                        );
+                    });
+                    let niche = g.niche();
+                    ui.label(
+                        RichText::new(format!(
+                            "Niche: {} [{}] | Active payoff: {}",
+                            niche.name(),
+                            niche.short_tag(),
+                            niche.payoff_desc()
+                        ))
+                        .color(Color32::from_rgb(140, 225, 210))
+                        .size(10.0),
+                    );
+                    // M15: energy bar + readout (green >= 60, yellow 25..60,
+                    // red < 25, bright cyan >= 135 = reproducing!).
+                    let e_col = if bot.energy >= crate::sim::bot::REPRO_ENERGY {
+                        Color32::from_rgb(120, 240, 255)
+                    } else if bot.energy >= 60.0 {
+                        Color32::from_rgb(110, 230, 130)
+                    } else if bot.energy >= 25.0 {
+                        Color32::from_rgb(255, 205, 80)
+                    } else {
+                        Color32::from_rgb(255, 100, 90)
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "Energy: {:.0}/{:.0}",
+                            bot.energy, bot.max_energy
+                        ))
+                        .color(e_col)
+                        .size(11.0),
+                    );
+                    let e_frac = (bot.energy / bot.max_energy.max(1.0)).clamp(0.0, 1.0);
+                    let (resp, _) =
+                        ui.allocate_exact_size(Vec2::new(205.0, 6.0), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        resp,
+                        2.0,
+                        Color32::from_rgba_unmultiplied(40, 52, 66, 255),
+                    );
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(
+                            resp.min,
+                            Vec2::new(resp.width() * e_frac, resp.height()),
+                        ),
+                        2.0,
+                        e_col,
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Life: {remaining}/{}t (Age {})",
+                            bot.max_age, bot.age
+                        ))
+                        .color(Color32::from_rgb(210, 220, 235))
+                        .size(11.0),
+                    );
+                    // Lifespan bar (fills as the bot ages out).
+                    let (resp, _) = ui.allocate_exact_size(Vec2::new(205.0, 6.0), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        resp,
+                        2.0,
+                        Color32::from_rgba_unmultiplied(40, 52, 66, 255),
+                    );
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(
+                            resp.min,
+                            Vec2::new(resp.width() * life_frac, resp.height()),
+                        ),
+                        2.0,
+                        if life_frac > 0.8 {
+                            Color32::from_rgb(255, 170, 90)
+                        } else {
+                            Color32::from_rgb(120, 235, 190)
+                        },
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Efficiency: {:.1} | Delivered: {} (Val {})",
+                            bot.efficiency(),
+                            bot.gathered_count,
+                            bot.gathered_value
+                        ))
+                        .color(Color32::from_rgb(255, 210, 130))
+                        .size(11.0),
+                    );
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("Speed: {:.2}x", g.speed))
+                            .color(Color32::from_rgb(210, 220, 235))
+                            .size(11.0),
+                    );
+                    ui.label(
+                        RichText::new(format!("Mining: {:.2}x", g.mining_power))
+                            .color(Color32::from_rgb(210, 220, 235))
+                            .size(11.0),
+                    );
+                    ui.label(
+                        RichText::new(format!("Carry Cap: {cap} (Str {:.2})", g.strength))
+                            .color(Color32::from_rgb(210, 220, 235))
+                            .size(11.0),
+                    );
+                    ui.label(
+                        RichText::new(format!("Longevity: {:.2}x", g.longevity))
+                            .color(Color32::from_rgb(210, 220, 235))
+                            .size(11.0),
+                    );
+                    // M15: behavior genes (compact).
+                    ui.label(
+                        RichText::new(format!(
+                            "Road Aff: {:.0}% | Roam: {:.2}x | Ore Bias: {:.0}%",
+                            g.road_affinity * 100.0,
+                            g.roam_range,
+                            g.ore_bias * 100.0
+                        ))
+                        .color(Color32::from_rgb(210, 220, 235))
+                        .size(11.0),
+                    );
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("Status: {status} | Tier: {}", tier_name(bot.tier)))
+                            .color(status_col)
+                            .size(11.0),
+                    );
+                    // ---- M19 Pass B: god-game clone / favor strain ----
+                    let species = g.species_name().to_string();
+                    let favored = colony.favored_species.as_deref() == Some(species.as_str());
+                    let can_clone = colony.stockpile.has(Resource::Planks, 6)
+                        && colony.bots.len() < colony.bot_cap();
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        let clone_btn = ui
+                            .add_enabled(
+                                can_clone,
+                                egui::Button::new(RichText::new("[Clone (6P)]").size(11.0)),
+                            )
+                            .on_hover_text(format!(
+                                "Clone bot #{id} for 6 Planks (needs room under cap {cap_n})\nGenetics + strain carry over (generation +1)",
+                                cap_n = colony.bot_cap()
+                            ));
+                        if clone_btn.clicked() {
+                            st.clone_bot_request = Some(id);
+                        }
+                        let favor_btn = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if favored { "[Favor Strain *]" } else { "[Favor Strain]" })
+                                        .color(if favored {
+                                            Color32::from_rgb(120, 240, 255)
+                                        } else {
+                                            Color32::from_rgb(210, 220, 235)
+                                        })
+                                        .size(11.0),
+                                ),
+                            )
+                            .on_hover_text(format!(
+                                "Favor \"{species}\" breeding: triple parent weight in breeds\nClick to toggle"
+                            ));
+                        if favor_btn.clicked() {
+                            st.favor_species_request = Some(species.clone());
+                        }
+                        let following = st.follow_bot_id == Some(id);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if following { "[Following *]" } else { "[Follow (F)]" })
+                                        .color(if following {
+                                            Color32::from_rgb(120, 240, 175)
+                                        } else {
+                                            Color32::from_rgb(210, 220, 235)
+                                        })
+                                        .size(11.0),
+                                ),
+                            )
+                            .on_hover_text("Smoothly follow this bot with the camera (F)")
+                            .clicked()
+                        {
+                            st.follow_bot_id = if following { None } else { Some(id) };
+                        }
+                    });
+                });
+        });
+    true
+}
+
+/// M13: Selected Building Inspector card (anchored LEFT_TOP under the
+/// Planet Card, width 225, opaque frame). Shows the placed building's
+/// category / usage / cost / live status, or — when no building is
+/// selected — a compact Tile Inspector (material, bot speed, resource).
+fn building_inspector(ctx: &egui::Context, colony: &Colony, st: &mut HudState) {
+    let Some(sel) = st.selected_building.or(st.selected_tile) else {
+        return;
+    };
+    let placed = colony
+        .buildings
+        .iter()
+        .find(|b| b.tile == sel && st.selected_building.is_some());
+    egui::Area::new(egui::Id::unique("building_inspector"))
+        .anchor(egui::Align2::LEFT_TOP, egui::vec2(164.0, 74.0))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            egui::Frame::default()
+                .fill(Color32::from_rgba_unmultiplied(10, 14, 22, 240))
+                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 200, 90, 120)))
+                .corner_radius(8.0)
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.set_width(225.0);
+                    match placed {
+                        Some(p) => {
+                            let kind = p.kind;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} [{}]",
+                                        kind.name(),
+                                        kind.category()
+                                    ))
+                                    .color(Color32::from_rgb(255, 200, 90))
+                                    .strong(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(Align::RIGHT),
+                                    |ui| {
+                                        if ui.button(RichText::new("[X]")).clicked() {
+                                            st.selected_building = None;
+                                            st.selected_tile = None;
+                                            st.selected_bot = None;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.label(
+                                RichText::new(format!(
+                                    "Tile: {} ({},{})",
+                                    p.tile.face.name(),
+                                    p.tile.u,
+                                    p.tile.v
+                                ))
+                                .color(Color32::from_rgb(170, 185, 205))
+                                .size(11.0),
+                            );
+                            ui.label(
+                                RichText::new(format!("Usage: {}", kind.description()))
+                                    .color(Color32::from_rgb(225, 232, 240))
+                                    .size(11.0),
+                            );
+                            let cost = if kind.cost().is_empty() {
+                                "Pre-built".to_string()
+                            } else {
+                                kind.cost()
+                                    .iter()
+                                    .map(|(r, n)| format!("{n} {}", r.name()))
+                                    .collect::<Vec<_>>()
+                                    .join(" + ")
+                            };
+                            ui.label(
+                                RichText::new(format!("Build Cost: {cost}"))
+                                    .color(Color32::from_rgb(200, 212, 228))
+                                    .size(11.0),
+                            );
+                            ui.separator();
+                            // ---- live function / status section ----
+                            if let Some(res) = kind.storage_resource() {
+                                let stock = colony.stockpile.get(res);
+                                let inbound = colony
+                                    .bots
+                                    .iter()
+                                    .filter(|b| {
+                                        b.carrying.is_some_and(|(r, _)| r == res)
+                                            && b.target == Some(p.tile)
+                                    })
+                                    .count();
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Stores: {} | In Stock: {stock}",
+                                        res.name()
+                                    ))
+                                    .color(Color32::from_rgb(210, 220, 235))
+                                    .size(11.0),
+                                );
+                                ui.label(
+                                    RichText::new(format!("Haulers inbound: {inbound}"))
+                                        .color(Color32::from_rgb(150, 165, 185))
+                                        .size(11.0),
+                                );
+                            } else if matches!(
+                                kind,
+                                Building::Sawmill
+                                    | Building::Stonecutter
+                                    | Building::Smelter
+                                    | Building::AetherRefinery
+                            ) {
+                                let inputs: &[(Resource, u32)] = match kind {
+                                    Building::Sawmill => &[(Resource::Wood, 1)],
+                                    Building::Stonecutter => &[(Resource::Stone, 1)],
+                                    Building::Smelter => {
+                                        &[(Resource::IronOre, 1), (Resource::Wood, 1)]
+                                    }
+                                    _ => &[(Resource::AetherCrystal, 1), (Resource::IronIngot, 1)],
+                                };
+                                let active = inputs
+                                    .iter()
+                                    .all(|(r, n)| colony.stockpile.get(*r) >= *n);
+                                ui.label(
+                                    RichText::new(format!("Recipe: {}", kind.recipe_summary()))
+                                        .color(Color32::from_rgb(210, 220, 235))
+                                        .size(11.0),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Inputs: {}",
+                                        inputs
+                                            .iter()
+                                            .map(|(r, n)| format!(
+                                                "{} {}/{}",
+                                                r.name(),
+                                                colony.stockpile.get(*r),
+                                                n
+                                            ))
+                                            .collect::<Vec<_>>()
+                                            .join(" | ")
+                                    ))
+                                    .color(Color32::from_rgb(150, 165, 185))
+                                    .size(11.0),
+                                );
+                                ui.label(
+                                    RichText::new(if active {
+                                        "Status: ACTIVE"
+                                    } else {
+                                        "Status: WAITING FOR INPUT"
+                                    })
+                                    .color(if active {
+                                        Color32::from_rgb(120, 230, 140)
+                                    } else {
+                                        Color32::from_rgb(255, 170, 90)
+                                    })
+                                    .size(11.0),
+                                );
+                            } else if kind == Building::Workshop {
+                                for tier in 1..=3u8 {
+                                    let recipe = recipe_for(tier)
+                                        .iter()
+                                        .map(|(r, n)| format!("{n} {}", r.name()))
+                                        .collect::<Vec<_>>()
+                                        .join(" + ");
+                                    let tag = if colony.tools.crafted >= tier {
+                                        "[CRAFTED]"
+                                    } else if colony.tools.crafted + 1 == tier {
+                                        "[NEXT]"
+                                    } else {
+                                        "[LOCKED]"
+                                    };
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}: {recipe} {tag}",
+                                            tier_name(tier)
+                                        ))
+                                        .color(Color32::from_rgb(210, 220, 235))
+                                        .size(11.0),
+                                    );
+                                }
+                            } else if kind == Building::ResearchLab {
+                                ui.label(
+                                    RichText::new("Output: +1 Science/tick")
+                                        .color(Color32::from_rgb(170, 210, 255))
+                                        .size(11.0),
+                                );
+                                match colony.tech.next() {
+                                    Some(t) => ui.label(
+                                        RichText::new(format!(
+                                            "{} {}/{}",
+                                            t.name(),
+                                            colony.tech.progress,
+                                            t.cost()
+                                        ))
+                                        .color(Color32::from_rgb(210, 220, 235))
+                                        .size(11.0),
+                                    ),
+                                    None => ui.label(
+                                        RichText::new("All tech researched")
+                                            .color(Color32::from_rgb(120, 230, 140))
+                                            .size(11.0),
+                                    ),
+                                };
+                            } else if kind == Building::Road {
+                                ui.label(
+                                    RichText::new(
+                                        "Speed: 3.00x | viaduct decks span water & valleys",
+                                    )
+                                    .color(Color32::from_rgb(210, 220, 235))
+                                    .size(11.0),
+                                );
+                            } else if kind == Building::Ramp {
+                                ui.label(
+                                    RichText::new(
+                                        "Bridges a 1-voxel step at full road speed (dh=1)",
+                                    )
+                                    .color(Color32::from_rgb(210, 220, 235))
+                                    .size(11.0),
+                                );
+                            } else if kind == Building::ColonyCore {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Bots: {}/{} | Active Tool: {} | Delivered: {}",
+                                        colony.bots.len(),
+                                        colony.bot_cap(),
+                                        tier_name(colony.tools.effective()),
+                                        colony.mined_total
+                                    ))
+                                    .color(Color32::from_rgb(210, 220, 235))
+                                    .size(11.0),
+                                );
+                            } else if kind == Building::Launchpad {
+                                // ---- M21 Pass B: Colony Starship assembly ----
+                                let stage = colony.starship_stage.min(4);
+                                ui.label(
+                                    RichText::new(format!("Starship Stage: {stage}/4"))
+                                        .strong()
+                                        .color(Color32::from_rgb(255, 150, 90))
+                                        .size(11.0),
+                                );
+                                // Live stage progress while under construction.
+                                if let Some((s, frac)) = colony.rocket_stage_in_progress() {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Building Stage {s}: {} — {}",
+                                            (frac * 100.0) as u32,
+                                            rocket_stage_name(s)
+                                        ))
+                                        .color(Color32::from_rgb(210, 220, 235))
+                                        .size(11.0),
+                                    );
+                                    ui.add(
+                                        egui::ProgressBar::new(frac)
+                                            .text(format!("{:.0}%", frac * 100.0))
+                                            .desired_width(200.0),
+                                    );
+                                }
+                                if colony.starship_launched {
+                                    ui.label(
+                                        RichText::new("Status: LAUNCHED — Champion crew aboard!")
+                                            .color(Color32::from_rgb(120, 230, 140))
+                                            .size(11.0),
+                                    );
+                                    if ui
+                                        .button(RichText::new("[Mission Summary / Deploy]").color(Color32::from_rgb(255, 200, 90)))
+                                        .clicked()
+                                    {
+                                        st.victory_modal_open = true;
+                                    }
+                                } else if let Some(next) = colony.next_rocket_stage() {
+                                    let afford = colony.can_afford_rocket_stage(next);
+                                    let cost_txt = rocket_stage_cost(next)
+                                        .iter()
+                                        .map(|(r, n)| format!("{n} {}", r.name()))
+                                        .collect::<Vec<_>>()
+                                        .join(" + ");
+                                    let resp = ui
+                                        .button(RichText::new(format!(
+                                            "[Build Stage {next}: {}]",
+                                            rocket_stage_name(next)
+                                        ))
+                                        .color(if afford {
+                                            Color32::from_rgb(120, 230, 140)
+                                        } else {
+                                            Color32::from_rgb(150, 165, 185)
+                                        }))
+                                        .on_hover_text(format!("Cost: {cost_txt}"));
+                                    if resp.clicked() && afford {
+                                        st.build_rocket_stage_request = true;
+                                    }
+                                } else if colony.can_launch_starship()
+                                    && ui
+                                        .button(RichText::new("[LAUNCH STARSHIP!]").strong().color(Color32::WHITE))
+                                        .clicked()
+                                {
+                                    st.launch_request = true;
+                                }
+                            }
+                            // ---- tile terrain speed under the building ----
+                            ui.separator();
+                            let on_road = colony.buildings.iter().any(|b| {
+                                b.kind == Building::Road && b.tile == p.tile
+                            });
+                            let surf = colony.world.surface_block(p.tile);
+                            let speed = if on_road {
+                                ROAD_SPEED
+                            } else {
+                                surf.move_speed()
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "Ground: {} | Speed: {speed:.2}x",
+                                    surf.name()
+                                ))
+                                .color(Color32::from_rgb(150, 165, 185))
+                                .size(11.0),
+                            );
+                        }
+                        None => {
+                            // ---- compact Tile Inspector ----
+                            ui.label(
+                                RichText::new(format!(
+                                    "Tile {} ({},{})",
+                                    sel.face.name(),
+                                    sel.u,
+                                    sel.v
+                                ))
+                                .color(Color32::WHITE)
+                                .strong(),
+                            );
+                            if ui.button(RichText::new("[X]")).clicked() {
+                                st.selected_building = None;
+                                st.selected_tile = None;
+                                st.selected_bot = None;
+                            }
+                            let on_road = colony
+                                .buildings
+                                .iter()
+                                .any(|b| b.kind == Building::Road && b.tile == sel);
+                            let surf = colony.world.surface_block(sel);
+                            let speed = if on_road { ROAD_SPEED } else { surf.move_speed() };
+                            ui.label(
+                                RichText::new(format!("Surface: {}", surf.name()))
+                                    .color(Color32::from_rgb(225, 232, 240))
+                                    .size(11.0),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Bot speed: {speed:.2}x (Road: {ROAD_SPEED:.2}x)"
+                                ))
+                                .color(Color32::from_rgb(210, 220, 235))
+                                .size(11.0),
+                            );
+                            if let Some(node) = colony.world.node_at(sel) {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Resource: {} | Tool: {} | Effort: {}t",
+                                        node.kind.name(),
+                                        tier_name(node.kind.min_tool_tier()),
+                                        node.kind.mining_ticks()
+                                    ))
+                                    .color(Color32::from_rgb(255, 210, 130))
+                                    .size(11.0),
+                                );
+                            }
+                            // M17 P2: civil-engineering readout (height /
+                            // surface block / deck / tunnel layers).
+                            ui.label(
+                                RichText::new(crate::sim::r#terraform::inspect(colony, sel))
+                                    .color(Color32::from_rgb(170, 210, 255))
+                                    .size(11.0),
+                            );
+                            // ---- M19 Pass B: Blueprint inspector ----
+                            if let Some(bp) = colony.blueprints.iter().find(|b| b.tile == sel) {
+                                let kind_label = match bp.kind {
+                                    crate::sim::buildings::BlueprintKind::Cut { target_h } => {
+                                        format!("Cut -> h={target_h}")
+                                    }
+                                    crate::sim::buildings::BlueprintKind::Fill { target_h } => {
+                                        format!("Fill -> h={target_h}")
+                                    }
+                                    crate::sim::buildings::BlueprintKind::Road { .. } => {
+                                        "Viaduct Road".to_string()
+                                    }
+                                    crate::sim::buildings::BlueprintKind::Ramp => "Ramp".to_string(),
+                                    crate::sim::buildings::BlueprintKind::Tunnel { floor_h } => {
+                                        format!("Tunnel -> h={floor_h}")
+                                    }
+                                    crate::sim::buildings::BlueprintKind::Build { kind } => {
+                                        format!("Build {}", kind.name())
+                                    }
+                                    crate::sim::buildings::BlueprintKind::RocketStage { stage } => {
+                                        // M21: physical Colony Starship stage build.
+                                        format!(
+                                            "Starship Stage {stage}: {}",
+                                            crate::sim::buildings::rocket_stage_name(stage)
+                                        )
+                                    }
+                                };
+                                let work = bp.kind.work_required().max(0.1);
+                                let pct = ((bp.progress / work) * 100.0).clamp(0.0, 100.0);
+                                // A bot on/near the blueprint (or explicitly
+                                // targeting it) => workable right now.
+                                let workable = colony.bots.iter().any(|b| {
+                                    b.target == Some(sel)
+                                        || b.tile == sel
+                                        || crate::sim::pathfinding::heuristic(b.tile, sel) <= 2
+                                });
+                                ui.separator();
+                                ui.label(
+                                    RichText::new(format!("Blueprint: {kind_label}"))
+                                        .color(Color32::from_rgb(140, 220, 255))
+                                        .strong()
+                                        .size(11.0),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Progress: {pct:.0}% ({:.1}/{:.1} work ticks)",
+                                        bp.progress.min(work),
+                                        work
+                                    ))
+                                    .color(Color32::from_rgb(210, 220, 235))
+                                    .size(11.0),
+                                );
+                                ui.label(
+                                    RichText::new(if workable {
+                                        "Workable (bot en route)"
+                                    } else {
+                                        "Waiting on materials/access"
+                                    })
+                                    .color(if workable {
+                                        Color32::from_rgb(120, 230, 140)
+                                    } else {
+                                        Color32::from_rgb(255, 190, 90)
+                                    })
+                                    .size(11.0),
+                                );
+                            }
+                        }
+                    }
+                });
+        });
+}
+
+/// Right-hand Bot Roster overview: scrollable list of ALL living bots with
+/// strain color swatch, role, generation, fitness score, and key attributes
+/// (`Spd`, `Min`, `Cap`, `Eng%`). Click any row to select that bot and fly
+/// the camera directly to its tile on the 360° globe.
+/// Dynamically anchors right below `CIV SCORE` when vertical space allows
+/// (>= 150px above the bottom dock), or beside `CIV SCORE` on compact 720p
+/// windows when toggled open — zero HUD overlap at any resolution.
+fn bot_roster_card(ctx: &egui::Context, colony: &Colony, st: &mut HudState, civ_rect: egui::Rect) {
+    if !st.roster_open {
+        return;
+    }
+    let screen_rect = ctx.viewport_rect();
+    let dock_top = screen_rect.bottom() - 74.0;
+    // M19 Pass B: the globe minimap card grew +24px (overlay toggle row).
+    let minimap_reserve = if st.minimap_open { 198.0 } else { 40.0 };
+    let right_limit = dock_top - minimap_reserve;
+    let below_y = civ_rect.bottom() + 8.0;
+    let avail_below = right_limit - below_y;
+    // On tall/maximized windows (>= 150px between CIV SCORE and the bottom-right
+    // minimap), dock neatly between them on the right edge; on compact windows
+    // (720p-800p), dock beside CIV SCORE using its exact rendered width so
+    // CIV SCORE, BOT ROSTER, and GLOBE MAP never overlap at any resolution!
+    let (anchor_offset, list_max_h) = if avail_below >= 150.0 {
+        (egui::vec2(-8.0, below_y), (avail_below - 74.0).clamp(110.0, 560.0))
+    } else {
+        let side_x = -(civ_rect.width() + 16.0);
+        // On compact 720p windows, leave room below the side-docked Bot Roster
+        // for the Globe Minimap when it also docks beside CIV SCORE.
+        let side_limit = if civ_rect.bottom() + minimap_reserve > dock_top {
+            dock_top - minimap_reserve - 8.0
+        } else {
+            dock_top
+        };
+        (egui::vec2(side_x, 74.0), (side_limit - 74.0 - 80.0).clamp(120.0, 420.0))
+    };
+
+    let mut order: Vec<usize> = (0..colony.bots.len()).collect();
+    order.sort_by(|&a, &b| {
+        let ba = &colony.bots[a];
+        let bb = &colony.bots[b];
+        let ord = match st.roster_sort {
+            BotSort::Score => bb
+                .fitness()
+                .partial_cmp(&ba.fitness())
+                .unwrap_or(std::cmp::Ordering::Equal),
+            BotSort::Gen => bb.generation.cmp(&ba.generation),
+            BotSort::Energy => bb
+                .energy
+                .partial_cmp(&ba.energy)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            BotSort::Speed => bb
+                .genome
+                .speed
+                .partial_cmp(&ba.genome.speed)
+                .unwrap_or(std::cmp::Ordering::Equal),
+        };
+        ord.then_with(|| ba.id.cmp(&bb.id))
+    });
+
+    egui::Area::new(egui::Id::unique("bot_roster_card"))
+        .anchor(egui::Align2::RIGHT_TOP, anchor_offset)
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            panel().show(ui, |ui| {
+                ui.set_width(230.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "BOT ROSTER ({}/{})",
+                            colony.bots.len(),
+                            colony.bot_cap()
+                        ))
+                        .color(Color32::from_rgb(120, 235, 190))
+                        .strong()
+                        .size(11.5),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::RIGHT), |ui| {
+                        if ui.small_button("[-]").clicked() {
+                            st.roster_open = false;
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Sort:")
+                            .color(Color32::from_rgb(150, 165, 185))
+                            .size(10.5),
+                    );
+                    for s in [BotSort::Score, BotSort::Gen, BotSort::Energy, BotSort::Speed] {
+                        let active = st.roster_sort == s;
+                        let resp = if active {
+                            ui.add(
+                                egui::Button::new(
+                                    RichText::new(s.label())
+                                        .color(Color32::from_rgb(10, 14, 22))
+                                        .strong()
+                                        .size(10.0),
+                                )
+                                .fill(Color32::from_rgb(110, 195, 255)),
+                            )
+                        } else {
+                            ui.add(egui::Button::new(
+                                RichText::new(s.label()).size(10.0),
+                            ))
+                        };
+                        if resp.clicked() {
+                            st.roster_sort = s;
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new("Bot    G  Scr  Spd  Min C Eng")
+                        .color(Color32::from_rgb(145, 160, 180))
+                        .monospace()
+                        .size(10.0),
+                );
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("bot_roster_scroll")
+                    .min_scrolled_height(list_max_h.min(340.0))
+                    .max_height(list_max_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for idx in order {
+                            let b = &colony.bots[idx];
+                            let g = b.genome;
+                            let role = match b.kind {
+                                BotKind::Miner => 'M',
+                                BotKind::Hauler => 'H',
+                                BotKind::Researcher => 'R',
+                            };
+                            let rgb = crate::sim::bot::BotGenome::strain_rgb(g.strain_hue);
+                            let swatch = Color32::from_rgb(
+                                (rgb[0] * 255.0) as u8,
+                                (rgb[1] * 255.0) as u8,
+                                (rgb[2] * 255.0) as u8,
+                            );
+                            let score = b.fitness().round() as u32;
+                            let eng_pct = ((b.energy / b.max_energy.max(1.0)) * 100.0).round() as u32;
+                            // M15 P3: stopped (depleted) bots show STOP in
+                            // bright red-amber so they jump out immediately.
+                            let stopped = b.is_depleted();
+                            let eng_col = if stopped {
+                                Color32::from_rgb(255, 110, 60)
+                            } else if !b.kind.harvests() {
+                                Color32::from_rgb(150, 190, 235)
+                            } else if b.energy >= crate::sim::bot::REPRO_ENERGY {
+                                Color32::from_rgb(80, 235, 255)
+                            } else if b.energy >= 55.0 {
+                                Color32::from_rgb(120, 235, 165)
+                            } else if b.energy >= 25.0 {
+                                Color32::from_rgb(255, 200, 90)
+                            } else {
+                                Color32::from_rgb(255, 105, 95)
+                            };
+                            let eng_txt = if stopped {
+                                "STOP".to_string()
+                            } else {
+                                format!("{:>3}%", eng_pct.min(100))
+                            };
+                            // #1: per-bot burn multiplier (road 0.45x vs
+                            // off-road block x era x theme) + breed reason.
+                            let on_paved = crate::sim::buildings::road_tiles(&colony.buildings).contains(&b.tile)
+                                || colony.ramp_tiles().contains(&b.tile)
+                                || colony.tunnels.contains_key(&b.tile);
+                            let burn = b.metabolic_burn_on(
+                                &colony.world,
+                                on_paved,
+                                colony.era.offroad_drain_mult(),
+                            ) * if colony.tech.researched.contains(&Tech::BioEngineering) { 0.75 } else { 1.0 };
+                            let breed = if !b.kind.harvests() {
+                                "n/a".to_string()
+                            } else if b.energy >= crate::sim::bot::REPRO_ENERGY
+                                && b.age >= crate::sim::bot::REPRO_MIN_AGE
+                                && b.repro_cooldown == 0
+                                && b.gathered_count >= crate::sim::bot::REPRO_MIN_GATHERED
+                            {
+                                "READY".to_string()
+                            } else if b.repro_cooldown > 0 {
+                                format!("cooldown {}", b.repro_cooldown)
+                            } else {
+                                format!("E {:.0}/{:.0}", b.energy, crate::sim::bot::REPRO_ENERGY)
+                            };
+                            let selected = st.selected_bot == Some(b.id);
+                            let line = format!(
+                                "#{:<3}{} {:>2} {:>4} {:.2} {:.2} {} {}",
+                                b.id,
+                                role,
+                                b.generation,
+                                score.min(9999),
+                                g.speed,
+                                g.mining_power,
+                                g.carry_cap(),
+                                eng_txt,
+                            );
+                            let row = ui.horizontal(|ui| {
+                                let (sw, _) = ui.allocate_exact_size(
+                                    Vec2::new(7.0, 11.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(sw, 2.0, swatch);
+                                let text_col = if selected {
+                                    Color32::from_rgb(255, 225, 110)
+                                } else {
+                                    eng_col
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&line)
+                                            .color(text_col)
+                                            .monospace()
+                                            .size(10.0),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                            });
+                            let clicked = row.inner.clicked() || row.response.clicked();
+                            row.inner.on_hover_text(format!(
+                                "Bot #{} ({}) - Gen {} - {}\nScore: {} | Eff: {:.1} | Delivered: {}\nSpd {:.2}x | Mine {:.2}x | Cap {} | Lon {:.2}x\nRoad {:.0}% | Roam {:.2}x | Ore {:.0}%\nEnergy: {:.0}/{:.0} | Age: {}/{}\nBurn: {:.2} E/t ({})\nBreed: {}\nClick to select & fly to bot",
+                                b.id,
+                                b.kind.name(),
+                                b.generation,
+                                g.species_name(),
+                                score,
+                                b.efficiency(),
+                                b.gathered_count,
+                                g.speed,
+                                g.mining_power,
+                                g.carry_cap(),
+                                g.longevity,
+                                g.road_affinity * 100.0,
+                                g.roam_range,
+                                g.ore_bias * 100.0,
+                                b.energy,
+                                b.max_energy,
+                                b.age,
+                                b.max_age,
+                                burn,
+                                if on_paved { "ROAD 0.45x" } else { "off-road" },
+                                breed,
+                            ));
+                            if clicked {
+                                st.selected_bot = Some(b.id);
+                                st.selected_building = None;
+                                st.selected_tile = None;
+                                st.jump_request = Some(b.tile);
+                            }
+                        }
+                    });
+            });
+        });
+}
+
+/// #1: Colony Metabolism — makes the energy / road-burn / breeding-eligibility
+/// loop legible: colony energy summary, the growth-loop diagram, and a
+/// per-bot table of burn multiplier (road 0.45x vs off-road block x era x
+/// theme) + breeding readiness (energy / age / gathered / cooldown).
+fn overview_metabolism_tab(ui: &mut egui::Ui, colony: &Colony, _st: &mut HudState) {
+    use crate::sim::bot::{MAX_ENERGY, REPRO_ENERGY, REPRO_MIN_AGE, REPRO_MIN_GATHERED};
+    let roads = crate::sim::buildings::road_tiles(&colony.buildings);
+    let ramps = colony.ramp_tiles();
+    let on_paved = |t: TileCoord| {
+        roads.contains(&t) || ramps.contains(&t) || colony.tunnels.contains_key(&t)
+    };
+    let era_drain = colony.era.offroad_drain_mult();
+    let theme_drain = colony.world.theme.offroad_drain_mult();
+    let bio_eng = colony.tech.researched.contains(&Tech::BioEngineering);
+    let burn_mult = if bio_eng { 0.75 } else { 1.0 };
+
+    let bots = &colony.bots;
+    let n = bots.len();
+    let (sum_e, min_e, max_e) = if n == 0 {
+        (0.0, 0.0, 0.0)
+    } else {
+        let mut s = 0.0;
+        let mut mn = f32::MAX;
+        let mut mx = f32::MIN;
+        for b in bots {
+            s += b.energy;
+            mn = mn.min(b.energy);
+            mx = mx.max(b.energy);
+        }
+        (s / n as f32, mn, mx)
+    };
+    let eligible = bots
+        .iter()
+        .filter(|b| {
+            b.kind.harvests()
+                && b.energy >= REPRO_ENERGY
+                && b.age >= REPRO_MIN_AGE
+                && b.repro_cooldown == 0
+                && b.gathered_count >= REPRO_MIN_GATHERED
+        })
+        .count();
+    let depleted = bots.iter().filter(|b| b.is_depleted()).count();
+    let on_road = bots.iter().filter(|b| on_paved(b.tile)).count();
+    let paved_tiles = roads.len() + ramps.len();
+
+    ui.label(
+        RichText::new("COLONY METABOLISM")
+            .strong()
+            .size(13.0)
+            .color(Color32::from_rgb(120, 235, 190)),
+    );
+    ui.label(
+        RichText::new(format!(
+            "Bots {}/{}  |  AvgE {:.0}  min {:.0}  max {:.0}  (cap {:.0})  |  Eligible-to-breed {}  |  Depleted {}",
+            n,
+            colony.bot_cap(),
+            sum_e,
+            min_e,
+            max_e,
+            MAX_ENERGY,
+            eligible,
+            depleted,
+        ))
+        .color(Color32::from_rgb(205, 215, 230))
+        .size(11.0),
+    );
+    ui.label(
+        RichText::new(format!(
+            "Roads: {} paved tiles  |  {} bots on-road (burn x0.45)  |  {} off-road",
+            paved_tiles,
+            on_road,
+            n.saturating_sub(on_road),
+        ))
+        .color(Color32::from_rgb(205, 215, 230))
+        .size(11.0),
+    );
+    ui.label(
+        RichText::new(format!(
+            "Era {} x{:.2} off-road drain  |  theme x{:.2}  |  Bio-Eng burn x{:.2}",
+            colony.era.name(),
+            era_drain,
+            theme_drain,
+            burn_mult,
+        ))
+        .color(Color32::from_rgb(170, 210, 255))
+        .size(10.5),
+    );
+    ui.separator();
+    ui.label(
+        RichText::new("THE GROWTH LOOP")
+            .strong()
+            .color(Color32::from_rgb(255, 200, 90))
+            .size(11.5),
+    );
+    ui.monospace(format!(
+        " deposits -> energy -> breed (>={REPRO_ENERGY:.0} E, age>={REPRO_MIN_AGE}, gathered>={REPRO_MIN_GATHERED})\n\
+         -> haul -> roads -> burn x0.45 -> more energy\n\
+         live: {on_road}/{n} on-road | {eligible} eligible now | era x{era_drain:.2} off-road drain",
+    ));
+    ui.separator();
+    ui.label(
+        RichText::new("PER-BOT BURN & BREEDING (sorted by energy)")
+            .strong()
+            .color(Color32::from_rgb(120, 235, 190))
+            .size(11.5),
+    );
+    ui.label(
+        RichText::new("Bot   Eng%   Burn E/t            Breed status")
+            .monospace()
+            .color(Color32::from_rgb(145, 160, 180))
+            .size(10.0),
+    );
+    ui.separator();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        bots[b]
+            .energy
+            .partial_cmp(&bots[a].energy)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| bots[a].id.cmp(&bots[b].id))
+    });
+    egui::ScrollArea::vertical()
+        .id_salt("metabolism_bots")
+        .max_height(300.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for idx in order {
+                let b = &bots[idx];
+                let on = on_paved(b.tile);
+                let burn = b.metabolic_burn_on(&colony.world, on, era_drain) * burn_mult;
+                let eng_pct = ((b.energy / b.max_energy.max(1.0)) * 100.0).round() as u32;
+                let eng_col = if b.is_depleted() {
+                    Color32::from_rgb(255, 110, 60)
+                } else if b.energy >= REPRO_ENERGY {
+                    Color32::from_rgb(80, 235, 255)
+                } else if b.energy >= 55.0 {
+                    Color32::from_rgb(120, 235, 165)
+                } else if b.energy >= 25.0 {
+                    Color32::from_rgb(255, 200, 90)
+                } else {
+                    Color32::from_rgb(255, 105, 95)
+                };
+                let (burn_col, burn_txt) = if on {
+                    (
+                        Color32::from_rgb(80, 235, 255),
+                        format!("{burn:>5.2} ROAD"),
+                    )
+                } else {
+                    let blk = colony.world.surface_block(b.tile);
+                    (
+                        Color32::from_rgb(255, 170, 110),
+                        format!("{burn:>5.2} {} {}", blk.name(), blk.energy_drain_mult()),
+                    )
+                };
+                let (breed_col, breed_txt) = if !b.kind.harvests() {
+                    (Color32::from_rgb(150, 190, 235), "n/a (non-harvester)".to_string())
+                } else if b.energy >= REPRO_ENERGY
+                    && b.age >= REPRO_MIN_AGE
+                    && b.repro_cooldown == 0
+                    && b.gathered_count >= REPRO_MIN_GATHERED
+                {
+                    (Color32::from_rgb(80, 235, 165), "READY".to_string())
+                } else if b.repro_cooldown > 0 {
+                    (
+                        Color32::from_rgb(255, 200, 90),
+                        format!("cooldown {}", b.repro_cooldown),
+                    )
+                } else if b.age < REPRO_MIN_AGE {
+                    (
+                        Color32::from_rgb(255, 200, 90),
+                        format!("age {}/{}", b.age, REPRO_MIN_AGE),
+                    )
+                } else if b.gathered_count < REPRO_MIN_GATHERED {
+                    (
+                        Color32::from_rgb(255, 200, 90),
+                        format!("gathered {}/{}", b.gathered_count, REPRO_MIN_GATHERED),
+                    )
+                } else {
+                    (
+                        Color32::from_rgb(255, 140, 90),
+                        format!("E {:.0}/{REPRO_ENERGY:.0}", b.energy),
+                    )
+                };
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("#{:<3}", b.id))
+                                .monospace()
+                                .size(10.0),
+                        ),
+                    );
+                    let (bar, _) =
+                        ui.allocate_exact_size(Vec2::new(46.0, 10.0), egui::Sense::hover());
+                    ui.painter().rect_filled(bar, 2.0, Color32::from_rgb(40, 50, 64));
+                    let frac = (b.energy / b.max_energy.max(1.0)).clamp(0.0, 1.0);
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(
+                            bar.min,
+                            Vec2::new(bar.width() * frac, bar.height()),
+                        ),
+                        2.0,
+                        eng_col,
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{:>3}%", eng_pct.min(100)))
+                                .monospace()
+                                .color(eng_col)
+                                .size(10.0),
+                        ),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{} E/t", burn_txt))
+                                .monospace()
+                                .color(burn_col)
+                                .size(10.0),
+                        ),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&breed_txt)
+                                .monospace()
+                                .color(breed_col)
+                                .size(10.0),
+                        ),
+                    );
+                });
+            }
+        });
+}
+
+/// M16 P2: the full Colony Overview dialog — a crisp, centered, opaque
+/// window with a summary header, a 5-tab bar and a scrollable body:
+/// Buildings (complete building map + [Build]/[Locate] actions),
+/// Resources (4-tier supply chain + terrain speeds), Tech & Quests,
+/// Bots & Evolution and Cities & World. ASCII-only glyphs throughout.
+fn colony_overview_window(ctx: &egui::Context, colony: &Colony, st: &mut HudState) {
+    let modal_frame = egui::Frame::default()
+        .fill(Color32::from_rgba_unmultiplied(10, 14, 22, 248))
+        .stroke(Stroke::new(1.5, Color32::from_rgba_unmultiplied(110, 165, 215, 190)))
+        .corner_radius(10.0)
+        .inner_margin(12.0);
+    egui::Window::new("Colony Overview")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .fade_in(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .order(egui::Order::Tooltip)
+        .frame(modal_frame)
+        .show(ctx, |ui| {
+            ui.set_width(720.0);
+            // ---- header banner: summary strip + right-aligned [Close] ----
+            let civ = score::CivScore::compute(colony);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Colony Overview")
+                        .strong()
+                        .size(15.0)
+                        .color(Color32::from_rgb(255, 200, 90)),
+                );
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Terran | Cities {}/{} | Bots {}/{} | Civ Score {} | Tool: {}",
+                        colony.cities().len(),
+                        crate::sim::MAX_CITIES,
+                        colony.bots.len(),
+                        colony.bot_cap(),
+                        score::commas(civ.total),
+                        crate::sim::tools::tier_name(colony.tools.effective()),
+                    ))
+                    .color(Color32::from_rgb(205, 215, 230))
+                    .size(11.0),
+                );
+                ui.with_layout(egui::Layout::right_to_left(Align::RIGHT), |ui| {
+                    if ui.button(RichText::new("[Close (Esc)]")).clicked() {
+                        st.overview_open = false;
+                    }
+                });
+            });
+            ui.separator();
+            // ---- tab bar (5 clear buttons) ----
+            ui.horizontal(|ui| {
+                for tab in [
+                    OverviewTab::Buildings,
+                    OverviewTab::Resources,
+                    OverviewTab::TechQuests,
+                    OverviewTab::BotsEvo,
+                    OverviewTab::CitiesWorld,
+                    OverviewTab::Insights,
+                    OverviewTab::Metabolism,
+                ] {
+                    if toggle_btn(ui, st.overview_tab == tab, &format!("[{}]", tab.label())).clicked() {
+                        st.overview_tab = tab;
+                    }
+                }
+            });
+            ui.separator();
+            // ---- scrollable body ----
+            egui::ScrollArea::vertical()
+                .id_salt("colony_overview_body")
+                .max_height(410.0)
+                .show(ui, |ui| match st.overview_tab {
+                    OverviewTab::Buildings => overview_buildings_tab(ui, colony, st),
+                    OverviewTab::Resources => overview_resources_tab(ui, colony),
+                    OverviewTab::TechQuests => overview_tech_quests_tab(ui, colony),
+                    OverviewTab::BotsEvo => overview_bots_evo_tab(ui, colony, st),
+                    OverviewTab::CitiesWorld => overview_cities_world_tab(ui, colony, st),
+                    OverviewTab::Insights => overview_insights_tab(ui, colony, st),
+                    OverviewTab::Metabolism => overview_metabolism_tab(ui, colony, st),
+                });
+        });
+}
+
+/// M21 Pass B: the PLANET MASTERY — STARSHIP LAUNCHED! mission-complete
+/// modal. Clean opaque top-layer window (Order::Tooltip, fade_in(false),
+/// ASCII-only): mission stats card + the 4 champion seed-crew genomes +
+/// [Deploy Crew to New Planet] / [Keep Exploring This Planet].
+fn victory_modal_window(ctx: &egui::Context, colony: &Colony, st: &mut HudState) {
+    let modal_frame = egui::Frame::default()
+        .fill(Color32::from_rgba_unmultiplied(10, 14, 22, 252))
+        .stroke(Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 200, 90, 200)))
+        .corner_radius(10.0)
+        .inner_margin(12.0);
+    // Planet archetype from the cached insights (if available).
+    let archetype = st
+        .insights_cache
+        .ensure(colony, false)
+        .map(|i| i.planet.archetype)
+        .unwrap_or("Unknown");
+    egui::Window::new("Planet Mastery")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .fade_in(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .order(egui::Order::Tooltip)
+        .frame(modal_frame)
+        .show(ctx, |ui| {
+            ui.set_width(470.0);
+            ui.label(
+                RichText::new("PLANET MASTERY — STARSHIP LAUNCHED!")
+                    .strong()
+                    .size(15.0)
+                    .color(Color32::from_rgb(255, 200, 90)),
+            );
+            ui.separator();
+            // ---- Mission stats card ----
+            let day = colony.launch_day.unwrap_or_else(|| colony.day_number());
+            let final_score = colony
+                .launch_civ_score
+                .unwrap_or_else(|| score::CivScore::compute(colony).total);
+            ui.label(
+                RichText::new(format!("Days Elapsed: Day {day}"))
+                    .color(Color32::from_rgb(210, 220, 235))
+                    .size(11.5),
+            );
+            ui.label(
+                RichText::new(format!("Final Civ Score: {}", score::commas(final_score)))
+                    .strong()
+                    .color(Color32::from_rgb(255, 200, 90))
+                    .size(12.0),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "Cities Founded: {} | Max Generation: Gen {} | Born: {}",
+                    colony.cities().len(),
+                    colony.max_generation,
+                    colony.births_total
+                ))
+                .color(Color32::from_rgb(210, 220, 235))
+                .size(11.0),
+            );
+            ui.label(
+                RichText::new(format!("Planet Archetype: {archetype}"))
+                    .color(OV_CYAN)
+                    .size(11.0),
+            );
+            // ---- M22: conquered planet class + expedition counter ----
+            let ptheme = colony.world.theme;
+            ui.label(
+                RichText::new(format!(
+                    "Planet #{} Conquered ({})",
+                    colony.planet_index,
+                    ptheme.name()
+                ))
+                .color(theme_color(ptheme))
+                .strong()
+                .size(11.5),
+            )
+            .on_hover_text(ptheme.description());
+            ui.separator();
+            // ---- Starship seed crew (top 4 evolved champion bots) ----
+            ui.label(
+                RichText::new("STARSHIP SEED CREW (TOP 4 EVOLVED CHAMPION BOTS)")
+                    .strong()
+                    .color(Color32::from_rgb(190, 205, 225))
+                    .size(11.5),
+            );
+            ui.label(
+                RichText::new("These 4 champion genomes will hatch as Gen + 1 founders on your next planet!")
+                    .color(OV_GRAY)
+                    .size(10.0),
+            );
+            for (i, (genome, generation, species)) in colony.starship_crew.iter().enumerate() {
+                let swatch = crate::sim::bot::BotGenome::strain_rgb(genome.strain_hue);
+                let col = Color32::from_rgb(
+                    (swatch[0] * 255.0) as u8,
+                    (swatch[1] * 255.0) as u8,
+                    (swatch[2] * 255.0) as u8,
+                );
+                ui.horizontal(|ui| {
+                    // Strain color swatch.
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::new(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, 2.0, col);
+                    ui.label(
+                        RichText::new(format!("{}. {species} (Gen {generation})", i + 1))
+                            .color(col)
+                            .strong()
+                            .size(11.0),
+                    );
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "   Spd {:.2}x | Mine {:.2}x | Cap {} | Road {:.0}% | Roam {:.2}x | Ore {:.0}%",
+                        genome.speed,
+                        genome.mining_power,
+                        genome.carry_cap(),
+                        genome.road_affinity * 100.0,
+                        genome.roam_range,
+                        genome.ore_bias * 100.0,
+                    ))
+                    .color(OV_TEXT)
+                    .size(10.0),
+                );
+            }
+            ui.separator();
+            let dynasty = &colony.dynasty;
+            let fastest = dynasty
+                .fastest_launch_day
+                .map(|day| format!("Day {day}"))
+                .unwrap_or_else(|| "--".to_string());
+            let multi = dynasty
+                .multi_planet_lineages()
+                .into_iter()
+                .map(|(name, count)| format!("{name} ({count} planets)"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let multi = if multi.is_empty() { "--".to_string() } else { multi };
+            egui::Frame::default()
+                .fill(Color32::from_rgba_unmultiplied(18, 28, 38, 255))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(110, 195, 180)))
+                .corner_radius(6.0)
+                .inner_margin(6.0)
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Dynasty Record")
+                            .strong()
+                            .color(Color32::from_rgb(120, 240, 220))
+                            .size(11.0),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Launches: {} | Fastest: {} | Cumulative Generations: {}",
+                            dynasty.planets_launched(),
+                            fastest,
+                            dynasty.cumulative_generations
+                        ))
+                        .color(OV_TEXT)
+                        .size(10.0),
+                    );
+                    ui.label(
+                        RichText::new(format!("Multi-planet lineages: {multi}"))
+                            .color(OV_TEXT)
+                            .size(10.0),
+                    );
+                });
+            // ---- M22: Destination Planet Class selector (1 row) ----
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Destination Planet Class:")
+                        .color(OV_GRAY)
+                        .size(10.5),
+                );
+                let auto_active = st.next_planet_theme.is_none();
+                let auto_btn = egui::Button::new(
+                    RichText::new("[Auto]")
+                        .size(10.5)
+                        .color(if auto_active {
+                            Color32::from_rgb(8, 30, 26)
+                        } else {
+                            OV_TEXT
+                        }),
+                )
+                .fill(if auto_active {
+                    Color32::from_rgb(35, 210, 170)
+                } else {
+                    Color32::from_rgba_unmultiplied(40, 50, 66, 255)
+                });
+                if ui.add(auto_btn).clicked() {
+                    st.next_planet_theme = None;
+                }
+                for &t in &PlanetTheme::ALL {
+                    let active = st.next_planet_theme == Some(t);
+                    let btn = egui::Button::new(
+                        RichText::new(format!("[{}]", t.short_tag()))
+                            .size(10.5)
+                            .strong()
+                            .color(if active {
+                                Color32::from_rgb(8, 30, 26)
+                            } else {
+                                theme_color(t)
+                            }),
+                    )
+                    .fill(if active {
+                        theme_color(t)
+                    } else {
+                        Color32::from_rgba_unmultiplied(40, 50, 66, 255)
+                    });
+                    let resp = ui.add(btn).on_hover_text(format!("{} — {}", t.name(), t.description()));
+                    if resp.clicked() {
+                        st.next_planet_theme = Some(t);
+                    }
+                }
+            });
+            // ---- Action buttons ----
+            ui.horizontal(|ui| {
+                // Vivid emerald-cyan highlighted deploy button.
+                let deploy = egui::Button::new(
+                    RichText::new("[Deploy Crew to New Planet]")
+                        .strong()
+                        .color(Color32::from_rgb(8, 30, 26)),
+                )
+                .fill(Color32::from_rgb(35, 210, 170));
+                if ui.add(deploy).clicked() {
+                    st.deploy_new_planet_request = true;
+                    st.victory_modal_open = false;
+                    st.victory_modal_shown = true;
+                }
+                if ui
+                    .button(RichText::new("[Keep Exploring This Planet]").color(Color32::from_rgb(205, 215, 230)))
+                    .clicked()
+                {
+                    st.victory_modal_open = false;
+                    st.victory_modal_shown = true;
+                }
+            });
+        });
+}
+
+/// Colors shared by the overview tabs (ASCII palette).
+const OV_GREEN: Color32 = Color32::from_rgb(110, 235, 130);
+const OV_AMBER: Color32 = Color32::from_rgb(255, 190, 90);
+const OV_CYAN: Color32 = Color32::from_rgb(90, 220, 255);
+const OV_GRAY: Color32 = Color32::from_rgb(150, 165, 185);
+const OV_TEXT: Color32 = Color32::from_rgb(210, 220, 235);
+
+/// `Buildings` tab: complete building map — every one of the 15 buildings
+/// grouped under 4 bold headers with built counts, buildability badges,
+/// costs, recipes/effects and one-click [Build] / [Locate] actions.
+fn overview_buildings_tab(ui: &mut egui::Ui, colony: &Colony, st: &mut HudState) {
+    let cities = colony.cities().len();
+    let groups: [(&str, &[Building]); 4] = [
+        (
+            "Cities & Hubs",
+            &[Building::ColonyCore, Building::CityHub],
+        ),
+        (
+            "Resource Storage",
+            &[
+                Building::WoodStorage,
+                Building::StoneStorage,
+                Building::OreStorage,
+                Building::CrystalStorage,
+            ],
+        ),
+        (
+            "Refiners & Crafting",
+            &[
+                Building::Sawmill,
+                Building::Stonecutter,
+                Building::Smelter,
+                Building::AetherRefinery,
+                Building::Workshop,
+            ],
+        ),
+        (
+            "Science, Energy & Logistics",
+            &[
+                Building::ResearchLab,
+                Building::ChargingStation,
+                Building::Road,
+                Building::Ramp,
+            ],
+        ),
+    ];
+    for (header, kinds) in groups {
+        ui.add_space(4.0);
+        ui.label(RichText::new(header).strong().color(Color32::from_rgb(190, 205, 225)));
+        for &kind in kinds {
+            let built: Vec<TileCoord> = colony
+                .buildings
+                .iter()
+                .filter(|b| b.kind == kind)
+                .map(|b| b.tile)
+                .collect();
+            ui.group(|ui| {
+                // ---- name + built count + status badge ----
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(kind.name()).strong().size(12.0));
+                    ui.label(
+                        RichText::new(format!("Built: {}", built.len()))
+                            .color(OV_TEXT)
+                            .size(11.0),
+                    );
+                    if kind == Building::ColonyCore {
+                        ui.label(
+                            RichText::new("[Starter Hub]")
+                                .color(OV_CYAN)
+                                .size(11.0)
+                                .strong(),
+                        );
+                    } else if kind == Building::CityHub && cities >= crate::sim::MAX_CITIES {
+                        ui.label(
+                            RichText::new(format!(
+                                "[Max {}/{}]",
+                                cities,
+                                crate::sim::MAX_CITIES
+                            ))
+                            .color(OV_GRAY)
+                            .size(11.0),
+                        );
+                    } else {
+                        let missing: Vec<String> = kind
+                            .cost()
+                            .iter()
+                            .filter(|(r, n)| colony.stockpile.get(*r) < *n)
+                            .map(|(r, n)| format!("{n} {}", r.name()))
+                            .collect();
+                        if missing.is_empty() {
+                            ui.label(
+                                RichText::new("[Can Build]")
+                                    .color(OV_GREEN)
+                                    .size(11.0)
+                                    .strong(),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(format!("[Need: {}]", missing.join(", ")))
+                                    .color(OV_AMBER)
+                                    .size(11.0),
+                            );
+                        }
+                    }
+                });
+                // ---- cost + recipe / effect ----
+                let cost_txt = kind
+                    .cost()
+                    .iter()
+                    .map(|(r, n)| format!("{n} {}", r.name()))
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+                ui.label(
+                    RichText::new(format!("Cost: {}", if cost_txt.is_empty() {
+                        "Free (pre-built)".to_string()
+                    } else {
+                        cost_txt
+                    }))
+                    .color(OV_TEXT)
+                    .size(10.5),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Effect: {} | {}",
+                        kind.recipe_summary(),
+                        kind.description()
+                    ))
+                    .color(OV_GRAY)
+                    .size(10.0),
+                );
+                // ---- one-click actions ----
+                ui.horizontal(|ui| {
+                    if kind != Building::ColonyCore && ui.button("[Build]").clicked() {
+                        st.tool = Tool::Build(kind);
+                        st.build_reason = None;
+                        st.overview_open = false;
+                    }
+                    if !built.is_empty() && ui.button("[Locate]").clicked() {
+                        // Cycle through built instances via locate_building_idx.
+                        let idx = st.locate_building_idx % built.len();
+                        st.jump_request = Some(built[idx]);
+                        st.selected_building = Some(built[idx]);
+                        st.selected_tile = Some(built[idx]);
+                        st.overview_open = false;
+                        st.locate_building_idx = st.locate_building_idx.wrapping_add(1);
+                    }
+                });
+            });
+        }
+    }
+}
+
+/// `Resources` tab: live planet census + the 4-tier supply-chain table
+/// (Tier 0..3) + the terrain speed reference footer.
+fn overview_resources_tab(ui: &mut egui::Ui, colony: &Colony) {
+    ui.label(
+        RichText::new("4-TIER SUPPLY CHAIN & PLANET CENSUS")
+            .strong()
+            .color(Color32::from_rgb(190, 205, 225)),
+    );
+    let count_kind = |k: Block| colony.world.nodes.iter().filter(|n| n.kind == k).count();
+    let count_b = |k: Building| colony.buildings.iter().filter(|b| b.kind == k).count();
+    let tool = colony.tools.effective();
+    let rows: [(Resource, Resource, u8, Block, Building, Building, &str); 4] = [
+        (
+            Resource::Wood,
+            Resource::Planks,
+            0,
+            Block::Wood,
+            Building::WoodStorage,
+            Building::Sawmill,
+            "1 Wood -> 2 Planks",
+        ),
+        (
+            Resource::Stone,
+            Resource::StoneBrick,
+            1,
+            Block::Stone,
+            Building::StoneStorage,
+            Building::Stonecutter,
+            "1 Stone -> 2 Bricks",
+        ),
+        (
+            Resource::IronOre,
+            Resource::IronIngot,
+            2,
+            Block::IronOre,
+            Building::OreStorage,
+            Building::Smelter,
+            "1 Ore + 1 Wood -> 2 Ingots",
+        ),
+        (
+            Resource::AetherCrystal,
+            Resource::AetherCell,
+            3,
+            Block::AetherCore,
+            Building::CrystalStorage,
+            Building::AetherRefinery,
+            "1 Crystal + 1 Ingot -> 1 Aether",
+        ),
+    ];
+    for (raw, refined, tier, node_kind, storage, refiner, recipe) in rows {
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Tier {tier}: {} -> {}", raw.name(), refined.name()))
+                        .strong()
+                        .size(12.0),
+                );
+                let ok = tool >= tier;
+                ui.label(
+                    RichText::new(format!(
+                        "Tool: {} [{}]",
+                        crate::sim::tools::tier_name(tier),
+                        if ok { "x" } else { " " }
+                    ))
+                    .color(if ok { OV_GREEN } else { OV_GRAY })
+                    .size(11.0),
+                );
+            });
+            ui.label(
+                RichText::new(format!(
+                    "Raw Stock: {} | Planet Left: {}",
+                    colony.stockpile.get(raw),
+                    count_kind(node_kind)
+                ))
+                .color(OV_TEXT)
+                .size(10.5),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "Refined Stock: {} | Storage: {} x{} | Refiner: {} x{}",
+                    colony.stockpile.get(refined),
+                    storage.name(),
+                    count_b(storage),
+                    refiner.name(),
+                    count_b(refiner),
+                ))
+                .color(OV_TEXT)
+                .size(10.5),
+            );
+            ui.label(
+                RichText::new(format!("Recipe: {recipe}"))
+                    .color(OV_GRAY)
+                    .size(10.0),
+            );
+        });
+    }
+    ui.separator();
+    // ---- terrain speed & energy drain reference (why roads & bridges matter) ----
+    ui.label(
+        RichText::new(
+            "Terrain Speed (Drain): Road/Bridge: 3.00x (0.45x) | Grass/Dirt: 0.18x (1.35x) | \
+             Sand: 0.10x (2.4x) | Rock/Ore: 0.06x (3.0x) | Snow/Ice: 0.04x (3.6x)",
+        )
+        .color(OV_CYAN)
+        .size(10.5),
+    );
+    ui.separator();
+    // ---- M17 P2 civil-engineering readout: Dirt stock, queued blueprints,
+    // tunnels + the movement rules tip (verbatim spec string). ----
+    ui.label(
+        RichText::new(format!(
+            "Dirt Stock: {} | Blueprints: {} queued | Tunnels: {}",
+            colony.stockpile.get(Resource::Dirt),
+            colony.blueprints.len(),
+            colony.tunnels.len()
+        ))
+        .color(OV_TEXT)
+        .size(10.5),
+    );
+    ui.label(
+        RichText::new(
+            "Movement: Strictly flat off-road (dh=0) | Ramp bridges dh=1 | \
+             Viaduct bridges span water & valleys | Tunnels cut through mountains",
+        )
+        .color(OV_AMBER)
+        .size(10.5),
+    );
+}
+
+/// `Tech & Quests` tab: Workshop tool progression, the 5-node technology
+/// tree with live science rate + progress bars, and the full 10-step
+/// planetary quest ladder.
+fn overview_tech_quests_tab(ui: &mut egui::Ui, colony: &Colony) {
+    // ---- Section A: tool progression (Workshop auto-craft) ----
+    ui.label(
+        RichText::new("A. TOOL PROGRESSION (WORKSHOP AUTO-CRAFT)")
+            .strong()
+            .color(Color32::from_rgb(190, 205, 225)),
+    );
+    let eff = colony.tools.effective();
+    for tier in 0..=3u8 {
+        let (badge, col) = if eff == tier {
+            ("[Equipped]", OV_CYAN)
+        } else if colony.tools.crafted >= tier {
+            ("[Crafted]", OV_GREEN)
+        } else {
+            ("[Locked]", OV_GRAY)
+        };
+        let recipe = if tier == 0 {
+            "starting tool (free)".to_string()
+        } else {
+            recipe_for(tier)
+                .iter()
+                .map(|(r, n)| format!("{n} {}", r.name()))
+                .collect::<Vec<_>>()
+                .join(" + ")
+        };
+        let mineral = match tier {
+            0 => Block::Wood,
+            1 => Block::Stone,
+            2 => Block::IronOre,
+            _ => Block::AetherCore,
+        };
+        ui.label(
+            RichText::new(format!(
+                "{} {} | Recipe: {} | Unlocks {} (mines in {} ticks)",
+                crate::sim::tools::tier_name(tier),
+                badge,
+                recipe,
+                mineral.name(),
+                crate::sim::tools::ToolInventory::mining_duration(tier, mineral),
+            ))
+            .color(col)
+            .size(11.0),
+        );
+    }
+    ui.separator();
+    // ---- Section B: technology tree ----
+    let labs = colony
+        .buildings
+        .iter()
+        .filter(|b| b.kind == Building::ResearchLab)
+        .count();
+    ui.label(
+        RichText::new(format!("B. TECHNOLOGY TREE (+{labs} Science/tick from {labs} ResearchLab(s)"))
+            .strong()
+            .color(Color32::from_rgb(190, 205, 225)),
+    );
+    // M21: current planetary age (Age I..V Starship Program ladder).
+    let (_age, age_label) = crate::sim::tech::current_age(colony);
+    ui.label(
+        RichText::new(format!("Planetary Age: {age_label}"))
+            .strong()
+            .color(Color32::from_rgb(255, 150, 90)),
+    );
+    let researching = colony.tech.next();
+    for t in Tech::ORDER {
+        let done = colony.tech.researched.contains(&t);
+        let is_next = researching == Some(t);
+        ui.horizontal(|ui| {
+            if done {
+                ui.label(RichText::new("[DONE]").color(OV_GREEN).size(11.0).strong());
+            } else if is_next {
+                ui.label(
+                    RichText::new(format!(
+                        "[RESEARCHING {}/{}]",
+                        colony.tech.progress,
+                        t.cost()
+                    ))
+                    .color(OV_CYAN)
+                    .size(11.0)
+                    .strong(),
+                );
+                let frac = (colony.tech.progress as f32 / t.cost().max(1) as f32).clamp(0.0, 1.0);
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .text(format!("{:.0}%", frac * 100.0))
+                        .desired_width(120.0),
+                );
+            } else {
+                ui.label(RichText::new("[LOCKED]").color(OV_GRAY).size(11.0));
+            }
+            ui.label(
+                RichText::new(format!("{} ({} science)", t.name(), t.cost()))
+                    .color(OV_TEXT)
+                    .size(11.0),
+            );
+        });
+        ui.label(
+            RichText::new(format!("    {}", t.description()))
+                .color(OV_GRAY)
+                .size(10.0),
+        );
+        if done {
+            ui.label(
+                RichText::new(format!("    Unlocks: {}", t.unlocks().join(", ")))
+                    .color(Color32::from_rgb(120, 200, 140))
+                    .size(10.0),
+            );
+        }
+    }
+    // Live unlock chips (StoneBrick / AetherCell mastery).
+    let chips: Vec<&str> = ["StoneBrick", "AetherCell"]
+        .into_iter()
+        .filter(|n| colony.tech.has_unlock(n))
+        .collect();
+    if !chips.is_empty() {
+        ui.label(
+            RichText::new(format!("Online: {}", chips.join(" + ")))
+                .color(Color32::from_rgb(190, 130, 255))
+                .size(10.0),
+        );
+    }
+    ui.separator();
+    // ---- Section C: planetary quest ladder (all 10 steps) ----
+    ui.label(
+        RichText::new("C. PLANETARY QUEST LADDER (10 STEPS)")
+            .strong()
+            .color(Color32::from_rgb(190, 205, 225)),
+    );
+    let quests = crate::ai::strategy::all_quests(colony);
+    let current_step = quests.iter().find(|q| !q.done).map(|q| q.step);
+    for q in &quests {
+        let (mark, col) = if q.done {
+            ("[x]", OV_GREEN)
+        } else if current_step == Some(q.step) {
+            ("[>]", OV_AMBER)
+        } else {
+            ("[ ]", OV_GRAY)
+        };
+        ui.label(
+            RichText::new(format!(
+                "{} {}/{}: {} ({} science)",
+                mark, q.step, q.total, q.title, q.unlocks
+            ))
+            .color(col)
+            .size(11.0),
+        );
+        if current_step == Some(q.step) {
+            ui.label(
+                RichText::new(format!("    Progress: {}", q.progress))
+                    .color(OV_TEXT)
+                    .size(10.0),
+            );
+        }
+    }
+    ui.separator();
+    // ---- Section D: M21 Age V Starship Program — 4-stage checklist ----
+    ui.label(
+        RichText::new("D. AGE V STARSHIP PROGRAM (COLONY STARSHIP)")
+            .strong()
+            .color(Color32::from_rgb(190, 205, 225)),
+    );
+    let mark = |done: bool| {
+        if done {
+            ("[x]", OV_GREEN)
+        } else {
+            ("[ ]", OV_GRAY)
+        }
+    };
+    // Stage 1 = the Launchpad foundation itself.
+    let stage1_done = colony.starship_stage >= 1;
+    let (m, c) = mark(stage1_done);
+    ui.label(
+        RichText::new(format!(
+            "{m} Stage 1: Launchpad | Cost: 16 StoneBrick + 8 IronIngot | {}",
+            if stage1_done { "BUILT" } else { "PENDING" }
+        ))
+        .color(c)
+        .size(11.0),
+    );
+    // Stages 2-4: physical starship stages (paid upfront, bot-built).
+    let stage_names = ["Hull & Frame", "Thruster & Aether Drive", "Cryo-Seed Capsule & Fuel"];
+    for (i, stage) in (2..=4u8).enumerate() {
+        let done = colony.starship_stage >= stage;
+        let cost_txt = rocket_stage_cost(stage)
+            .iter()
+            .map(|(r, n)| format!("{n} {}", r.name()))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let building = colony
+            .rocket_stage_in_progress()
+            .is_some_and(|(s, _)| s == stage);
+        let status = if done {
+            "ASSEMBLED"
+        } else if building {
+            "BUILDING..."
+        } else {
+            "PENDING"
+        };
+        let (m, c) = mark(done);
+        ui.label(
+            RichText::new(format!(
+                "{m} Stage {stage}: {} | Cost: {cost_txt} | {status}",
+                stage_names[i]
+            ))
+            .color(c)
+            .size(11.0),
+        );
+    }
+    // Launch status line.
+    if colony.starship_launched {
+        ui.label(
+            RichText::new("[x] Stage 5: LIFTOFF — Champion crew ascending to orbit!")
+                .color(OV_GREEN)
+                .size(11.0),
+        );
+    } else if colony.can_launch_starship() {
+        ui.label(
+            RichText::new("[>] READY TO LAUNCH — press [LAUNCH STARSHIP!] on the CIV SCORE card")
+                .color(OV_AMBER)
+                .size(11.0),
+        );
+    }
+}
+
+/// `Bots & Evolution` tab: bot roles & recruitment with live counts +
+/// costs, the living petri dish stats, average genome traits, active
+/// species and quick action buttons.
+fn overview_bots_evo_tab(ui: &mut egui::Ui, colony: &Colony, st: &mut HudState) {
+    // ---- Section A: bot roles & recruitment ----
+    ui.label(
+        RichText::new("A. BOT ROLES & RECRUITMENT")
+            .strong()
+            .color(Color32::from_rgb(190, 205, 225)),
+    );
+    let cap = colony.bot_cap();
+    for kind in [BotKind::Miner, BotKind::Hauler, BotKind::Researcher] {
+        let live = colony.bots.iter().filter(|b| b.kind == kind).count();
+        let cost = crate::sim::actions::recruit_cost(kind);
+        let cost_txt = cost
+            .iter()
+            .map(|(r, n)| format!("{n} {}", r.name()))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let role = match kind {
+            BotKind::Miner => "Chops Wood, mines Stone/Ore/Crystal",
+            BotKind::Hauler => "Hauls deposits to storage + refiners",
+            BotKind::Researcher => "Patrols + generates Science",
+        };
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{} x{live} | {role}", kind.name()))
+                        .strong()
+                        .size(11.5),
+                );
+                if colony.bots.len() >= cap {
+                    ui.label(RichText::new("[At Cap]").color(OV_GRAY).size(11.0));
+                } else {
+                    let missing: Vec<String> = cost
+                        .iter()
+                        .filter(|(r, n)| colony.stockpile.get(*r) < *n)
+                        .map(|(r, n)| format!("{n} {}", r.name()))
+                        .collect();
+                    if missing.is_empty() {
+                        ui.label(RichText::new("[Can Recruit]").color(OV_GREEN).size(11.0));
+                    } else {
+                        ui.label(
+                            RichText::new(format!("[Need: {}]", missing.join(", ")))
+                                .color(OV_AMBER)
+                                .size(11.0),
+                        );
+                    }
+                }
+                if ui.button("[Recruit]").clicked() {
+                    st.recruit_request = Some(kind);
+                }
+            });
+            ui.label(
+                RichText::new(format!("Cost: {cost_txt} | Bots {}/{}", colony.bots.len(), cap))
+                    .color(OV_GRAY)
+                    .size(10.0),
+            );
+        });
+    }
+    ui.separator();
+    // ---- Section B: living petri dish & energy overview ----
+    let evo = colony.evolution_stats();
+    ui.label(
+        RichText::new("B. LIVING PETRI DISH & ENERGY OVERVIEW")
+            .strong()
+            .color(Color32::from_rgb(190, 205, 225)),
+    );
+    ui.label(
+        RichText::new(format!(
+            "Max Gen {} | Avg Gen {:.2} | Total Born {} | Natural Births {} | Energy Shares {} | Stopped (0% Eng) {}",
+            evo.max_gen, evo.avg_gen, evo.births, evo.natural_births, evo.energy_shares, evo.depleted_count
+        ))
+        .color(OV_TEXT)
+        .size(10.5),
+    );
+    ui.label(
+        RichText::new(format!(
+            "Genome Averages: Speed {:.2}x | Mining {:.2}x | Carry Cap {:.1} | Longevity {:.2}x | Road Aff {:.0}% | Roam {:.2}x | Ore Bias {:.0}%",
+            evo.avg_speed,
+            evo.avg_mining,
+            evo.avg_carry,
+            evo.avg_longevity,
+            evo.avg_road_affinity * 100.0,
+            evo.avg_roam_range,
+            evo.avg_ore_bias * 100.0,
+        ))
+        .color(OV_TEXT)
+        .size(10.5),
+    );
+    ecological_niches_ui(ui, evo.niche_counts);
+    // ---- active species with strain swatches (M19: [Favor] toggles) ----
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Active Species:").color(OV_GRAY).size(10.5));
+        if let Some(sp) = &colony.favored_species {
+            ui.label(
+                RichText::new(format!("Favored: {sp}"))
+                    .color(Color32::from_rgb(120, 240, 255))
+                    .size(10.5)
+                    .strong(),
+            );
+        }
+    });
+    if evo.top_species.is_empty() {
+        ui.label(RichText::new("(no living bots)").color(OV_GRAY).size(10.5));
+    }
+    for (name, count, rgb) in evo.top_species.iter().take(4) {
+        let swatch = Color32::from_rgb(
+            (rgb[0].clamp(0.0, 1.0) * 255.0) as u8,
+            (rgb[1].clamp(0.0, 1.0) * 255.0) as u8,
+            (rgb[2].clamp(0.0, 1.0) * 255.0) as u8,
+        );
+        ui.horizontal(|ui| {
+            let (dot, _) = ui.allocate_exact_size(Vec2::new(9.0, 9.0), egui::Sense::hover());
+            ui.painter().rect_filled(dot, 2.0, swatch);
+            ui.label(
+                RichText::new(format!("{name}: {count} bots"))
+                    .color(OV_TEXT)
+                    .size(10.5),
+            );
+            // M19 Pass B: favor this strain (triple parent weight in breeds).
+            let favored = colony.favored_species.as_deref() == Some(name);
+            let fb = ui
+                .button(
+                    RichText::new(if favored { "[*Favor]" } else { "[Favor]" })
+                        .color(if favored {
+                            Color32::from_rgb(120, 240, 255)
+                        } else {
+                            OV_TEXT
+                        })
+                        .size(10.0),
+                )
+                .on_hover_text(format!("Favor \"{name}\" breeding: triple parent weight"));
+            if fb.clicked() {
+                st.favor_species_request = Some(name.to_string());
+            }
+        });
+    }
+    // ---- quick actions ----
+    ui.horizontal(|ui| {
+        if ui.button("[Open Evolution Lab Graph]").clicked() {
+            st.evo_graph_open = true;
+            st.overview_open = false;
+        }
+        if ui.button("[Toggle Bot Roster]").clicked() {
+            st.roster_open = !st.roster_open;
+        }
+    });
+}
+
+/// `Cities & World` tab: 360° voxel planet summary (seed, surface census,
+/// terrain breakdown, paved roads, mined voxels) + per-city radius-14
+/// stats with [Fly To] buttons.
+fn overview_cities_world_tab(ui: &mut egui::Ui, colony: &Colony, st: &mut HudState) {
+    // ---- Section A: 360° voxel planet summary ----
+    ui.label(
+        RichText::new("A. 360° VOXEL PLANET SUMMARY")
+            .strong()
+            .color(Color32::from_rgb(190, 205, 225)),
+    );
+    ui.label(
+        RichText::new(format!(
+            "Seed {} | Surface Tiles {} (6 faces x 64x64)",
+            colony.seed,
+            6 * crate::voxel::FACE_TILES
+        ))
+        .color(OV_TEXT)
+        .size(10.5),
+    );
+    ui.label(
+        RichText::new(format!(
+            "Biome Modifier ({}): {}",
+            colony.world.theme.name(),
+            colony.world.theme.modifier_desc()
+        ))
+        .color(Color32::from_rgb(130, 225, 200))
+        .size(10.5),
+    );
+    // Live terrain breakdown (same census bands as the playtest).
+    let mut ocean = 0u64;
+    let mut beach = 0u64;
+    let mut grass = 0u64;
+    let mut rock = 0u64;
+    let mut snow = 0u64;
+    for face in crate::voxel::Face::ALL {
+        for v in 0..crate::voxel::FACE_N {
+            for u in 0..crate::voxel::FACE_N {
+                let t = TileCoord::new(face, u, v);
+                let h = colony.world.height(t);
+                if h < SEA_LEVEL {
+                    ocean += 1;
+                } else if h == SEA_LEVEL {
+                    beach += 1;
+                } else if h <= 9 {
+                    grass += 1;
+                } else if h <= 11 {
+                    rock += 1;
+                } else {
+                    snow += 1;
+                }
+            }
+        }
+    }
+    ui.label(
+        RichText::new(format!(
+            "Terrain: Ocean {ocean} | Beach {beach} | Grass {grass} | Rock {rock} | Snow {snow}"
+        ))
+        .color(OV_TEXT)
+        .size(10.5),
+    );
+    let roads = colony
+        .buildings
+        .iter()
+        .filter(|b| b.kind == Building::Road)
+        .count();
+    let ramps = colony
+        .buildings
+        .iter()
+        .filter(|b| b.kind == Building::Ramp)
+        .count();
+    ui.label(
+        RichText::new(format!(
+            "Roads & Bridges Paved: {roads} | Ramps: {ramps} | Blueprints: {} queued | \
+             Tunnels: {} | Total Voxels Mined: {}",
+            colony.blueprints.len(),
+            colony.tunnels.len(),
+            colony.mined_total
+        ))
+        .color(OV_TEXT)
+        .size(10.5),
+    );
+    ui.separator();
+    // ---- Section B: cities (N / 6) ----
+    let cities = colony.cities();
+    ui.label(
+        RichText::new(format!("B. CITIES ({}/{})", cities.len(), crate::sim::MAX_CITIES))
+            .strong()
+            .color(Color32::from_rgb(190, 205, 225)),
+    );
+    for city in &cities {
+        // Local stats within radius 14 of the hub.
+        let near = |t: TileCoord| crate::sim::pathfinding::heuristic(t, city.hub) <= 14;
+        let local_buildings = colony.buildings.iter().filter(|b| near(b.tile)).count();
+        let local_bots = colony.bots.iter().filter(|b| near(b.tile)).count();
+        let charger = colony
+            .buildings
+            .iter()
+            .any(|b| b.kind == Building::ChargingStation && near(b.tile));
+        // Highway: capital always counts, satellites need a cardinal Road.
+        let highway = city.is_capital
+            || [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)].iter().any(|&(du, dv)| {
+                let nb = crate::voxel::step_tile(city.hub, du, dv);
+                colony
+                    .buildings
+                    .iter()
+                    .any(|b| b.kind == Building::Road && b.tile == nb)
+            });
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                let name = if city.is_capital {
+                    format!("* {}", city.name)
+                } else {
+                    city.name.clone()
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "{name} | {} ({},{})",
+                        city.hub.face.name(),
+                        city.hub.u,
+                        city.hub.v
+                    ))
+                    .strong()
+                    .size(11.5),
+                );
+                if ui.button("[Fly To]").clicked() {
+                    st.jump_request = Some(city.hub);
+                    st.overview_open = false;
+                }
+            });
+            ui.label(
+                RichText::new(format!(
+                    "Buildings: {local_buildings} | Bots: {local_bots} | Charger: [{}] | Highway: [{}]",
+                    if charger { "x" } else { " " },
+                    if highway { "x" } else { " " },
+                ))
+                .color(OV_TEXT)
+                .size(10.5),
+            );
+        });
+    }
+    ui.separator();
+    ui.label(
+        RichText::new("C. EXPEDITION DYNASTY LOG")
+            .strong()
+            .color(Color32::from_rgb(255, 200, 90)),
+    );
+    let dynasty = &colony.dynasty;
+    let fastest = dynasty
+        .fastest_launch_day
+        .map(|day| format!("Day {day}"))
+        .unwrap_or_else(|| "--".to_string());
+    ui.label(
+        RichText::new(format!(
+            "Planets Launched: {} | Fastest Launch: {}",
+            dynasty.planets_launched(),
+            fastest
+        ))
+        .color(OV_TEXT)
+        .size(10.5),
+    );
+    ui.label(
+        RichText::new(format!(
+            "Best CivScore: {} | Cumulative Generations: {}",
+            score::commas(dynasty.best_civ_score),
+            dynasty.cumulative_generations
+        ))
+        .color(OV_TEXT)
+        .size(10.5),
+    );
+    ui.label(RichText::new("Surviving Lineages:").color(OV_GRAY).size(10.5));
+    if dynasty.lineage_planets.is_empty() {
+        ui.label(RichText::new("(no launched lineages yet)").color(OV_GRAY).size(10.0));
+    }
+    for (name, count) in dynasty.lineage_planets.iter().take(6) {
+        let marker = if *count >= 2 { "*" } else { " " };
+        ui.label(
+            RichText::new(format!("{} {} | {} planets", marker, name, count))
+                .color(if *count >= 2 {
+                    Color32::from_rgb(120, 240, 255)
+                } else {
+                    OV_TEXT
+                })
+                .size(10.0),
+        );
+    }
+    ui.label(RichText::new("Launched Planets:").color(OV_GRAY).size(10.5));
+    egui::ScrollArea::vertical()
+        .id_salt("dynasty_expedition_log")
+        .max_height(130.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            if dynasty.launches.is_empty() {
+                ui.label(RichText::new("(no launches recorded)").color(OV_GRAY).size(10.0));
+            }
+            for entry in &dynasty.launches {
+                let crew = if entry.champion_species.is_empty() {
+                    "--".to_string()
+                } else {
+                    entry.champion_species.join(", ")
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "Planet #{} | {} | Day {} | Score {} | Gen {} | Cities {} | Crew: {}",
+                        entry.planet_index,
+                        entry.theme.name(),
+                        entry.launch_day,
+                        score::commas(entry.launch_civ_score),
+                        entry.max_generation,
+                        entry.cities_count,
+                        crew
+                    ))
+                    .color(OV_TEXT)
+                    .size(10.0),
+                );
+            }
+        });
+}
+
+/// M18: horizontal strength/metric bar (opaque track + colored fill).
+fn insights_bar(ui: &mut egui::Ui, width: f32, frac: f32, col: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 7.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, 2.0, Color32::from_rgba_unmultiplied(40, 52, 66, 255));
+    let f = frac.clamp(0.0, 1.0);
+    ui.painter().rect_filled(
+        egui::Rect::from_min_size(rect.min, Vec2::new(rect.width() * f, rect.height())),
+        2.0,
+        col,
+    );
+}
+
+/// Rank badge color: #1 gold, #2 cyan, #3 green, the rest slate.
+fn rank_color(rank: usize) -> Color32 {
+    match rank {
+        1 => Color32::from_rgb(255, 200, 90),
+        2 => Color32::from_rgb(90, 220, 255),
+        3 => Color32::from_rgb(110, 235, 130),
+        _ => Color32::from_rgb(160, 175, 195),
+    }
+}
+
+/// Fact category badge color.
+fn fact_color(category: &str) -> Color32 {
+    match category {
+        "APEX" => Color32::from_rgb(255, 200, 90),
+        "SPECIES" => Color32::from_rgb(120, 235, 190),
+        "DRIFT" => Color32::from_rgb(235, 130, 235),
+        "ENERGY" => Color32::from_rgb(90, 220, 255),
+        "INFRA" => Color32::from_rgb(170, 200, 240),
+        _ => Color32::from_rgb(150, 235, 200),
+    }
+}
+
+/// `Insights` tab (M18): planetary Survival Profile + the strongest bot
+/// abilities for THIS planet right now + live evolution/survival facts.
+/// ASCII-only, opaque frames; data comes from the cached [`InsightsCache`].
+fn overview_insights_tab(ui: &mut egui::Ui, colony: &Colony, st: &mut HudState) {
+    // Snapshot the (Copy) land count BEFORE the cache borrow.
+    let land_tiles = st.insights_cache.stats.map(|s| s.land_tiles).unwrap_or(0);
+    let Some(ins) = st.insights_cache.ensure(colony, true) else {
+        ui.label(RichText::new("Survival Insights: collecting planet data...").color(OV_GRAY));
+        return;
+    };
+    let p = &ins.planet;
+    // ---- Section A: planet survival profile ----
+    ui.label(
+        RichText::new("A. PLANET SURVIVAL PROFILE")
+            .strong()
+            .color(Color32::from_rgb(190, 205, 225)),
+    );
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("[{}]", p.archetype))
+                .strong()
+                .color(Color32::from_rgb(110, 195, 255))
+                .size(12.0),
+        );
+        ui.label(
+            RichText::new(format!(
+                "Cities {} | Paved {} | Land {} tiles | Bots {}/{}",
+                p.cities,
+                p.paved_tiles,
+                land_tiles,
+                colony.bots.len(),
+                colony.bot_cap()
+            ))
+            .color(OV_GRAY)
+            .size(10.5),
+        );
+    });
+    let metrics: [(&str, f32, Color32); 5] = [
+        ("Ocean %", p.ocean_pct, Color32::from_rgb(80, 160, 235)),
+        ("Flat Grass %", p.flat_grass_pct, OV_GREEN),
+        ("Harsh Terrain %", p.harsh_terrain_pct, OV_AMBER),
+        ("Rugged Steps %", p.rugged_pct, Color32::from_rgb(235, 130, 235)),
+        ("Connected Land %", p.connected_pct, OV_CYAN),
+    ];
+    for (label, pct, col) in metrics {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("{label:<16}"))
+                    .color(OV_TEXT)
+                    .monospace()
+                    .size(10.5),
+            );
+            insights_bar(ui, 220.0, pct / 100.0, col);
+            ui.label(
+                RichText::new(format!("{pct:>5.1}%"))
+                    .color(col)
+                    .monospace()
+                    .size(10.5),
+            );
+        });
+    }
+    ui.label(
+        RichText::new(format!("Survival challenge: {}", p.summary))
+            .color(OV_TEXT)
+            .size(10.5),
+    );
+    ui.separator();
+    // ---- Section B: strongest survival abilities (ranked #1..#7) ----
+    ui.label(
+        RichText::new("B. STRONGEST SURVIVAL ABILITIES FOR THIS PLANET")
+            .strong()
+            .color(Color32::from_rgb(190, 205, 225)),
+    );
+    for a in &ins.abilities {
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("#{}", a.rank))
+                        .strong()
+                        .color(rank_color(a.rank))
+                        .monospace()
+                        .size(11.5),
+                );
+                ui.label(
+                    RichText::new(format!("{} [{}]", a.name, a.short_tag))
+                        .strong()
+                        .color(OV_TEXT)
+                        .size(11.5),
+                );
+                insights_bar(ui, 130.0, a.score / 100.0, rank_color(a.rank));
+                ui.label(
+                    RichText::new(format!("{:.0}/100", a.score))
+                        .color(rank_color(a.rank))
+                        .monospace()
+                        .size(10.5),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Pop {} | Elite {} | Drift {}",
+                        a.pop_avg_label, a.elite_avg_label, a.drift_label
+                    ))
+                    .color(OV_GRAY)
+                    .monospace()
+                    .size(10.0),
+                );
+            });
+            ui.label(
+                RichText::new(format!("-> {}", a.verdict))
+                    .color(Color32::from_rgb(205, 215, 230))
+                    .size(10.0),
+            );
+        });
+    }
+    ui.separator();
+    // ---- Section C: interesting planet & evolution facts ----
+    ui.label(
+        RichText::new("C. INTERESTING PLANET & EVOLUTION FACTS")
+            .strong()
+            .color(Color32::from_rgb(190, 205, 225)),
+    );
+    for f in &ins.facts {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("[{}]", f.category))
+                    .strong()
+                    .color(fact_color(f.category))
+                    .monospace()
+                    .size(10.5),
+            );
+            ui.label(
+                RichText::new(format!("{} - {}", f.headline, f.detail))
+                    .color(OV_TEXT)
+                    .size(10.5),
+            );
+        });
+    }
+}
+
+/// Bottom-right clickable 360-degree globe minimap showing terrain, paved
+/// highways, cities, camera reticle, and every living bot (strain-colored;
+/// red-amber ring if stopped/depleted; gold ring if selected). Clicking or
+/// dragging anywhere smoothly rotates the 3D globe camera to that location;
+/// clicking near a bot snaps right onto that bot and selects it.
+fn globe_minimap_card(
+    ctx: &egui::Context,
+    colony: &Colony,
+    st: &mut HudState,
+    cam_focus_dir: glam::Vec3,
+    civ_rect: egui::Rect,
+) {
+    let map_w = 224.0;
+    let map_h = 112.0;
+    let screen_rect = ctx.viewport_rect();
+    let dock_top = screen_rect.bottom() - 74.0;
+    // M19 Pass B: +24px for the compact overlay toggle row below the map.
+    let card_h = if st.minimap_open { 190.0 } else { 36.0 };
+    // Bottom-right corner when CIV SCORE clears it (1080p/1440p+); on compact
+    // 720p windows where CIV SCORE reaches the bottom dock, shift neatly left
+    // of CIV SCORE so there is ZERO overlap at any resolution!
+    let anchor_x = if civ_rect.bottom() + card_h + 8.0 <= dock_top {
+        -8.0
+    } else {
+        -(civ_rect.width() + 16.0)
+    };
+    egui::Area::new(egui::Id::unique("globe_minimap_card"))
+        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(anchor_x, -76.0))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            panel().show(ui, |ui| {
+                ui.set_width(map_w + 6.0);
+                let depleted = colony.bots.iter().filter(|b| b.is_depleted()).count();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("GLOBE MAP")
+                            .color(Color32::from_rgb(130, 215, 255))
+                            .strong()
+                            .size(11.0),
+                    );
+                    ui.label(
+                        RichText::new(format!("Explored: {:.0}%", colony.discovered_pct()))
+                            .color(Color32::from_rgb(165, 195, 215))
+                            .size(10.0),
+                    );
+                    let badge = if depleted > 0 {
+                        format!("{} bots ({} low)", colony.bots.len(), depleted)
+                    } else {
+                        format!("{} bots", colony.bots.len())
+                    };
+                    let badge_col = if depleted > 0 {
+                        Color32::from_rgb(255, 145, 95)
+                    } else {
+                        Color32::from_rgb(165, 215, 185)
+                    };
+                    ui.label(RichText::new(badge).color(badge_col).size(10.0));
+                    ui.with_layout(egui::Layout::right_to_left(Align::RIGHT), |ui| {
+                        let lbl = if st.minimap_open { "[-]" } else { "[+]" };
+                        if ui.small_button(lbl).clicked() {
+                            st.minimap_open = !st.minimap_open;
+                        }
+                    });
+                });
+                if !st.minimap_open {
+                    return;
+                }
+                let tex_id = st.minimap_cache.ensure(ctx, colony, st.fog_of_war).id();
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(map_w, map_h), egui::Sense::click_and_drag());
+                let painter = ui.painter_at(rect);
+                let uv_rect = egui::Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
+                painter.image(tex_id, rect, uv_rect, Color32::WHITE);
+
+                // Subtle graticule (equator + capital meridian) + crisp border.
+                let grid_col = Color32::from_rgba_unmultiplied(180, 210, 240, 28);
+                let cx = rect.center().x;
+                let cy = rect.center().y;
+                painter.line_segment(
+                    [Pos2::new(rect.left(), cy), Pos2::new(rect.right(), cy)],
+                    Stroke::new(1.0, grid_col),
+                );
+                painter.line_segment(
+                    [Pos2::new(cx, rect.top()), Pos2::new(cx, rect.bottom())],
+                    Stroke::new(1.0, grid_col),
+                );
+
+                let to_pos = |dir: glam::Vec3| -> Pos2 {
+                    let (u, v) = dir_to_map_uv(dir);
+                    Pos2::new(rect.left() + u * rect.width(), rect.top() + v * rect.height())
+                };
+
+                // Paved highways (Roads / Ramps / Tunnels) as subtle light-silver dots.
+                let road_col = Color32::from_rgba_unmultiplied(205, 218, 232, 165);
+                for &t in colony.road_decks.keys().chain(colony.tunnels.keys()) {
+                    let p = to_pos(tile_normal(t));
+                    painter.rect_filled(
+                        egui::Rect::from_center_size(p, Vec2::splat(1.8)),
+                        0.0,
+                        road_col,
+                    );
+                }
+
+                // ---- M19 Pass B: resource node overlays ----
+                if st.map_show_ores {
+                    // IronOre: copper-orange 2.4px dots; AetherCore: vivid
+                    // glowing cyan 3px dots.
+                    for n in colony
+                        .world
+                        .nodes
+                        .iter()
+                        .filter(|n| matches!(n.kind, Block::IronOre | Block::AetherCore))
+                    {
+                        let p = to_pos(tile_normal(n.tile));
+                        let (col, r) = if n.kind == Block::AetherCore {
+                            (Color32::from_rgb(80, 240, 255), 1.5f32)
+                        } else {
+                            (Color32::from_rgb(245, 145, 65), 1.2f32)
+                        };
+                        painter.circle_filled(p, r, col);
+                    }
+                }
+                if st.map_show_forests {
+                    // Forest (Wood) nodes: crisp bright-green 2px dots.
+                    let forest_col = Color32::from_rgb(75, 225, 95);
+                    for n in colony.world.nodes.iter().filter(|n| n.kind == Block::Wood) {
+                        painter.rect_filled(
+                            egui::Rect::from_center_size(to_pos(tile_normal(n.tile)), Vec2::splat(2.0)),
+                            0.0,
+                            forest_col,
+                        );
+                    }
+                }
+
+                // Cities: cyan-white diamond for Capital, emerald-gold diamond for satellites.
+                for (i, hub) in colony.city_hubs().into_iter().enumerate() {
+                    let p = to_pos(tile_normal(hub));
+                    let fill = if i == 0 {
+                        Color32::from_rgb(130, 235, 255)
+                    } else {
+                        Color32::from_rgb(255, 215, 95)
+                    };
+                    let r = if i == 0 { 4.2 } else { 3.5 };
+                    let pts = vec![
+                        Pos2::new(p.x, p.y - r),
+                        Pos2::new(p.x + r, p.y),
+                        Pos2::new(p.x, p.y + r),
+                        Pos2::new(p.x - r, p.y),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(
+                        pts,
+                        fill,
+                        Stroke::new(1.0, Color32::from_rgb(10, 14, 22)),
+                    ));
+                }
+
+                // M19 Pass B: the Rally Banner — bright magenta-gold diamond
+                // with a white outline + gold halo so it pops on the map.
+                let rally_pos = colony.rally_tile.map(|r| to_pos(tile_normal(r)));
+                if let Some(p) = rally_pos {
+                    let r = 4.5;
+                    let pts = vec![
+                        Pos2::new(p.x, p.y - r),
+                        Pos2::new(p.x + r, p.y),
+                        Pos2::new(p.x, p.y + r),
+                        Pos2::new(p.x - r, p.y),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(
+                        pts,
+                        Color32::from_rgb(255, 95, 215),
+                        Stroke::new(1.2, Color32::WHITE),
+                    ));
+                    painter.circle_stroke(
+                        p,
+                        r + 1.6,
+                        Stroke::new(1.0, Color32::from_rgb(255, 200, 90)),
+                    );
+                }
+
+                // Hover detection against live bot positions so clicking a bot dot
+                // snaps cleanly onto that bot and selects it.
+                let hover_pos = resp.hover_pos();
+                let mut hovered_bot: Option<(usize, Pos2)> = None;
+                let mut bot_positions: Vec<(usize, Pos2)> = Vec::with_capacity(colony.bots.len());
+                for (idx, b) in colony.bots.iter().enumerate() {
+                    let p = to_pos(tile_normal(b.tile));
+                    bot_positions.push((idx, p));
+                    if let Some(hp) = hover_pos {
+                        let d = hp.distance(p);
+                        if d <= 8.0
+                            && hovered_bot.is_none_or(|(_, bp)| d < hp.distance(bp))
+                        {
+                            hovered_bot = Some((idx, p));
+                        }
+                    }
+                }
+
+                // Draw every living bot (dark outline + vivid strain dot; red-amber
+                // ring if stopped/depleted; gold ring if selected or hovered).
+                // M19 Pass B: gated by the [Bots] map overlay toggle.
+                if st.map_show_bots {
+                    for &(idx, p) in &bot_positions {
+                        let b = &colony.bots[idx];
+                        let stopped = b.is_depleted();
+                        let col = if stopped {
+                            Color32::from_rgb(255, 95, 60)
+                        } else {
+                            let rgb = crate::sim::bot::BotGenome::strain_rgb(b.genome.strain_hue);
+                            Color32::from_rgb(
+                                (rgb[0] * 255.0).clamp(80.0, 255.0) as u8,
+                                (rgb[1] * 255.0).clamp(80.0, 255.0) as u8,
+                                (rgb[2] * 255.0).clamp(80.0, 255.0) as u8,
+                            )
+                        };
+                        painter.circle_filled(p, 3.6, Color32::from_rgb(8, 12, 18));
+                        painter.circle_filled(p, 2.5, col);
+                        if stopped {
+                            painter.circle_stroke(p, 4.8, Stroke::new(1.1, Color32::from_rgb(255, 110, 65)));
+                        }
+                        if st.selected_bot == Some(b.id)
+                            || hovered_bot.is_some_and(|(hi, _)| hi == idx)
+                        {
+                            painter.circle_stroke(
+                                p,
+                                5.2,
+                                Stroke::new(1.3, Color32::from_rgb(255, 225, 105)),
+                            );
+                        }
+                    }
+                }
+
+                // Current camera focus reticle (white crosshair + subtle box).
+                let cam_p = to_pos(cam_focus_dir);
+                let ret_col = Color32::from_rgba_unmultiplied(245, 250, 255, 220);
+                painter.rect_stroke(
+                    egui::Rect::from_center_size(cam_p, Vec2::new(12.0, 8.0)),
+                    1.0,
+                    Stroke::new(1.0, ret_col),
+                    egui::StrokeKind::Middle,
+                );
+                painter.line_segment(
+                    [Pos2::new(cam_p.x - 3.0, cam_p.y), Pos2::new(cam_p.x + 3.0, cam_p.y)],
+                    Stroke::new(1.0, ret_col),
+                );
+                painter.line_segment(
+                    [Pos2::new(cam_p.x, cam_p.y - 3.0), Pos2::new(cam_p.x, cam_p.y + 3.0)],
+                    Stroke::new(1.0, ret_col),
+                );
+
+                // Crisp frame border.
+                painter.rect_stroke(
+                    rect,
+                    3.0,
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 155, 195, 165)),
+                    egui::StrokeKind::Inside,
+                );
+
+                // Click or drag to rotate the globe smoothly to the clicked spot / bot!
+                if resp.clicked() {
+                    if let Some((bidx, _)) = hovered_bot {
+                        let b = &colony.bots[bidx];
+                        st.minimap_dir_request = Some(tile_normal(b.tile));
+                        st.selected_bot = Some(b.id);
+                        st.selected_building = None;
+                        st.selected_tile = None;
+                    } else if let Some(pos) = resp.interact_pointer_pos() {
+                        let u = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                        let v = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+                        st.minimap_dir_request = Some(map_uv_to_dir(u, v));
+                    }
+                } else if resp.dragged()
+                    && let Some(pos) = resp.interact_pointer_pos()
+                {
+                    let u = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                    let v = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+                    st.minimap_dir_request = Some(map_uv_to_dir(u, v));
+                }
+
+                // M19 Pass B: RMB on the map drops the Rally Banner on that
+                // tile — clicking within 10px of the existing rally diamond
+                // clears it instead.
+                if resp.secondary_clicked()
+                    && let Some(pos) = resp.interact_pointer_pos()
+                {
+                    let near_rally = rally_pos.is_some_and(|rp| rp.distance(pos) <= 10.0);
+                    let u = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                    let v = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+                    st.rally_request = Some(if near_rally {
+                        None
+                    } else {
+                        Some(sphere_to_tile(map_uv_to_dir(u, v)))
+                    });
+                }
+
+                // Helpful hover tooltip (bot summary or map navigation hint).
+                if let Some((bidx, _)) = hovered_bot {
+                    let b = &colony.bots[bidx];
+                    let eng_pct = ((b.energy / b.max_energy.max(1.0)) * 100.0).round() as u32;
+                    let status = if b.is_depleted() {
+                        "STOP (0%)".to_string()
+                    } else {
+                        format!("{eng_pct}% eng")
+                    };
+                    resp.on_hover_text(format!(
+                        "Bot #{} ({}) - Gen {} - {} | {}\nClick to rotate globe to bot",
+                        b.id,
+                        b.kind.name(),
+                        b.generation,
+                        b.genome.species_name(),
+                        status
+                    ));
+                } else {
+                    resp.on_hover_text(
+                        "360-deg Globe Minimap (Capital centered)\nLMB click/drag: rotate globe | RMB: drop/clear Rally Banner\nDots = bots, Diamonds = cities",
+                    );
+                }
+
+                // ---- M19 Pass B: compact overlay toggles + rally clear ----
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Map:")
+                            .color(Color32::from_rgb(145, 162, 185))
+                            .size(9.5),
+                    );
+                    for (label, on) in [
+                        ("[Bots]", st.map_show_bots),
+                        ("[Ores]", st.map_show_ores),
+                        ("[Forests]", st.map_show_forests),
+                    ] {
+                        let resp = if on {
+                            ui.add(
+                                egui::Button::new(
+                                    RichText::new(label)
+                                        .color(Color32::from_rgb(10, 14, 22))
+                                        .strong()
+                                        .size(9.5),
+                                )
+                                .fill(Color32::from_rgb(110, 195, 255)),
+                            )
+                        } else {
+                            ui.add(egui::Button::new(RichText::new(label).size(9.5)))
+                        };
+                        if resp.clicked() {
+                            match label {
+                                "[Bots]" => st.map_show_bots = !st.map_show_bots,
+                                "[Ores]" => st.map_show_ores = !st.map_show_ores,
+                                _ => st.map_show_forests = !st.map_show_forests,
+                            }
+                        }
+                    }
+                    if colony.rally_tile.is_some() {
+                        let clear = ui
+                            .button(
+                                RichText::new("[Clear Rally]")
+                                    .color(Color32::from_rgb(255, 150, 220))
+                                    .size(9.5),
+                            )
+                            .on_hover_text("Remove the Rally Banner");
+                        if clear.clicked() {
+                            st.rally_request = Some(None);
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new("LMB: rotate globe - RMB: rally banner")
+                        .color(Color32::from_rgb(145, 162, 185))
+                        .size(9.5),
+                );
+            });
+        });
+}
+
+impl HudState {
+    pub fn set_sun_mode(&mut self, mode: SunMode) {
+        self.sun_mode = mode;
+        self.night = mode == SunMode::Night;
+    }
+
+    /// Honor legacy direct `night = true` writes while keeping the new mode
+    /// control as the normal path.
+    pub fn effective_sun_mode(&self) -> SunMode {
+        if self.night {
+            SunMode::Night
+        } else {
+            self.sun_mode
+        }
+    }
+}
+
+impl Default for HudState {
+    fn default() -> Self {
+        Self {
+            speed: 1,
+            last_speed: 1,
+            night: false,
+            sun_mode: SunMode::Orbit,
+            fog_of_war: true,
+            tunnel_cutaway: false,
+            follow_bot_id: None,
+            muted: false,
+            volume: 0.7,
+            tool: Tool::Inspect,
+            brush: Brush::B3,
+            build_reason: None,
+            overview_open: false,
+            overview_tab: OverviewTab::default(),
+            locate_building_idx: 0,
+            new_planet: false,
+            new_themed_planet: None,
+            next_planet_theme: None,
+            prev_stock: Vec::new(),
+            prev_tick: 0,
+            tick_rate: 4.0,
+            home_request: false,
+            play_mode: PlayMode::Manual,
+            score_hist: score::ScoreHistory::default(),
+            follow_ai: true,
+            feed: Vec::new(),
+            jump_request: None,
+            recruit_request: None,
+            selected_building: None,
+            selected_tile: None,
+            selected_bot: None,
+            evo_graph_open: false,
+            roster_open: true,
+            roster_sort: BotSort::Score,
+            insights_cache: InsightsCache::default(),
+            minimap_open: true,
+            minimap_dir_request: None,
+            minimap_cache: MinimapCache::default(),
+            map_show_bots: true,
+            map_show_ores: false,
+            map_show_forests: false,
+            rally_request: None,
+            clone_bot_request: None,
+            launch_request: false,
+            build_rocket_stage_request: false,
+            victory_modal_open: false,
+            victory_modal_shown: false,
+            deploy_new_planet_request: false,
+            favor_species_request: None,
+            save_request: false,
+            load_request: false,
+            cycle_era_request: false,
+            cinema_mode: false,
+            highway_start: None,
+            highway_preview: Vec::new(),
+            auto_build: false,
+            auto_roads: false,
+            auto_recruit: false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// M16 P2: HudState::default() initializes the overview state cleanly
+    /// (dialog closed, Buildings tab, Locate cycle at 0, roster open).
+    #[test]
+    fn hud_state_defaults_init_overview_cleanly() {
+        let st = HudState::default();
+        assert!(!st.overview_open);
+        assert_eq!(st.overview_tab, OverviewTab::Buildings);
+        assert_eq!(st.locate_building_idx, 0);
+        assert!(st.roster_open);
+        assert_eq!(OverviewTab::default(), OverviewTab::Buildings);
+        assert_eq!(OverviewTab::Buildings.label(), "Buildings");
+        assert_eq!(OverviewTab::Resources.label(), "Resources");
+        assert_eq!(OverviewTab::TechQuests.label(), "Tech & Quests");
+        assert_eq!(OverviewTab::BotsEvo.label(), "Bots & Evolution");
+        assert_eq!(OverviewTab::CitiesWorld.label(), "Cities & World");
+        // M18: the 6th tab + its cache default cleanly.
+        assert_eq!(OverviewTab::Insights.label(), "Insights");
+        assert!(st.insights_cache.stats.is_none() && st.insights_cache.insights.is_none());
+        // Globe minimap defaults open with no pending rotation request.
+        assert!(st.minimap_open);
+        assert!(st.minimap_dir_request.is_none());
+    }
+
+    /// M19 Pass B: minimap overlay filters default cleanly (bots ON, ores +
+    /// forests OFF) and every god-game / save-load request field starts
+    /// idle (None / false) so the app consumes nothing on the first frame.
+    #[test]
+    fn m19_hud_defaults_and_minimap_filters_init_cleanly() {
+        let st = HudState::default();
+        assert!(st.map_show_bots, "bots overlay defaults ON");
+        assert!(!st.map_show_ores);
+        assert!(!st.map_show_forests);
+        assert!(st.rally_request.is_none());
+        assert!(st.clone_bot_request.is_none());
+        assert!(st.favor_species_request.is_none());
+        assert!(!st.save_request);
+        assert!(!st.load_request);
+        assert!(!st.cycle_era_request);
+    }
+
+    /// M21 Pass B: every starship-stage / mission-modal request field
+    /// defaults to false (the app consumes nothing on the first frame).
+    #[test]
+    fn m21_starship_hud_defaults_init_cleanly() {
+        let st = HudState::default();
+        assert!(!st.build_rocket_stage_request);
+        assert!(!st.launch_request);
+        assert!(!st.victory_modal_open);
+        assert!(!st.victory_modal_shown);
+        assert!(!st.deploy_new_planet_request);
+    }
+
+    #[test]
+    fn minimap_projection_centers_capital_and_roundtrips_all_faces() {
+        let (cu, cv) = dir_to_map_uv(glam::Vec3::Y);
+        assert!((cu - 0.5).abs() < 1e-5 && (cv - 0.5).abs() < 1e-5);
+        for d in [
+            glam::Vec3::Y,
+            glam::Vec3::X,
+            glam::Vec3::NEG_X,
+            glam::Vec3::Z,
+            glam::Vec3::NEG_Z,
+            glam::Vec3::new(0.4, 0.7, -0.5).normalize(),
+            glam::Vec3::new(-0.6, -0.3, 0.7).normalize(),
+        ] {
+            let (u, v) = dir_to_map_uv(d);
+            let back = map_uv_to_dir(u, v);
+            assert!(
+                (back - d).length() < 1e-4,
+                "roundtrip mismatch for {d:?}: uv=({u},{v}) -> {back:?}"
+            );
+        }
+    }
+
+    /// M18: the Insights cache scans the planet once per
+    /// `(seed, sculpt_epoch, network_sig)` and refreshes the light ranking on
+    /// the tick cadence (forced while the tab is open).
+    #[test]
+    fn insights_cache_caches_terrain_and_refreshes_ranking() {
+        let mut st = HudState::default();
+        let mut c = Colony::new(11);
+        let (facts0, abilities0, archetype0) = {
+            let first = st.insights_cache.ensure(&c, true).expect("boot snapshot");
+            (first.facts.len(), first.abilities.len(), first.planet.archetype)
+        };
+        assert_eq!((facts0, abilities0), (6, 7));
+        let stats_a = st.insights_cache.stats.expect("terrain scan cached");
+        // Same key => NO rescan (identical cached scan).
+        st.insights_cache.ensure(&c, false);
+        assert_eq!(st.insights_cache.stats.expect("cached"), stats_a);
+        // Mining may remove a node and bump sculpt_epoch; that is a legitimate
+        // cache invalidation, so check the same-key case before ticking.
+        for _ in 0..8 {
+            c.tick();
+        }
+        // A sculpt bumps the epoch => the heavy scan is recomputed.
+        c.sculpt_epoch += 1;
+        st.insights_cache.ensure(&c, true);
+        let stats_b = st.insights_cache.stats.expect("rescanned");
+        let refreshed_archetype = st
+            .insights_cache
+            .insights
+            .as_ref()
+            .expect("refreshed snapshot")
+            .planet
+            .archetype;
+        assert_ne!(stats_b.key(), stats_a.key());
+        assert_eq!(refreshed_archetype, archetype0);
+    }
+
+    /// M16 P2: all_quests returns all 10 quests in order (steps 1..=10,
+    /// total 10 each); the boot colony has completed none of them yet.
+    #[test]
+    fn all_quests_returns_ten_ordered_steps() {
+        let colony = Colony::new(11);
+        let quests = crate::ai::strategy::all_quests(&colony);
+        assert_eq!(quests.len(), 10);
+        assert!(quests.iter().zip(1..).all(|(q, i)| q.step == i && q.total == 10));
+        assert!(quests.iter().all(|q| !q.done), "boot colony finishes quests");
+        assert_eq!(quests[0].title, "Build a Sawmill");
+        // M21: the ladder now ends with the Age V Starship Program.
+        assert_eq!(
+            quests[8].title,
+            "Research Orbital Rocketry & Build Launchpad"
+        );
+        assert_eq!(
+            quests[9].title,
+            "Assemble & Launch the Colony Starship"
+        );
+    }
+}

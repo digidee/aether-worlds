@@ -1,0 +1,439 @@
+//! M19 SAVE / LOAD: full-fidelity JSON snapshots of the planet + colony.
+//!
+//! [`ColonySnapshot`] captures the COMPLETE live state — exact terrain
+//! heights (24,576 bytes, 100% exact), player overlay, surface nodes,
+//! stockpile / tools / tech, buildings, bots + genomes, evolution state,
+//! road decks, tunnel floors, blueprints, the live planetary era, the
+//! Rally banner and the favored lineage. [`save_colony`] writes pretty
+//! JSON atomically (tmp + rename); [`load_colony`] reconstructs the
+//! `World` + `Colony`, syncs the reachable mask and marks every chunk
+//! dirty so the renderer re-meshes cleanly.
+
+// M19 Pass A: the save API + snapshot are consumed by the roundtrip test
+// now and by the god-game HUD / autosave wiring in Pass B.
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::sim::bot::Bot;
+use crate::sim::buildings::{Blueprint, Placed};
+use crate::sim::economy::Stockpile;
+use crate::sim::tools::ToolInventory;
+use crate::sim::{Colony, EvoSample, WorldEra};
+use crate::sim::tech::TechTree;
+use crate::voxel::{FACE_TILES, PlanetTheme, TileCoord, World, block::Block};
+
+/// Snapshot schema version (bump on breaking layout changes).
+pub const SNAPSHOT_VERSION: u32 = 1;
+
+/// Default save location (relative to the process working directory).
+pub fn default_save_path() -> PathBuf {
+    PathBuf::from("saves/colony_save.json")
+}
+
+/// FULL live colony + planet state (see module docs). Terrain is stored
+/// EXACTLY (heights / overlay / nodes) — no regeneration drift.
+#[derive(Serialize, Deserialize)]
+pub struct ColonySnapshot {
+    pub version: u32,
+    pub seed: u64,
+    /// Exact per-tile terrain heights (6 x 64 x 64 = 24,576 bytes).
+    pub heights: Vec<u8>,
+    /// Fog-of-war visibility; missing in legacy snapshots means fully revealed.
+    #[serde(default)]
+    pub discovered: Vec<u8>,
+    /// Player-painted surface overlay (Add tool causeways etc.).
+    pub overlay: Vec<(TileCoord, Block)>,
+    /// Surface resource nodes (trees / boulders / seams / crystals).
+    pub nodes: Vec<crate::voxel::SurfaceNode>,
+    pub stockpile: Stockpile,
+    pub tools: ToolInventory,
+    pub tech: TechTree,
+    pub buildings: Vec<Placed>,
+    pub bots: Vec<Bot>,
+    pub sculpt_epoch: u64,
+    pub mined_total: u32,
+    pub tick_count: u64,
+    pub sim_seconds: f64,
+    pub core_tile: TileCoord,
+    // ---- evolution state ----
+    pub next_bot_id: u32,
+    pub births_total: u32,
+    pub deaths_total: u32,
+    pub max_generation: u32,
+    pub gene_pool: Vec<(f32, u32, crate::sim::bot::BotGenome)>,
+    pub starved_total: u32,
+    pub natural_births_total: u32,
+    pub energy_shares_total: u32,
+    pub evo_history: Vec<EvoSample>,
+    // ---- civil engineering ----
+    pub road_decks: Vec<(TileCoord, u8)>,
+    pub tunnels: Vec<(TileCoord, u8)>,
+    pub blueprints: Vec<Blueprint>,
+    // ---- M19 planetary eras + god-game controls ----
+    pub era: WorldEra,
+    pub era_ticks: u64,
+    pub rally_tile: Option<TileCoord>,
+    pub favored_species: Option<String>,
+    // ---- M21 space program (Age V) ----
+    #[serde(default)]
+    pub starship_stage: u8,
+    #[serde(default)]
+    pub starship_launched: bool,
+    #[serde(default)]
+    pub starship_crew: Vec<(crate::sim::bot::BotGenome, u32, String)>,
+    #[serde(default)]
+    pub launch_day: Option<u64>,
+    #[serde(default)]
+    pub launch_civ_score: Option<u64>,
+    // ---- M22 cross-planet expedition ----
+    #[serde(default)]
+    pub theme: PlanetTheme,
+    #[serde(default = "default_planet_index")]
+    pub planet_index: u32,
+    #[serde(default)]
+    pub dynasty: crate::sim::DynastyRecord,
+}
+
+/// M22: legacy snapshots (pre-expedition) boot at Planet #1.
+fn default_planet_index() -> u32 {
+    1
+}
+
+impl ColonySnapshot {
+    /// Capture the complete live state.
+    pub fn capture(colony: &Colony) -> Self {
+        Self {
+            version: SNAPSHOT_VERSION,
+            seed: colony.seed,
+            heights: colony.world.heights.clone(),
+            discovered: colony.discovered.clone(),
+            overlay: colony.world.overlay.iter().map(|(&t, &b)| (t, b)).collect(),
+            nodes: colony.world.nodes.clone(),
+            stockpile: colony.stockpile.clone(),
+            tools: colony.tools.clone(),
+            tech: colony.tech.clone(),
+            buildings: colony.buildings.clone(),
+            bots: colony.bots.clone(),
+            sculpt_epoch: colony.sculpt_epoch,
+            mined_total: colony.mined_total,
+            tick_count: colony.tick_count,
+            sim_seconds: colony.sim_seconds,
+            core_tile: colony.core_tile,
+            next_bot_id: colony.next_bot_id,
+            births_total: colony.births_total,
+            deaths_total: colony.deaths_total,
+            max_generation: colony.max_generation,
+            gene_pool: colony.gene_pool.clone(),
+            starved_total: colony.starved_total,
+            natural_births_total: colony.natural_births_total,
+            energy_shares_total: colony.energy_shares_total,
+            evo_history: colony.evo_history.clone(),
+            road_decks: colony
+                .road_decks
+                .iter()
+                .map(|(&t, &h)| (t, h))
+                .collect(),
+            tunnels: colony.tunnels.iter().map(|(&t, &h)| (t, h)).collect(),
+            blueprints: colony.blueprints.clone(),
+            era: colony.era,
+            era_ticks: colony.era_ticks,
+            rally_tile: colony.rally_tile,
+            favored_species: colony.favored_species.clone(),
+            starship_stage: colony.starship_stage,
+            starship_launched: colony.starship_launched,
+            starship_crew: colony.starship_crew.clone(),
+            launch_day: colony.launch_day,
+            launch_civ_score: colony.launch_civ_score,
+            theme: colony.world.theme,
+            planet_index: colony.planet_index,
+            dynasty: colony.dynasty.clone(),
+        }
+    }
+}
+
+/// Serialize + write the colony snapshot as pretty JSON (atomic: write to
+/// `<path>.tmp` then rename). Parent directories are created on demand.
+pub fn save_colony(colony: &Colony, path: &Path) -> Result<(), String> {
+    let snap = ColonySnapshot::capture(colony);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json.as_bytes()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Read a snapshot + reconstruct the `World` and `Colony` EXACTLY:
+/// terrain heights / overlay / nodes are restored byte-for-byte, the
+/// reachable mask is re-synced and every chunk is marked dirty so the
+/// renderer re-meshes the loaded planet cleanly.
+pub fn load_colony(path: &Path) -> Result<Colony, String> {
+    let json =
+        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let snap: ColonySnapshot =
+        serde_json::from_str(&json).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    if snap.version != SNAPSHOT_VERSION {
+        return Err(format!(
+            "snapshot version {} != supported {SNAPSHOT_VERSION}",
+            snap.version
+        ));
+    }
+    let discovered = if snap.discovered.len() == 6 * FACE_TILES {
+        snap.discovered.clone()
+    } else {
+        // Pre-fog saves did not track exploration; keep those worlds visible.
+        vec![255u8; 6 * FACE_TILES]
+    };
+    let fog_epoch = discovered.iter().fold(0u64, |hash, &value| {
+        hash.wrapping_mul(31).wrapping_add(value as u64)
+    });
+    let mut world = World::new(snap.seed);
+    world.theme = snap.theme;
+    if snap.heights.len() != 6 * crate::voxel::FACE_TILES {
+        return Err(format!(
+            "heights len {} != {}",
+            snap.heights.len(),
+            6 * crate::voxel::FACE_TILES
+        ));
+    }
+    world.heights = snap.heights;
+    world.sync_solid_from_heights();
+    world.overlay = snap.overlay.into_iter().collect();
+    world.nodes = snap.nodes;
+    // Full remesh on load (renderer re-meshes every chunk).
+    world.mark_all_dirty();
+    let mut col = Colony {
+        world,
+        discovered,
+        fog_dirty: true,
+        fog_epoch,
+        seed: snap.seed,
+        stockpile: snap.stockpile,
+        tools: snap.tools,
+        tech: snap.tech,
+        buildings: snap.buildings,
+        bots: snap.bots,
+        sculpt_epoch: snap.sculpt_epoch,
+        mined_total: snap.mined_total,
+        last_mine_tick: snap.tick_count,
+        wood_chopped_total: 0,
+        mineral_mined_total: 0,
+        hammer_taps_total: 0,
+        last_harvest: None,
+        tick_count: snap.tick_count,
+        sim_seconds: snap.sim_seconds,
+        core_tile: snap.core_tile,
+        next_bot_id: snap.next_bot_id,
+        births_total: snap.births_total,
+        deaths_total: snap.deaths_total,
+        max_generation: snap.max_generation,
+        gene_pool: snap.gene_pool,
+        starved_total: snap.starved_total,
+        natural_births_total: snap.natural_births_total,
+        energy_shares_total: snap.energy_shares_total,
+        last_energy_share: None,
+        evo_history: snap.evo_history,
+        road_decks: snap.road_decks.into_iter().collect(),
+        tunnels: snap.tunnels.into_iter().collect(),
+        blueprints: snap.blueprints,
+        filled_tiles: std::collections::HashSet::new(),
+        era: snap.era,
+        era_ticks: snap.era_ticks,
+        rally_tile: snap.rally_tile,
+        favored_species: snap.favored_species,
+        // Per-tick FX state + counters start fresh on load.
+        energy_arcs: Vec::new(),
+        sawmill_runs: 0,
+        stonecutter_runs: 0,
+        smelter_runs: 0,
+        refinery_runs: 0,
+        reachable: Vec::new(),
+        reachable_sig: (u64::MAX, usize::MAX, usize::MAX, usize::MAX),
+        // M21 space program state survives the roundtrip; the Pass B
+        // launch animation re-arms from zero on a loaded launched colony.
+        starship_stage: snap.starship_stage,
+        starship_launched: snap.starship_launched,
+        launch_anim: if snap.starship_launched { Some(0.0) } else { None },
+        starship_crew: snap.starship_crew,
+        launch_day: snap.launch_day,
+        launch_civ_score: snap.launch_civ_score,
+        planet_index: snap.planet_index,
+        dynasty: snap.dynasty,
+    };
+    // Version 1 stores heights and tunnel floors, not occupancy bits. Rebuild
+    // the same deterministic 3D cavities without changing the save schema.
+    let tunnel_floors: Vec<(crate::voxel::TileCoord, u8)> = col
+        .tunnels
+        .iter()
+        .map(|(&tile, &floor_h)| {
+            let floor_h = floor_h
+                .clamp(1, crate::voxel::MAX_H)
+                .min(col.world.height(tile));
+            (tile, floor_h)
+        })
+        .collect();
+    for (tile, floor_h) in tunnel_floors {
+        col.world.carve_tunnel(tile, floor_h);
+        col.tunnels.insert(tile, floor_h);
+    }
+    col.sync_reachable();
+    // M22 Pass B: loaded bots are settled — re-anchor the visual glide at
+    // their saved tile so nothing slides across the planet on load.
+    for b in &mut col.bots {
+        b.prev_tile = b.tile;
+        b.step_t = 1.0;
+    }
+    Ok(col)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::buildings::{Blueprint, BlueprintKind, Building};
+    use crate::sim::bot::BotGenome;
+    use crate::sim::economy::Resource;
+    use crate::voxel::Face;
+
+    fn temp_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("aether_m19_save_{tag}_{}.json", std::process::id()))
+    }
+
+    #[test]
+    fn save_and_load_colony_roundtrip_preserves_full_state() {
+        let mut c = Colony::new(42);
+        // Exercise the sim so evolution history + counters are non-trivial.
+        for _ in 0..200 {
+            c.tick();
+        }
+        // Stockpile + buildings + roads + tunnels + blueprints.
+        c.stockpile.add(Resource::Planks, 30);
+        c.stockpile.add(Resource::StoneBrick, 30);
+        c.stockpile.add(Resource::Wood, 10);
+        c.try_place(Building::ChargingStation, crate::voxel::step_tile(c.core_tile, 3, 3));
+        let road_tile = crate::voxel::step_tile(c.core_tile, 4, 0);
+        c.road_decks.insert(road_tile, 7);
+        c.buildings.push(Placed {
+            kind: Building::Road,
+            tile: road_tile,
+        });
+        let tunnel_tile = crate::voxel::step_tile(c.core_tile, -4, 0);
+        c.world.carve_tunnel(tunnel_tile, 6);
+        c.tunnels.insert(tunnel_tile, 6);
+        c.blueprints.push(Blueprint {
+            tile: crate::voxel::step_tile(c.core_tile, 5, 1),
+            kind: BlueprintKind::Road { deck_h: 7 },
+            progress: 0.5,
+        });
+        // M19 state: era, rally banner, favored lineage.
+        c.era = WorldEra::BloomRain;
+        c.era_ticks = 777;
+        let rally = crate::voxel::step_tile(c.core_tile, 9, 9);
+        c.set_rally(Some(rally));
+        c.toggle_favor_species("Driller");
+        // M21 space-program state: stage 3 of 4 + a snapped champion crew.
+        c.starship_stage = 3;
+        c.starship_crew = vec![(BotGenome::random_starter(5, 7), 7, "Driller".to_string())];
+        c.launch_day = Some(3);
+        c.launch_civ_score = Some(12_345);
+        // Snapshot -> save -> load.
+        let path = temp_path("roundtrip");
+        save_colony(&c, &path).expect("save");
+        let mut loaded = load_colony(&path).expect("load");
+        let _ = std::fs::remove_file(&path);
+
+        // Terrain: exact heights + nodes + overlay.
+        assert_eq!(loaded.world.heights, c.world.heights, "terrain heights");
+        assert_eq!(loaded.world.nodes.len(), c.world.nodes.len(), "nodes");
+        for (a, b) in loaded.world.nodes.iter().zip(c.world.nodes.iter()) {
+            assert_eq!(a.tile, b.tile);
+            assert_eq!(a.kind, b.kind);
+        }
+        assert_eq!(loaded.world.overlay.len(), c.world.overlay.len(), "overlay");
+        // Colony scalars.
+        assert_eq!(loaded.seed, c.seed);
+        assert_eq!(loaded.tick_count, c.tick_count, "tick_count");
+        assert_eq!(loaded.sim_seconds, c.sim_seconds);
+        assert_eq!(loaded.sculpt_epoch, c.sculpt_epoch);
+        assert_eq!(loaded.mined_total, c.mined_total);
+        assert_eq!(loaded.core_tile, c.core_tile);
+        assert_eq!(loaded.next_bot_id, c.next_bot_id);
+        assert_eq!(loaded.births_total, c.births_total);
+        assert_eq!(loaded.deaths_total, c.deaths_total);
+        assert_eq!(loaded.max_generation, c.max_generation);
+        assert_eq!(loaded.starved_total, c.starved_total);
+        assert_eq!(loaded.natural_births_total, c.natural_births_total);
+        assert_eq!(loaded.energy_shares_total, c.energy_shares_total);
+        // Economy / tech / tools (compare against the LIVE colony — the
+        // 200-tick run + station placement move real numbers).
+        assert_eq!(
+            loaded.stockpile.get(Resource::Planks),
+            c.stockpile.get(Resource::Planks)
+        );
+        assert_eq!(loaded.stockpile.get(Resource::StoneBrick), c.stockpile.get(Resource::StoneBrick));
+        assert_eq!(loaded.tools, c.tools);
+        assert_eq!(loaded.tech.researched, c.tech.researched);
+        assert_eq!(loaded.tech.progress, c.tech.progress);
+        // Bots + genomes (full fidelity).
+        assert_eq!(loaded.bots.len(), c.bots.len(), "bot count");
+        for (a, b) in loaded.bots.iter().zip(c.bots.iter()) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.kind, b.kind);
+            assert_eq!(a.tile, b.tile);
+            assert_eq!(a.generation, b.generation);
+            assert_eq!(a.energy, b.energy);
+            assert_eq!(a.genome.species_name(), b.genome.species_name());
+            assert!((a.genome.speed - b.genome.speed).abs() < 1e-6);
+            assert!((a.genome.mining_power - b.genome.mining_power).abs() < 1e-6);
+            assert!((a.genome.longevity - b.genome.longevity).abs() < 1e-6);
+            assert!((a.genome.strain_hue - b.genome.strain_hue).abs() < 1e-6);
+        }
+        // Hall of Fame + evolution history.
+        assert_eq!(loaded.gene_pool.len(), c.gene_pool.len());
+        for (a, b) in loaded.gene_pool.iter().zip(c.gene_pool.iter()) {
+            assert!((a.0 - b.0).abs() < 1e-6);
+            assert_eq!(a.1, b.1);
+            assert_eq!(a.2.species_name(), b.2.species_name());
+        }
+        assert_eq!(loaded.evo_history.len(), c.evo_history.len());
+        // Buildings / roads / tunnels / blueprints.
+        assert_eq!(loaded.buildings.len(), c.buildings.len());
+        assert!(loaded
+            .buildings
+            .iter()
+            .any(|b| b.kind == Building::ChargingStation));
+        assert_eq!(loaded.road_decks.get(&road_tile), Some(&7u8), "road deck");
+        assert_eq!(loaded.tunnels.get(&tunnel_tile), Some(&6u8), "tunnel floor");
+        assert_eq!(loaded.blueprints.len(), c.blueprints.len());
+        assert_eq!(loaded.blueprints[0].kind, BlueprintKind::Road { deck_h: 7 });
+        assert!((loaded.blueprints[0].progress - 0.5).abs() < 1e-6);
+        // M19 god-game + era state.
+        assert_eq!(loaded.era, WorldEra::BloomRain);
+        assert_eq!(loaded.era_ticks, 777);
+        assert_eq!(loaded.rally_tile, Some(rally));
+        assert_eq!(loaded.favored_species.as_deref(), Some("Driller"));
+        // M21 space-program state.
+        assert_eq!(loaded.starship_stage, 3);
+        assert!(!loaded.starship_launched);
+        assert_eq!(loaded.launch_anim, None);
+        assert_eq!(loaded.starship_crew.len(), 1);
+        assert_eq!(loaded.starship_crew[0].1, 7);
+        assert_eq!(loaded.starship_crew[0].2, "Driller");
+        assert_eq!(loaded.launch_day, Some(3));
+        assert_eq!(loaded.launch_civ_score, Some(12_345));
+        // Loaded colony is fully functional: reachable mask synced + sim runs.
+        assert!(!loaded.reachable.is_empty(), "reachable synced on load");
+        loaded.tick();
+        assert_eq!(loaded.tick_count, c.tick_count + 1);
+        // Version + default path sanity.
+        assert_eq!(SNAPSHOT_VERSION, 1);
+        assert_eq!(default_save_path(), PathBuf::from("saves/colony_save.json"));
+        let _ = Face::PosY;
+        let _ = BotGenome::random_starter(1, 0);
+    }
+}
