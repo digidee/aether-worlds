@@ -85,7 +85,6 @@ src/
   ai/            Optimal strategy agent, learned agent, CPU soak harness
   render/        camera, chunks, globe, entities, models, post-FX, HUD
   audio/         procedural cpal audio
-  universe/      galaxy, factions, ships
   shaders/       WGSL
 assets/models/   generated .glb models
 tools/blender/   asset generation script
