@@ -260,8 +260,9 @@ impl Renderer {
             usage: wgpu::BufferUsages::INDEX,
         });
 
-        let mut chunk_cache = ChunkCache::new(&device);
-        chunk_cache.sync(world); // initial full upload
+        let chunk_cache = ChunkCache::new(&device);
+        // Defer the first upload until render() has Colony.discovered; this
+        // avoids ever uploading hidden terrain/node geometry during setup.
 
         let post = post::PostFx::new(
             &device,
@@ -360,7 +361,8 @@ impl Renderer {
         size: [u32; 2],
         egui_jobs: Option<(Vec<egui::epaint::ClippedPrimitive>, egui_wgpu::ScreenDescriptor)>,
     ) {
-        self.chunk_cache.sync(&mut colony.world);
+        self.chunk_cache
+            .sync_known(&mut colony.world, &colony.discovered);
         self.post.ensure(size);
 
         let aspect = size[0] as f32 / size[1].max(1) as f32;
@@ -423,16 +425,25 @@ impl Renderer {
 
         // Upload only when discovery changes or the mist toggle changes. The
         // atlas is a 384x64 row-major image: x = face * 64 + u, y = v.
+        // Unknown tiles stay at zero even when mist is disabled: the toggle
+        // changes presentation of surveyed tiles, never their knowledge.
         if !self.fog_uploaded || colony.fog_dirty || self.fog_last_enabled != Some(fog_enabled) {
-            let mut atlas = vec![255u8; 384 * 64];
-            if fog_enabled && colony.discovered.len() == 6 * crate::voxel::FACE_TILES {
+            let mut atlas = vec![0u8; 384 * 64];
+            if colony.discovered.len() == 6 * crate::voxel::FACE_TILES {
                 let face_n = crate::voxel::FACE_N as usize;
                 for face in 0..6usize {
                     for u in 0..face_n {
                         for v in 0..face_n {
                             let src = (face * face_n + u) * face_n + v;
                             let dst = v * 384 + face * face_n + u;
-                            atlas[dst] = colony.discovered[src];
+                            let discovered = colony.discovered[src];
+                            atlas[dst] = if discovered >= 128 && !fog_enabled {
+                                255
+                            } else if discovered >= 128 {
+                                discovered
+                            } else {
+                                0
+                            };
                         }
                     }
                 }
@@ -583,7 +594,7 @@ impl Renderer {
                 multiview_mask: None,
             });
             rp.set_pipeline(&self.pipes.shadow);
-            rp.set_bind_group(0, &self.pipes.global_bg, &[]);
+            rp.set_bind_group(0, &self.pipes.shadow_bg, &[]);
             for c in self.chunk_cache.iter() {
                 rp.set_vertex_buffer(0, c.vbuf.slice(..));
                 rp.set_index_buffer(c.ibuf.slice(..), wgpu::IndexFormat::Uint32);
@@ -648,6 +659,25 @@ impl Renderer {
                 self.queue.write_buffer(&self.pipes.halo_uniform_buf, 0, cast_slice(&[hu]));
                 rp.set_pipeline(&self.pipes.halo);
                 rp.set_bind_group(0, &self.pipes.halo_bg, &[]);
+                rp.set_vertex_buffer(0, self.globe_vbuf.slice(..));
+                rp.set_index_buffer(self.globe_ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                rp.draw_indexed(0..self.globe_icount, 0, 0..1);
+            }
+
+            // Opaque fog backing: hidden terrain/entities are discarded in
+            // their shaders, leaving this shell visible instead of a hole.
+            // No depth write: surveyed terrain drawn afterwards replaces it.
+            if colony.discovered.iter().any(|d| *d < crate::sim::DISCOVERED_KNOWN_THRESHOLD) {
+                let fu = HaloUniforms {
+                    view_proj: cam.view_proj(aspect),
+                    center: [0.0, 0.0, 0.0, PLANET_R + 6.0 * 16.0 + 2.0],
+                    sun_dir: [sun.x, sun.y, sun.z, 1.0],
+                    params: [1.0, night, time, 0.0],
+                    cam_pos: [eye.x, eye.y, eye.z, 1.0],
+                };
+                self.queue.write_buffer(&self.pipes.fog_shell_uniform_buf, 0, cast_slice(&[fu]));
+                rp.set_pipeline(&self.pipes.fog_shell);
+                rp.set_bind_group(0, &self.pipes.fog_shell_bg, &[]);
                 rp.set_vertex_buffer(0, self.globe_vbuf.slice(..));
                 rp.set_index_buffer(self.globe_ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 rp.draw_indexed(0..self.globe_icount, 0, 0..1);

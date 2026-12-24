@@ -5,8 +5,8 @@
 use bytemuck::cast_slice;
 use wgpu::util::DeviceExt;
 
-use crate::voxel::mesher::remesh_dirty;
-use crate::voxel::{CHUNK_COUNT, World};
+use crate::voxel::mesher::{remesh_dirty, remesh_dirty_known};
+use crate::voxel::{CHUNK_COUNT, FACE_N, FACE_TILES, Face, TileCoord, World};
 
 pub const SHADOW_SIZE: u32 = 2048;
 
@@ -24,12 +24,37 @@ pub struct ChunkCache {
     chunks: Vec<Option<ChunkGpu>>,
     depth_view: Option<wgpu::TextureView>,
     depth_size: [u32; 2],
+    discovered: Option<Vec<u8>>,
 }
 
 /// Face-chunk slot index (matches `World::mark_dirty`).
 #[inline]
 pub fn chunk_slot(face: u8, cx: u32, cy: u32) -> usize {
     face as usize * 16 + cx as usize * 4 + cy as usize
+}
+
+/// Return tiles whose known/unknown state changed. Raw exploration values
+/// within the known range do not cause a remesh.
+fn discovery_dirty_tiles(previous: &[u8], current: &[u8]) -> Vec<TileCoord> {
+    let mut dirty = Vec::new();
+    for (idx, (&old, &new)) in previous.iter().zip(current).enumerate() {
+        let was_known = old >= crate::sim::DISCOVERED_KNOWN_THRESHOLD;
+        let is_known = new >= crate::sim::DISCOVERED_KNOWN_THRESHOLD;
+        if was_known == is_known {
+            continue;
+        }
+        let face_idx = idx / FACE_TILES;
+        let Some(face) = Face::ALL.get(face_idx).copied() else {
+            continue;
+        };
+        let local = idx % FACE_TILES;
+        dirty.push(TileCoord::new(
+            face,
+            (local / FACE_N as usize) as u32,
+            (local % FACE_N as usize) as u32,
+        ));
+    }
+    dirty
 }
 
 impl ChunkCache {
@@ -39,12 +64,53 @@ impl ChunkCache {
             chunks: (0..CHUNK_COUNT).map(|_| None).collect(),
             depth_view: None,
             depth_size: [0; 2],
+            discovered: None,
         }
     }
 
-    /// Remesh dirty chunks (or all, initially) into GPU buffers.
+    /// Remesh dirty chunks without applying player knowledge.
     pub fn sync(&mut self, world: &mut World) {
-        for (face, cx, cy, opaque, water) in remesh_dirty(world) {
+        self.discovered = None;
+        self.sync_impl(world, None);
+    }
+
+    /// Remesh dirty chunks with discovery-aware geometry and invalidate only
+    /// chunks affected by known/unknown transitions.
+    pub fn sync_known(&mut self, world: &mut World, discovered: &[u8]) {
+        self.sync_impl(world, Some(discovered));
+    }
+
+    fn sync_impl(&mut self, world: &mut World, discovered: Option<&[u8]>) {
+        if let Some(current) = discovered {
+            let mut knowledge_changed = false;
+            match self.discovered.as_deref() {
+                None => {
+                    world.mark_all_dirty();
+                    knowledge_changed = true;
+                }
+                Some(previous) if previous.len() != current.len() => {
+                    world.mark_all_dirty();
+                    knowledge_changed = true;
+                }
+                Some(previous) => {
+                    let tiles = discovery_dirty_tiles(previous, current);
+                    if !tiles.is_empty() {
+                        for tile in tiles {
+                            world.mark_dirty_with_neighbors(tile);
+                        }
+                        knowledge_changed = true;
+                    }
+                }
+            }
+            if knowledge_changed {
+                self.discovered = Some(current.to_vec());
+            }
+        }
+        let meshes = match discovered {
+            Some(current) => remesh_dirty_known(world, current),
+            None => remesh_dirty(world),
+        };
+        for (face, cx, cy, opaque, water) in meshes {
             let idx = chunk_slot(face as u8, cx, cy);
             let mut slot = None;
             if !opaque.vertices.is_empty() {
@@ -109,5 +175,28 @@ impl ChunkCache {
         self.depth_size = size;
         self.depth_view = Some(tex.create_view(&wgpu::TextureViewDescriptor::default()));
         self.depth_view.as_ref().expect("depth").clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_invalidation_tracks_only_known_transitions() {
+        let mut previous = vec![0u8; 6 * FACE_TILES];
+        let mut current = previous.clone();
+        let tile = TileCoord::new(Face::PosY, 17, 3);
+        current[tile.index()] = 255;
+        assert_eq!(discovery_dirty_tiles(&previous, &current), vec![tile]);
+
+        previous[tile.index()] = 128;
+        assert!(
+            discovery_dirty_tiles(&previous, &current).is_empty(),
+            "known-to-known exploration changes must not remesh"
+        );
+
+        current[tile.index()] = 127;
+        assert_eq!(discovery_dirty_tiles(&previous, &current), vec![tile]);
     }
 }

@@ -664,3 +664,19 @@ anti-stall 5-seed 1). `cargo clippy --all-targets -- -D warnings`,
  11852 total
 ```
 Tests: 108 (new in M6: voxel::raycast 3, sim::terraform 5, camera NDC projection; gen tests re-based on flat strata). Screenshots: ./screenshots/{surface_wide,surface_closeup,sculpted_ramp,underground_slice,core_slice,playtest_surface,playtest_galaxy}.png
+
+## Milestone 23 — HUD Responsiveness and Persistent Quest Progress — DONE
+
+- Move the guided quest ladder into `src/sim/quests.rs`; store the earned-rung
+  cursor on `Colony`, advance it during simulation ticks, and serialize it with
+  a backward-compatible serde default. Demolition, resource spending, and
+  save/load cannot rewind an earned quest.
+- Add exact missing-resource/technology and capacity explanations to disabled
+  build and recruitment buttons. Learned AI is unavailable until a policy is
+  loaded; Manual and Optimal remain the primary controls.
+- Add F2 full-screen globe map, preserve F1 cinema mode, and make Escape close
+  cinema, full-screen map, overview, evolution lab, and mission-summary windows
+  before clearing selection or quitting.
+
+Tests: 207 passing (`cargo test --release`); `cargo clippy --all-targets -- -D warnings` clean.
+GPU/runtime modes were not run while the local LLM service was active.

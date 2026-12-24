@@ -20,26 +20,28 @@
 //! Strain, Strongest Genetic Shift, Energy & Altruism, Terrain & Civil
 //! Engineering, Live Survival Advice). ASCII-only strings everywhere.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::sim::bot::{BotGenome, LOW_ENERGY_SEEK};
 use crate::sim::buildings::Building;
 use crate::sim::economy::Resource;
+use crate::sim::pathfinding::{KnowledgeNav, KnowledgeWorld, Surface, can_step};
 use crate::sim::{Colony, WorldEra, ERA_DURATION_TICKS};
 use crate::voxel::block::Block;
-use crate::voxel::{Face, FACE_N, FACE_TILES, PlanetTheme, SEA_LEVEL, World, step_tile};
+use crate::voxel::{Face, FACE_N, FACE_TILES, PlanetTheme, SEA_LEVEL, TileCoord, World, step_tile};
 
 /// Total surface tiles of the 360° cube-sphere planet (6 x 64 x 64).
 pub const PLANET_TILES: usize = 6 * FACE_TILES;
 
-/// One cached heavy planet scan. Recomputed only when the terrain-affecting
-/// colony signature changes (see [`WorldTerrainStats::key`]).
+/// One cached heavy planet scan of known terrain. Discovery changes must be
+/// included by the caller's cache invalidation (see [`WorldTerrainStats::key`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WorldTerrainStats {
     pub seed: u64,
     pub sculpt_epoch: u64,
-    /// `road_decks.len() + tunnels.len()` — network reachability input.
+    /// Known `road_decks.len() + tunnels.len()` — network reachability input.
     pub network_sig: usize,
+    /// Number of tiles known to the colony (discovery >= 128).
     pub total_tiles: usize,
     pub land_tiles: usize,
     pub ocean_tiles: usize,
@@ -47,12 +49,13 @@ pub struct WorldTerrainStats {
     pub harsh_tiles: usize,
     /// Land tiles whose height differs from at least one land neighbour.
     pub rugged_tiles: usize,
-    /// Land tiles reachable from a city hub (flat-only nav mask).
+    /// Known land tiles reachable from a known city hub (flat-only nav mask).
     pub connected_tiles: usize,
 }
 
 impl WorldTerrainStats {
-    /// Cache key: everything that can change the scan results.
+    /// Cache key for seed, sculpt, and known-network revisions. Discovery
+    /// invalidation must also be handled by the caller.
     pub fn key(&self) -> (u64, u64, usize) {
         (self.seed, self.sculpt_epoch, self.network_sig)
     }
@@ -80,17 +83,23 @@ fn harsh_block(b: Block) -> bool {
     )
 }
 
-/// The ONE heavy planet scan (24,576 tiles). Cached by the HUD.
+/// The ONE heavy planet scan (24,576 tiles). Only known tiles contribute;
+/// unknown terrain is never read or counted.
 pub fn compute_world_terrain_stats(world: &World, colony: &Colony) -> WorldTerrainStats {
     let mut ocean = 0usize;
     let mut grass = 0usize;
     let mut harsh = 0usize;
     let mut rugged = 0usize;
     let mut land = 0usize;
+    let mut known_tiles = 0usize;
     for &face in &Face::ALL {
         for u in 0..FACE_N {
             for v in 0..FACE_N {
-                let t = crate::voxel::TileCoord::new(face, u, v);
+                let t = TileCoord::new(face, u, v);
+                if !colony.is_tile_discovered(t) {
+                    continue;
+                }
+                known_tiles += 1;
                 let h = world.height(t);
                 if h < SEA_LEVEL {
                     ocean += 1;
@@ -103,12 +112,14 @@ pub fn compute_world_terrain_stats(world: &World, colony: &Colony) -> WorldTerra
                 if harsh_block(world.surface_block(t)) {
                     harsh += 1;
                 }
-                // Rugged: a step up or down to any 4-connected land tile.
+                // Rugged: a step up or down to a known 4-connected land tile.
                 let rugged_tile = [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)]
                     .iter()
                     .any(|&(du, dv)| {
                         let n = step_tile(t, du, dv);
-                        world.height(n) >= SEA_LEVEL && world.height(n) != h
+                        colony.is_tile_discovered(n)
+                            && world.height(n) >= SEA_LEVEL
+                            && world.height(n) != h
                     });
                 if rugged_tile {
                     rugged += 1;
@@ -119,25 +130,94 @@ pub fn compute_world_terrain_stats(world: &World, colony: &Colony) -> WorldTerra
     WorldTerrainStats {
         seed: colony.seed,
         sculpt_epoch: colony.sculpt_epoch,
-        network_sig: colony.road_decks.len() + colony.tunnels.len(),
-        total_tiles: PLANET_TILES,
+        network_sig: known_network_sig(colony),
+        total_tiles: known_tiles,
         land_tiles: land,
         ocean_tiles: ocean,
         flat_grass_tiles: grass,
         harsh_tiles: harsh,
         rugged_tiles: rugged,
-        connected_tiles: connected_land_tiles(colony),
+        connected_tiles: connected_land_tiles(world, colony),
     }
 }
 
-/// Land tiles inside a city hub's flat-connected component (cached nav mask).
-fn connected_land_tiles(colony: &Colony) -> usize {
+fn known_buildings<'a>(
+    colony: &'a Colony,
+) -> impl Iterator<Item = &'a crate::sim::buildings::Placed> {
+    colony
+        .buildings
+        .iter()
+        .filter(|b| colony.is_tile_discovered(b.tile))
+}
+
+fn known_city_hubs(colony: &Colony) -> Vec<TileCoord> {
+    colony
+        .city_hubs()
+        .into_iter()
+        .filter(|&tile| colony.is_tile_discovered(tile))
+        .collect()
+}
+
+fn known_network_sig(colony: &Colony) -> usize {
+    colony
+        .road_decks
+        .keys()
+        .chain(colony.tunnels.keys())
+        .filter(|tile| colony.is_tile_discovered(**tile))
+        .count()
+}
+
+/// Land tiles inside a known city hub's flat-connected component. Both the
+/// terrain and navigation layers are discovery-filtered, so hidden roads,
+/// tunnels, ramps, and hubs cannot change the result through the physical
+/// reachability cache.
+fn connected_land_tiles(world: &World, colony: &Colony) -> usize {
+    let known_world = KnowledgeWorld::new(world, &colony.discovered);
+    let ramps: HashSet<TileCoord> = known_buildings(colony)
+        .filter(|b| b.kind == Building::Ramp)
+        .map(|b| b.tile)
+        .collect();
+    let nav = KnowledgeNav::new(
+        &known_world,
+        &colony.road_decks,
+        &ramps,
+        &colony.tunnels,
+    );
+    let mut reachable = vec![false; PLANET_TILES];
+    let mut queue = VecDeque::new();
+    for start in known_city_hubs(colony) {
+        let start_idx = start.index();
+        if start_idx >= reachable.len() || reachable[start_idx] {
+            continue;
+        }
+        reachable[start_idx] = true;
+        queue.push_back(start);
+        while let Some(cur) = queue.pop_front() {
+            for (du, dv) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+                let nb = step_tile(cur, du, dv);
+                let idx = nb.index();
+                if idx >= reachable.len()
+                    || reachable[idx]
+                    || !known_world.is_known(nb)
+                    || !can_step(&known_world, cur, nb, &nav)
+                {
+                    continue;
+                }
+                reachable[idx] = true;
+                queue.push_back(nb);
+            }
+        }
+    }
+
     let mut n = 0usize;
     for &face in &Face::ALL {
         for u in 0..FACE_N {
             for v in 0..FACE_N {
-                let t = crate::voxel::TileCoord::new(face, u, v);
-                if colony.world.height(t) >= SEA_LEVEL && colony.is_reachable(t) {
+                let t = TileCoord::new(face, u, v);
+                if known_world.is_known(t)
+                    && reachable[t.index()]
+                    && known_world.height(t) >= SEA_LEVEL
+                {
                     n += 1;
                 }
             }
@@ -174,22 +254,19 @@ impl PlanetProfile {
         let flat_grass_pct = stats.pct(stats.flat_grass_tiles);
         let harsh_terrain_pct = stats.pct(stats.harsh_tiles);
         let rugged_pct = stats.land_pct(stats.rugged_tiles);
-        let sand_pct = stats.pct(
-            count_surface(
-                &colony.world,
-                |b| b == Block::Sand,
-            ),
-        );
-        let paved_tiles = colony
-            .buildings
-            .iter()
+        let sand_pct = stats.pct(count_surface(
+            &colony.world,
+            colony,
+            |b| b == Block::Sand,
+        ));
+        let paved_tiles = known_buildings(colony)
             .filter(|b| {
                 b.kind == Building::Road
                     || b.kind == Building::Ramp
                     || colony.tunnels.contains_key(&b.tile)
             })
             .count();
-        let cities = colony.city_hubs().len();
+        let cities = known_city_hubs(colony).len();
         let connected_pct = stats.land_pct(stats.connected_tiles);
         let archetype = if ocean_pct >= 42.0 {
             "Oceanic Archipelago"
@@ -229,13 +306,16 @@ impl PlanetProfile {
     }
 }
 
-fn count_surface(world: &World, pred: impl Fn(Block) -> bool) -> usize {
+fn count_surface(world: &World, colony: &Colony, pred: impl Fn(Block) -> bool) -> usize {
     let mut n = 0usize;
     for &face in &Face::ALL {
         for u in 0..FACE_N {
             for v in 0..FACE_N {
-                let t = crate::voxel::TileCoord::new(face, u, v);
-                if world.height(t) >= SEA_LEVEL && pred(world.surface_block(t)) {
+                let t = TileCoord::new(face, u, v);
+                if colony.is_tile_discovered(t)
+                    && world.height(t) >= SEA_LEVEL
+                    && pred(world.surface_block(t))
+                {
                     n += 1;
                 }
             }
@@ -692,9 +772,7 @@ fn drift_fact(colony: &Colony, abilities: &[AbilityRank]) -> InsightFact {
 
 /// Energy & Altruism survival facts.
 fn energy_fact(colony: &Colony) -> InsightFact {
-    let chargers = colony
-        .buildings
-        .iter()
+    let chargers = known_buildings(colony)
         .filter(|b| b.kind == Building::ChargingStation)
         .count();
     let low = colony
@@ -718,15 +796,21 @@ fn energy_fact(colony: &Colony) -> InsightFact {
 
 /// Terrain & civil engineering impact.
 fn infra_fact(colony: &Colony, stats: &WorldTerrainStats, profile: &PlanetProfile) -> InsightFact {
-    let roads = colony
-        .buildings
-        .iter()
+    let roads = known_buildings(colony)
         .filter(|b| b.kind == Building::Road)
         .count();
-    let ramps = colony
-        .buildings
-        .iter()
+    let ramps = known_buildings(colony)
         .filter(|b| b.kind == Building::Ramp)
+        .count();
+    let tunnels = colony
+        .tunnels
+        .keys()
+        .filter(|tile| colony.is_tile_discovered(**tile))
+        .count();
+    let blueprints = colony
+        .blueprints
+        .iter()
+        .filter(|bp| colony.is_tile_discovered(bp.tile))
         .count();
     InsightFact {
         category: "INFRA",
@@ -735,9 +819,7 @@ fn infra_fact(colony: &Colony, stats: &WorldTerrainStats, profile: &PlanetProfil
             profile.connected_pct, profile.paved_tiles, profile.rugged_pct
         ),
         detail: format!(
-            "Road {roads} | Ramp {ramps} | Tunnel {} | blueprint queue {} | {} land tiles reachable",
-            colony.tunnels.len(),
-            colony.blueprints.len(),
+            "Road {roads} | Ramp {ramps} | Tunnel {tunnels} | blueprint queue {blueprints} | {} land tiles reachable",
             stats.connected_tiles
         ),
     }
@@ -745,9 +827,7 @@ fn infra_fact(colony: &Colony, stats: &WorldTerrainStats, profile: &PlanetProfil
 
 /// Live Survival Advice: one actionable, state-derived tip.
 fn advice_fact(colony: &Colony, profile: &PlanetProfile) -> InsightFact {
-    let chargers = colony
-        .buildings
-        .iter()
+    let chargers = known_buildings(colony)
         .filter(|b| b.kind == Building::ChargingStation)
         .count();
     let stopped = colony.bots.iter().filter(|b| b.is_depleted()).count();
@@ -831,9 +911,110 @@ pub fn compute_survival_insights(
 mod tests {
     use super::*;
     use crate::sim::bot::BotKind;
+    use crate::sim::buildings::{Blueprint, BlueprintKind, Placed};
 
     fn boot(seed: u64) -> Colony {
         Colony::new(seed)
+    }
+
+    fn assert_same_insights(before: &SurvivalInsights, after: &SurvivalInsights) {
+        assert_eq!(format!("{before:?}"), format!("{after:?}"));
+    }
+
+    #[test]
+    fn hidden_terrain_cannot_change_stats_or_insights() {
+        let mut original = boot(23);
+        let hidden = Face::ALL
+            .iter()
+            .flat_map(|&face| {
+                (0..FACE_N).flat_map(move |u| {
+                    (0..FACE_N).map(move |v| crate::voxel::TileCoord::new(face, u, v))
+                })
+            })
+            .find(|&tile| {
+                !original.is_tile_discovered(tile) && original.world.height(tile) >= SEA_LEVEL
+            })
+            .expect("test world needs a hidden land tile");
+        original.discovered[hidden.index()] = crate::sim::DISCOVERED_KNOWN_THRESHOLD - 1;
+        let known_tiles = original
+            .discovered
+            .iter()
+            .filter(|&&value| value >= crate::sim::DISCOVERED_KNOWN_THRESHOLD)
+            .count();
+        let before_stats = compute_world_terrain_stats(&original.world, &original);
+        let before = compute_survival_insights(&original, &before_stats);
+
+        let mut changed = original.clone();
+        changed.world.set_height(hidden, SEA_LEVEL - 1);
+        changed.world.overlay.insert(hidden, Block::Sand);
+        let after_stats = compute_world_terrain_stats(&changed.world, &changed);
+        let after = compute_survival_insights(&changed, &after_stats);
+
+        assert_eq!(before_stats, after_stats);
+        assert_same_insights(&before, &after);
+        assert_eq!(before_stats.total_tiles, known_tiles);
+    }
+
+    #[test]
+    fn hidden_buildings_and_infrastructure_cannot_change_stats_or_insights() {
+        let original = boot(31);
+        let tiles: Vec<_> = (0..6)
+            .map(|offset| crate::voxel::step_tile(original.core_tile, 30, offset))
+            .collect();
+        assert!(tiles.iter().all(|&tile| !original.is_tile_discovered(tile)));
+        let before_stats = compute_world_terrain_stats(&original.world, &original);
+        let before = compute_survival_insights(&original, &before_stats);
+
+        let mut changed = original.clone();
+        for (kind, tile) in [
+            (Building::Road, tiles[0]),
+            (Building::Ramp, tiles[1]),
+            (Building::CityHub, tiles[2]),
+            (Building::ChargingStation, tiles[3]),
+        ] {
+            changed.buildings.push(Placed { kind, tile });
+        }
+        changed.road_decks.insert(tiles[0], 7);
+        changed.tunnels.insert(tiles[4], 5);
+        changed.blueprints.push(Blueprint {
+            tile: tiles[5],
+            kind: BlueprintKind::Build {
+                kind: Building::ChargingStation,
+            },
+            progress: 1.0,
+        });
+        let after_stats = compute_world_terrain_stats(&changed.world, &changed);
+        let after = compute_survival_insights(&changed, &after_stats);
+
+        assert_eq!(before_stats, after_stats);
+        assert_same_insights(&before, &after);
+    }
+
+    #[test]
+    fn hidden_city_hub_cannot_change_known_tile_reachability() {
+        let mut original = boot(47);
+        original.world.heights.fill(SEA_LEVEL - 1);
+        let hidden_hub = crate::voxel::step_tile(original.core_tile, 3, 0);
+        let known_beyond = crate::voxel::step_tile(original.core_tile, 4, 0);
+        for tile in [original.core_tile, hidden_hub, known_beyond] {
+            original.world.set_height(tile, SEA_LEVEL);
+        }
+        original.discovered.fill(0);
+        original.discovered[original.core_tile.index()] = crate::sim::DISCOVERED_KNOWN_THRESHOLD;
+        original.discovered[known_beyond.index()] = crate::sim::DISCOVERED_KNOWN_THRESHOLD;
+        original.sync_reachable();
+        let before_stats = compute_world_terrain_stats(&original.world, &original);
+
+        let mut changed = original.clone();
+        changed.buildings.push(Placed {
+            kind: Building::CityHub,
+            tile: hidden_hub,
+        });
+        changed.sync_reachable();
+        let after_stats = compute_world_terrain_stats(&changed.world, &changed);
+
+        assert!(changed.is_reachable(known_beyond));
+        assert_eq!(before_stats.connected_tiles, after_stats.connected_tiles);
     }
 
     #[test]
@@ -841,7 +1022,12 @@ mod tests {
         for seed in [1u64, 7, 42] {
             let c = boot(seed);
             let stats = compute_world_terrain_stats(&c.world, &c);
-            assert_eq!(stats.total_tiles, PLANET_TILES);
+            let known_tiles = c
+                .discovered
+                .iter()
+                .filter(|&&value| value >= crate::sim::DISCOVERED_KNOWN_THRESHOLD)
+                .count();
+            assert_eq!(stats.total_tiles, known_tiles);
             assert!(stats.ocean_tiles + stats.land_tiles == stats.total_tiles);
             assert!(stats.flat_grass_tiles <= stats.land_tiles);
             assert!(stats.harsh_tiles <= stats.land_tiles);

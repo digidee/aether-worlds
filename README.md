@@ -71,6 +71,7 @@ cargo test --release
 | Tab | Colony Overview |
 | H | Return home to the colony |
 | F1 | Cinema mode |
+| F2 | Full-screen globe map (Esc returns) |
 | Esc | Close windows |
 
 ## Project layout

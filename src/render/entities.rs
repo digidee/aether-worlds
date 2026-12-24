@@ -136,7 +136,7 @@ fn push_road_or_bridge(
     let dirs: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
     let connected = |du: i32, dv: i32| {
         let nb = step_tile(tile, du, dv);
-        roads.contains(&nb) || all_buildings.contains(&nb)
+        colony.is_tile_discovered(nb) && (roads.contains(&nb) || all_buildings.contains(&nb))
     };
 
     if !bridge {
@@ -197,9 +197,13 @@ fn push_road_or_bridge(
         let mut any_conn = false;
         for &(du, dv) in &dirs {
             let nb = step_tile(tile, du, dv);
-            let nb_pos = road_deck_pos(colony, nb);
-            let diff = nb_pos - deck;
-            let len = diff.length();
+            let (diff, len) = if colony.is_tile_discovered(nb) {
+                let diff = road_deck_pos(colony, nb) - deck;
+                (diff, diff.length())
+            } else {
+                // Unknown neighbours must not affect visible bridge geometry.
+                (Vec3::ZERO, 1.0)
+            };
             if len < 0.05 {
                 continue;
             }
@@ -277,7 +281,10 @@ fn bot_visual_frame(
     offset: Vec3,
     roads: &std::collections::HashSet<TileCoord>,
 ) -> Mat4 {
-    if b.prev_tile == b.tile || b.step_t >= 0.999 {
+    if b.prev_tile == b.tile
+        || b.step_t >= 0.999
+        || !colony.is_tile_discovered(b.prev_tile)
+    {
         return bot_frame(colony, b.tile, 0.45, offset, roads);
     }
     let t = b.step_t.clamp(0.0, 1.0);
@@ -327,12 +334,20 @@ fn push_ramp(out: &mut Vec<EInst>, colony: &Colony, tile: TileCoord, offset: Vec
     let mut hi_tile = None;
     for &(du, dv) in &dirs {
         let nb = step_tile(tile, du, dv);
+        if !colony.is_tile_discovered(nb) {
+            continue;
+        }
         if colony.world.height(nb) == terrain_h + 1 && hi_tile.is_none() {
             hi_tile = Some(nb);
         }
     }
-    // Fallback: first neighbour (keeps the wedge valid on flat ground).
-    let hi_tile = hi_tile.unwrap_or_else(|| step_tile(tile, dirs[0].0, dirs[0].1));
+    // Fallback: first known neighbour (keeps the wedge valid on flat ground).
+    let hi_tile = hi_tile.unwrap_or_else(|| {
+        dirs.iter()
+            .map(|&(du, dv)| step_tile(tile, du, dv))
+            .find(|nb| colony.is_tile_discovered(*nb))
+            .unwrap_or(tile)
+    });
     let hi_pos = crate::voxel::surface_pos_for(hi_tile, colony.world.height(hi_tile));
     let diff = hi_pos - lo_pos;
     let len = diff.length().max(0.05);
@@ -372,6 +387,9 @@ fn push_tunnels(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3) {
     let timber = [0.45, 0.32, 0.18];
     let lantern = [1.0, 0.72, 0.25];
     for (&tile, &floor_h) in &colony.tunnels {
+        if !colony.is_tile_discovered(tile) {
+            continue;
+        }
         // A warm ceiling strip makes the real carved bore readable from inside.
         let interior = Mat4::from_translation(
             crate::voxel::surface_pos_for(tile, floor_h) + offset,
@@ -391,6 +409,9 @@ fn push_tunnels(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3) {
 
         for &(du, dv) in &dirs {
             let nb = step_tile(tile, du, dv);
+            if !colony.is_tile_discovered(nb) {
+                continue;
+            }
             if colony.tunnels.contains_key(&nb) {
                 continue; // interior bore: no portal on tunnel-to-tunnel edges
             }
@@ -460,6 +481,9 @@ fn push_tunnels_models<F>(
     let dirs: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
     let lantern = [1.0, 0.72, 0.25];
     for (&tile, &floor_h) in &colony.tunnels {
+        if !colony.is_tile_discovered(tile) {
+            continue;
+        }
         let interior = Mat4::from_translation(
             crate::voxel::surface_pos_for(tile, floor_h) + offset,
         ) * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(
@@ -478,6 +502,9 @@ fn push_tunnels_models<F>(
 
         for &(du, dv) in &dirs {
             let nb = step_tile(tile, du, dv);
+            if !colony.is_tile_discovered(nb) {
+                continue;
+            }
             if colony.tunnels.contains_key(&nb)
                 || colony.walk_elevation(nb) != Some(floor_h)
             {
@@ -508,6 +535,9 @@ fn push_blueprints(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3, tick: u6
     let e = 0.5;
     let th = 0.05;
     for bp in &colony.blueprints {
+        if !colony.is_tile_discovered(bp.tile) {
+            continue;
+        }
         let (col, em): ([f32; 3], [f32; 3]) = match bp.kind {
             BlueprintKind::Cut { .. } => ([1.0, 0.55, 0.15], [1.0, 0.55, 0.15]),
             BlueprintKind::Fill { .. } => ([0.85, 0.72, 0.35], [0.85, 0.72, 0.35]),
@@ -604,6 +634,9 @@ fn push_energy_arcs(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3) {
     const SEGMENTS: usize = 4;
     const THICKNESS: f32 = 0.10;
     for &(from_tile, to_tile, is_charger) in &colony.energy_arcs {
+        if !colony.is_tile_discovered(from_tile) || !colony.is_tile_discovered(to_tile) {
+            continue;
+        }
         let n0 = tile_normal(from_tile);
         let n1 = tile_normal(to_tile);
         let p0 = crate::voxel::surface_pos_for(from_tile, colony.world.height(from_tile)) + n0 * 0.9;
@@ -655,6 +688,9 @@ fn push_rally_beacon(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3) {
     let Some(rally) = colony.rally_tile else {
         return;
     };
+    if !colony.is_tile_discovered(rally) {
+        return;
+    }
     let frame = tile_frame(colony, rally, 0.0, offset);
     let pulse = 0.75 + 0.45 * (colony.tick_count as f32 * 0.5).sin();
     let gold = [1.0, 0.82, 0.25];
@@ -684,6 +720,9 @@ fn push_chimney_smoke(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3) {
     let time = super::scene_time(colony);
     let mut emitted = 0usize;
     for p in &colony.buildings {
+        if !colony.is_tile_discovered(p.tile) {
+            continue;
+        }
         if emitted >= 40 {
             break;
         }
@@ -1188,11 +1227,22 @@ fn bot_visual(kind: BotKind) -> ([f32; 3], [f32; 3]) {
 /// sphere-oriented). `offset` places the voxel world at its planet position.
 pub fn build_entity_instances(colony: &Colony, offset: Vec3) -> Vec<EInst> {
     let mut insts: Vec<EInst> = Vec::new();
-    let roads = crate::sim::buildings::road_tiles(&colony.buildings);
-    let all_buildings: std::collections::HashSet<TileCoord> =
-        colony.buildings.iter().map(|b| b.tile).collect();
+    let roads: std::collections::HashSet<TileCoord> =
+        crate::sim::buildings::road_tiles(&colony.buildings)
+            .into_iter()
+            .filter(|tile| colony.is_tile_discovered(*tile))
+            .collect();
+    let all_buildings: std::collections::HashSet<TileCoord> = colony
+        .buildings
+        .iter()
+        .filter(|b| colony.is_tile_discovered(b.tile))
+        .map(|b| b.tile)
+        .collect();
     // 1. Non-road/non-ramp colony buildings FIRST.
     for p in &colony.buildings {
+        if !colony.is_tile_discovered(p.tile) {
+            continue;
+        }
         if p.kind != Building::Road && p.kind != Building::Ramp {
             if p.kind == Building::Launchpad {
                 // M21 Pass B: the Launchpad tile hosts the FULL multi-stage
@@ -1210,6 +1260,9 @@ pub fn build_entity_instances(colony: &Colony, offset: Vec3) -> Vec<EInst> {
     // 2. Bots BEFORE roads/bridges so bots are NEVER truncated even when
     //    hundreds of highway & bridge tiles wrap the entire 360° planet!
     for b in &colony.bots {
+        if !colony.is_tile_discovered(b.tile) {
+            continue;
+        }
         let (body, visor) = bot_visual(b.kind);
         // M15: STRAIN PIGMENT — blend 35% of the heritable strain color into
         // the body (kind stays recognizable) so distinct evolutionary
@@ -1360,6 +1413,9 @@ pub fn build_entity_instances(colony: &Colony, offset: Vec3) -> Vec<EInst> {
     // 3. Connected stone pavement roads, elevated viaduct bridges (water OR
     //    valley), sloped ramps, tunnel portals & blueprint construction ghosts.
     for p in &colony.buildings {
+        if !colony.is_tile_discovered(p.tile) {
+            continue;
+        }
         match p.kind {
             Building::Road => push_road_or_bridge(&mut insts, colony, p.tile, offset, &roads, &all_buildings),
             Building::Ramp => push_ramp(&mut insts, colony, p.tile, offset),
@@ -1393,9 +1449,17 @@ pub fn build_scene_instances(
     }
     let mut insts: Vec<EInst> = Vec::new();
     let mut models: Vec<(ModelId, EInst)> = Vec::new();
-    let roads = crate::sim::buildings::road_tiles(&colony.buildings);
-    let all_buildings: std::collections::HashSet<TileCoord> =
-        colony.buildings.iter().map(|b| b.tile).collect();
+    let roads: std::collections::HashSet<TileCoord> =
+        crate::sim::buildings::road_tiles(&colony.buildings)
+            .into_iter()
+            .filter(|tile| colony.is_tile_discovered(*tile))
+            .collect();
+    let all_buildings: std::collections::HashSet<TileCoord> = colony
+        .buildings
+        .iter()
+        .filter(|b| colony.is_tile_discovered(b.tile))
+        .map(|b| b.tile)
+        .collect();
 
     let push_model = |models: &mut Vec<(ModelId, EInst)>,
                       id: ModelId,
@@ -1417,6 +1481,9 @@ pub fn build_scene_instances(
 
     // 1. Colony buildings & Starship stages (Blender sculpted .glb models).
     for p in &colony.buildings {
+        if !colony.is_tile_discovered(p.tile) {
+            continue;
+        }
         if p.kind == Building::Road || p.kind == Building::Ramp {
             continue;
         }
@@ -1469,7 +1536,7 @@ pub fn build_scene_instances(
 
     // 2. Sculpted nature and ore nodes replace the flat-tile voxel nodules.
     //    Wood keeps its surface placement and gets a stable per-(u, v) yaw.
-    for node in &colony.world.nodes {
+    for node in colony.known_nodes() {
         let tile = node.tile;
         let yaw = spark_rand(tile.u as u64, tile.v as u64) * std::f32::consts::TAU;
         let frame = tile_frame(colony, tile, 0.0, offset) * Mat4::from_rotation_y(yaw);
@@ -1501,6 +1568,9 @@ pub fn build_scene_instances(
     // 3. Sculpted Blender Bots (Miner / Hauler / Researcher) tinted by
     //    genetic strain pigment, with dynamic cargo/sparks/status pips.
     for b in &colony.bots {
+        if !colony.is_tile_discovered(b.tile) {
+            continue;
+        }
         let (kind_col, _) = bot_visual(b.kind);
         let strain_col = crate::sim::bot::BotGenome::strain_rgb(b.genome.strain_hue);
         let tint = [
@@ -1604,13 +1674,23 @@ pub fn build_scene_instances(
     // 4. Roads, Bridges (sculpted Blender deck pads + connected procedural
     //    spans/piers/railings), Ramps, model tunnel arches, Blueprints & FX.
     for p in &colony.buildings {
+        if !colony.is_tile_discovered(p.tile) {
+            continue;
+        }
         match p.kind {
             Building::Road => {
                 let up = tile_normal(p.tile);
                 let deck = road_deck_pos(colony, p.tile);
-                let tw = (road_deck_pos(colony, crate::voxel::step_tile(p.tile, 1, 0)) - deck)
-                    .length()
-                    .clamp(1.2, 2.2);
+                let nb_ref = crate::voxel::step_tile(p.tile, 1, 0);
+                let tw = if colony.is_tile_discovered(nb_ref) {
+                    (road_deck_pos(colony, nb_ref) - deck).length()
+                } else {
+                    (nb_ref.normal() - up)
+                        .length()
+                        * (crate::voxel::PLANET_R
+                            + crate::voxel::SEA_LEVEL as f32 * crate::voxel::LAYER_H)
+                }
+                .clamp(1.2, 2.2);
                 let deck_frame = Mat4::from_translation(deck + offset)
                     * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(Vec3::Y, up)))
                     * Mat4::from_scale(Vec3::new(tw * 0.84, 1.0, tw * 0.84));
@@ -1641,6 +1721,9 @@ pub fn build_scene_instances(
 /// player clearly sees where their point-to-point highway begins.
 pub fn build_highway_anchor(colony: &Colony, tile: TileCoord, offset: Vec3, tick: u64) -> Vec<EInst> {
     let mut out: Vec<EInst> = Vec::new();
+    if !colony.is_tile_discovered(tile) {
+        return out;
+    }
     let frame = tile_frame(colony, tile, 0.06, offset);
     let pulse = 0.7 + 0.5 * (tick as f32 * 0.5).sin();
     let cyan = [0.30, 0.85, 1.0];
@@ -1813,6 +1896,9 @@ pub fn build_highway_preview(
     let mut out: Vec<EInst> = Vec::new();
     let pulse = 0.75 + 0.25 * (super::scene_time(colony) * 2.0).sin();
     for &(tile, kind) in preview {
+        if !colony.is_tile_discovered(tile) {
+            continue;
+        }
         let (col, em): ([f32; 3], [f32; 3]) = match kind {
             BlueprintKind::Road { .. } | BlueprintKind::Ramp => {
                 ([0.30, 0.90, 1.0], [0.25, 0.92, 0.65])
@@ -1859,6 +1945,9 @@ pub fn build_highway_preview(
 /// `tick`. Returns the instance list (empty when no selection).
 pub fn build_selection_ring(colony: &Colony, tile: TileCoord, offset: Vec3, tick: u64) -> Vec<EInst> {
     let mut out: Vec<EInst> = Vec::new();
+    if !colony.is_tile_discovered(tile) {
+        return out;
+    }
     let frame = tile_frame(colony, tile, 0.10, offset);
     let pulse = 0.85 + 0.45 * (tick as f32 * 0.35).sin();
     let gold = [1.0, 0.82, 0.25];
@@ -1888,6 +1977,9 @@ pub fn build_beacon_instances(
     use crate::sim::actions::BEACON_LIFE_TICKS;
     let mut out: Vec<EInst> = Vec::new();
     for b in beacons {
+        if !colony.is_tile_discovered(b.tile) {
+            continue;
+        }
         let age = tick.saturating_sub(b.born_tick) as f32;
         let k = (1.0 - age / BEACON_LIFE_TICKS as f32).clamp(0.0, 1.0);
         if k <= 0.0 {
@@ -1977,6 +2069,9 @@ pub fn build_fx_instances(
         let e = 0.53; // half-edge of the 1.06 frame box
         let th = 0.055; // tube thickness
         for cell in &g.cells {
+            if !colony.is_tile_discovered(*cell) {
+                continue;
+            }
             let frame = tile_frame(colony, *cell, 0.55, offset);
             for a in [-e, e] {
                 for b in [-e, e] {
@@ -2017,6 +2112,264 @@ mod tests {
         insts.iter()
             .map(|i| i.model.col(1).truncate().length())
             .fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn fog_hides_all_tile_knowledge_from_entity_builders() {
+        use crate::sim::buildings::Blueprint;
+
+        let mut c = Colony::new(7);
+        c.buildings.clear();
+        c.bots.clear();
+        c.blueprints.clear();
+        c.energy_arcs.clear();
+        c.tunnels.clear();
+        c.set_rally(None);
+        c.discovered.fill(0);
+
+        let hidden = step_tile(c.core_tile, 30, 0);
+        let adjacent = step_tile(hidden, 1, 0);
+        c.buildings.push(Placed { kind: Building::Sawmill, tile: hidden });
+        c.buildings.push(Placed { kind: Building::Road, tile: adjacent });
+        c.buildings.push(Placed { kind: Building::Ramp, tile: step_tile(hidden, 2, 0) });
+        c.bots.push(Bot::spawn(
+            0,
+            BotKind::Miner,
+            hidden,
+            0,
+            1,
+            crate::sim::bot::BotGenome::random_starter(7, 0),
+            0,
+        ));
+        c.blueprints.push(Blueprint {
+            tile: hidden,
+            kind: BlueprintKind::Cut { target_h: 6 },
+            progress: 1.0,
+        });
+        c.world.nodes.push(crate::voxel::SurfaceNode { tile: hidden, kind: Block::Wood });
+        c.tunnels.insert(hidden, c.world.height(hidden).saturating_sub(1));
+        c.energy_arcs.push((hidden, adjacent, true));
+        c.set_rally(Some(hidden));
+
+        assert!(build_entity_instances(&c, Vec3::ZERO).is_empty());
+        let (insts, models) = build_scene_instances(&c, Vec3::ZERO, true);
+        assert!(insts.is_empty(), "fog leaked procedural entities: {}", insts.len());
+        assert!(models.is_empty(), "fog leaked model entities: {}", models.len());
+        assert!(build_selection_ring(&c, hidden, Vec3::ZERO, 100).is_empty());
+        let beacons = [ActionBeacon { tile: hidden, kind: FeedKind::Build, born_tick: 95 }];
+        assert!(build_beacon_instances(&beacons, &c, Vec3::ZERO, 100).is_empty());
+    }
+
+    #[test]
+    fn fog_hides_tile_specific_ui_effects() {
+        let mut c = Colony::new(7);
+        c.buildings.clear();
+        c.bots.clear();
+        c.blueprints.clear();
+        c.energy_arcs.clear();
+        c.tunnels.clear();
+        c.set_rally(None);
+        c.discovered.fill(0);
+        let hidden = step_tile(c.core_tile, 30, 0);
+
+        assert!(build_highway_anchor(&c, hidden, Vec3::ZERO, 100).is_empty());
+        assert!(build_highway_preview(
+            &c,
+            &[(hidden, BlueprintKind::Road { deck_h: 6 })],
+            Vec3::ZERO,
+        )
+        .is_empty());
+        let ghost = GhostBox {
+            cells: vec![hidden],
+            color: [1.0; 3],
+            emissive: [1.0; 3],
+            emissive_scale: 1.0,
+        };
+        assert!(build_fx_instances(&c, Vec3::ZERO, 1.0, &[], Some(&ghost), &[], 100).is_empty());
+    }
+
+    #[test]
+    fn hidden_buildings_and_roads_do_not_change_visible_road_geometry() {
+        let mut c = Colony::new(7);
+        c.buildings.clear();
+        c.bots.clear();
+        c.blueprints.clear();
+        c.energy_arcs.clear();
+        c.tunnels.clear();
+        c.set_rally(None);
+        c.discovered.fill(255);
+
+        let visible = step_tile(c.core_tile, 2, 0);
+        c.buildings.push(Placed { kind: Building::Road, tile: visible });
+        let expected = build_entity_instances(&c, Vec3::ZERO);
+
+        let mut fogged = c.clone();
+        fogged.discovered[step_tile(visible, 1, 0).index()] = 0;
+        fogged.discovered[step_tile(visible, 0, 1).index()] = 0;
+        fogged.buildings.push(Placed {
+            kind: Building::Road,
+            tile: step_tile(visible, 1, 0),
+        });
+        fogged.buildings.push(Placed {
+            kind: Building::Sawmill,
+            tile: step_tile(visible, 0, 1),
+        });
+        let actual = build_entity_instances(&fogged, Vec3::ZERO);
+
+        assert_eq!(actual.len(), expected.len(), "hidden entities changed road instance count");
+        for (actual, expected) in actual.iter().zip(&expected) {
+            assert_eq!(
+                bytemuck::bytes_of(actual),
+                bytemuck::bytes_of(expected),
+                "hidden entities changed visible road geometry"
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_tunnels_do_not_change_visible_tunnel_geometry() {
+        let mut c = Colony::new(7);
+        c.buildings.clear();
+        c.bots.clear();
+        c.blueprints.clear();
+        c.energy_arcs.clear();
+        c.tunnels.clear();
+        c.set_rally(None);
+        c.discovered.fill(255);
+
+        let visible = step_tile(c.core_tile, 7, 0);
+        let adjacent = step_tile(c.core_tile, 8, 0);
+        c.world.set_height(visible, 12);
+        c.world.set_height(adjacent, 9);
+        c.tunnels.insert(visible, 9);
+        c.discovered[adjacent.index()] = 0;
+        let expected = build_entity_instances(&c, Vec3::ZERO);
+
+        let mut fogged = c.clone();
+        fogged.tunnels.insert(adjacent, 9);
+        let actual = build_entity_instances(&fogged, Vec3::ZERO);
+
+        assert_eq!(actual.len(), expected.len(), "hidden tunnel changed visible tunnel instance count");
+        for (actual, expected) in actual.iter().zip(&expected) {
+            assert_eq!(
+                bytemuck::bytes_of(actual),
+                bytemuck::bytes_of(expected),
+                "hidden tunnel changed visible tunnel geometry"
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_ramp_neighbours_do_not_change_visible_ramp_geometry() {
+        let mut c = Colony::new(7);
+        c.buildings.clear();
+        c.bots.clear();
+        c.blueprints.clear();
+        c.energy_arcs.clear();
+        c.tunnels.clear();
+        c.set_rally(None);
+        c.discovered.fill(255);
+
+        let visible = step_tile(c.core_tile, 5, 0);
+        let hidden = step_tile(visible, 1, 0);
+        c.world.set_height(visible, 7);
+        c.world.set_height(hidden, 8);
+        c.buildings.push(Placed { kind: Building::Ramp, tile: visible });
+        c.discovered[hidden.index()] = 0;
+        let expected = build_entity_instances(&c, Vec3::ZERO);
+
+        let mut fogged = c.clone();
+        fogged.world.set_height(hidden, 20);
+        let actual = build_entity_instances(&fogged, Vec3::ZERO);
+
+        assert_eq!(actual.len(), expected.len(), "hidden terrain changed ramp instance count");
+        for (actual, expected) in actual.iter().zip(&expected) {
+            assert_eq!(
+                bytemuck::bytes_of(actual),
+                bytemuck::bytes_of(expected),
+                "hidden terrain changed visible ramp geometry"
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_tunnels_do_not_change_visible_bridge_geometry() {
+        let mut c = Colony::new(7);
+        c.buildings.clear();
+        c.bots.clear();
+        c.blueprints.clear();
+        c.energy_arcs.clear();
+        c.tunnels.clear();
+        c.road_decks.clear();
+        c.set_rally(None);
+        c.discovered.fill(255);
+
+        let visible = step_tile(c.core_tile, 3, 0);
+        let hidden = step_tile(visible, 1, 0);
+        c.world.set_height(visible, 4);
+        c.world.set_height(hidden, 5);
+        c.road_decks.insert(visible, 6);
+        c.buildings.push(Placed { kind: Building::Road, tile: visible });
+        c.discovered[hidden.index()] = 0;
+        let (expected_insts, expected_models) = build_scene_instances(&c, Vec3::ZERO, true);
+
+        let mut fogged = c.clone();
+        fogged.tunnels.insert(hidden, 9);
+        let (actual_insts, actual_models) = build_scene_instances(&fogged, Vec3::ZERO, true);
+
+        assert_eq!(actual_insts.len(), expected_insts.len(), "hidden tunnel changed bridge instance count");
+        for (actual, expected) in actual_insts.iter().zip(&expected_insts) {
+            assert_eq!(bytemuck::bytes_of(actual), bytemuck::bytes_of(expected), "hidden tunnel changed visible bridge geometry");
+        }
+        assert_eq!(actual_models.len(), expected_models.len(), "hidden tunnel changed bridge model count");
+        for ((actual_id, actual), (expected_id, expected)) in actual_models.iter().zip(&expected_models) {
+            assert_eq!(actual_id, expected_id);
+            assert_eq!(bytemuck::bytes_of(actual), bytemuck::bytes_of(expected), "hidden tunnel changed visible bridge model");
+        }
+    }
+
+    #[test]
+    fn hidden_previous_bot_tile_does_not_change_visible_bot_geometry() {
+        let mut c = Colony::new(7);
+        c.buildings.clear();
+        c.bots.clear();
+        c.blueprints.clear();
+        c.energy_arcs.clear();
+        c.tunnels.clear();
+        c.set_rally(None);
+        c.discovered.fill(255);
+
+        let visible = step_tile(c.core_tile, 3, 0);
+        let hidden = step_tile(c.core_tile, 2, 0);
+        c.world.set_height(hidden, 9);
+        let mut bot = Bot::spawn(
+            0,
+            BotKind::Miner,
+            visible,
+            0,
+            1,
+            crate::sim::bot::BotGenome::random_starter(7, 0),
+            0,
+        );
+        bot.prev_tile = hidden;
+        bot.step_t = 0.5;
+        c.bots.push(bot);
+        c.discovered[hidden.index()] = 0;
+        let actual = build_entity_instances(&c, Vec3::ZERO);
+
+        let mut settled = c.clone();
+        settled.bots[0].prev_tile = visible;
+        settled.bots[0].step_t = 1.0;
+        let expected = build_entity_instances(&settled, Vec3::ZERO);
+
+        assert_eq!(actual.len(), expected.len(), "hidden previous tile changed bot instance count");
+        for (actual, expected) in actual.iter().zip(&expected) {
+            assert_eq!(
+                bytemuck::bytes_of(actual),
+                bytemuck::bytes_of(expected),
+                "hidden previous tile changed visible bot geometry"
+            );
+        }
     }
 
     #[test]

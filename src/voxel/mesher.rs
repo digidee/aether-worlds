@@ -423,8 +423,35 @@ fn push_voxel_column(out: &mut ChunkMesh, w: &World, t: TileCoord, walls: &[Wall
     }
 }
 
-/// Mesh one 16×16-tile chunk of one face.
+/// Mesh one 16×16-tile chunk of one face without applying player knowledge.
+/// This legacy entry point is retained for world-generation and other
+/// simulation-facing callers; player rendering uses `mesh_face_chunk_known`.
 pub fn mesh_face_chunk(w: &World, face: super::Face, cx: u32, cy: u32, mode: MeshMode) -> ChunkMesh {
+    mesh_face_chunk_impl(w, None, face, cx, cy, mode)
+}
+
+/// Mesh only tiles that the player has discovered. Unknown tiles emit no
+/// terrain or surface-node geometry, so hidden minerals cannot enter a GPU
+/// mesh even before the fog shader discards their fragments.
+pub fn mesh_face_chunk_known(
+    w: &World,
+    discovered: &[u8],
+    face: super::Face,
+    cx: u32,
+    cy: u32,
+    mode: MeshMode,
+) -> ChunkMesh {
+    mesh_face_chunk_impl(w, Some(discovered), face, cx, cy, mode)
+}
+
+fn mesh_face_chunk_impl(
+    w: &World,
+    discovered: Option<&[u8]>,
+    face: super::Face,
+    cx: u32,
+    cy: u32,
+    mode: MeshMode,
+) -> ChunkMesh {
     let mut out = ChunkMesh::default();
     let u0 = cx * CHUNK;
     let v0 = cy * CHUNK;
@@ -436,6 +463,12 @@ pub fn mesh_face_chunk(w: &World, face: super::Face, cx: u32, cy: u32, mode: Mes
                 continue;
             }
             let t = TileCoord::new(face, u, v);
+            if discovered.is_some_and(|known| {
+                known.get(t.index()).copied().unwrap_or(0)
+                    < crate::sim::DISCOVERED_KNOWN_THRESHOLD
+            }) {
+                continue;
+            }
             let h = w.height(t);
             if mode == MeshMode::Water {
                 if h < SEA_LEVEL {
@@ -544,8 +577,23 @@ pub fn mesh_face_chunk(w: &World, face: super::Face, cx: u32, cy: u32, mode: Mes
     out
 }
 
-/// Remesh every dirty chunk (opaque + water) and clear its dirty flags.
+/// Remesh every dirty chunk (opaque + water) without applying player knowledge.
 pub fn remesh_dirty(w: &mut World) -> Vec<(super::Face, u32, u32, ChunkMesh, ChunkMesh)> {
+    remesh_dirty_impl(w, None)
+}
+
+/// Remesh dirty chunks using only discovered terrain and resources.
+pub fn remesh_dirty_known(
+    w: &mut World,
+    discovered: &[u8],
+) -> Vec<(super::Face, u32, u32, ChunkMesh, ChunkMesh)> {
+    remesh_dirty_impl(w, Some(discovered))
+}
+
+fn remesh_dirty_impl(
+    w: &mut World,
+    discovered: Option<&[u8]>,
+) -> Vec<(super::Face, u32, u32, ChunkMesh, ChunkMesh)> {
     let mut out = Vec::new();
     for fi in 0..6 {
         let face = [
@@ -561,8 +609,8 @@ pub fn remesh_dirty(w: &mut World) -> Vec<(super::Face, u32, u32, ChunkMesh, Chu
                 if !w.is_dirty(face, cx, cy) {
                     continue;
                 }
-                let opaque = mesh_face_chunk(&*w, face, cx, cy, MeshMode::Opaque);
-                let water = mesh_face_chunk(&*w, face, cx, cy, MeshMode::Water);
+                let opaque = mesh_face_chunk_impl(&*w, discovered, face, cx, cy, MeshMode::Opaque);
+                let water = mesh_face_chunk_impl(&*w, discovered, face, cx, cy, MeshMode::Water);
                 out.push((face, cx, cy, opaque, water));
                 w.clear_dirty(face, cx, cy);
             }
@@ -995,5 +1043,40 @@ mod tests {
                 && center.normalize().dot(t.normal()) > 0.9999
         });
         assert!(floor_exposed, "open tunnel floor quad missing in cutaway");
+    }
+
+    #[test]
+    fn knowledge_mesh_omits_undiscovered_terrain_and_nodes() {
+        let mut w = World::new(99);
+        let t = TileCoord::new(crate::voxel::Face::NegY, 0, 0);
+        w.add_node(crate::voxel::SurfaceNode {
+            tile: t,
+            kind: Block::AetherCore,
+        });
+        let mut discovered = vec![0u8; 6 * crate::voxel::FACE_TILES];
+        discovered[t.index()] = 255;
+        let known = mesh_face_chunk_known(
+            &w,
+            &discovered,
+            t.face,
+            t.u / CHUNK,
+            t.v / CHUNK,
+            MeshMode::Opaque,
+        );
+        assert!(!known.vertices.is_empty(), "known tile was not meshed");
+
+        discovered[t.index()] = 0;
+        let hidden = mesh_face_chunk_known(
+            &w,
+            &discovered,
+            t.face,
+            t.u / CHUNK,
+            t.v / CHUNK,
+            MeshMode::Opaque,
+        );
+        assert!(
+            hidden.vertices.is_empty(),
+            "undiscovered terrain or mineral node reached the mesh"
+        );
     }
 }

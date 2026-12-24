@@ -14,6 +14,7 @@ pub mod bot;
 pub mod economy;
 pub mod insights;
 pub mod pathfinding;
+pub mod quests;
 pub mod r#terraform;
 pub mod save;
 pub mod score;
@@ -29,6 +30,10 @@ use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
 use crate::voxel::r#gen::{LANDING, LANDING_H, generate};
 use crate::voxel::{FACE_TILES, PlanetTheme, SEA_LEVEL, TileCoord, World, step_tile};
+
+/// Discovery values below this threshold are visual mist only; the tile is
+/// not known to the player or to colony AI until it reaches half explored.
+pub const DISCOVERED_KNOWN_THRESHOLD: u8 = 128;
 
 /// Hall of Fame size: the colony remembers its 8 fittest genomes ever lived.
 pub const GENE_POOL_MAX: usize = 8;
@@ -443,6 +448,9 @@ pub struct Colony {
     /// Last tile a bot mined (mining spark FX anchor).
     pub last_harvest: Option<TileCoord>,
     pub tick_count: u64,
+    /// Number of consecutive quest rungs earned so far. This cursor only
+    /// advances; demolition or resource spending never rewinds it.
+    pub quest_step: usize,
     /// Scaled 24-hour simulation clock in game-seconds (`1x` = 4 ticks/s,
     /// 180 game-s/tick = 12 game-min/real-s => 1 full 24:00 day = 2 real min).
     pub sim_seconds: f64,
@@ -590,6 +598,7 @@ impl Colony {
             hammer_taps_total: 0,
             last_harvest: None,
             tick_count: 0,
+            quest_step: 0,
             sim_seconds: 0.0,
             core_tile,
             next_bot_id: 0,
@@ -651,8 +660,26 @@ impl Colony {
             ));
             col.next_bot_id += 1;
         }
-        col.reveal_disc(core_tile, 10, 255);
+        col.reveal_disc(core_tile, 20, 255);
         col
+    }
+
+    /// Whether this colony knows a tile's terrain and surface contents.
+    /// Missing discovery data is deliberately unknown, never implicitly revealed.
+    pub fn is_tile_discovered(&self, tile: TileCoord) -> bool {
+        self.discovered
+            .get(tile.index())
+            .copied()
+            .unwrap_or(0)
+            >= DISCOVERED_KNOWN_THRESHOLD
+    }
+
+    /// Iterate only surface resources whose locations are known to the colony.
+    pub fn known_nodes(&self) -> impl Iterator<Item = &crate::voxel::SurfaceNode> {
+        self.world
+            .nodes
+            .iter()
+            .filter(|node| self.is_tile_discovered(node.tile))
     }
 
     /// Gradually reveal a circular patch, including across cube-face seams.
@@ -871,11 +898,17 @@ impl Colony {
     /// duplicate/cap prevention for the AI + HUD (a site still under
     /// construction counts as placed).
     pub fn count_or_planned(&self, kind: Building) -> usize {
-        self.buildings.iter().filter(|b| b.kind == kind).count()
+        self.buildings
+            .iter()
+            .filter(|b| self.is_tile_discovered(b.tile) && b.kind == kind)
+            .count()
             + self
                 .blueprints
                 .iter()
-                .filter(|bp| matches!(bp.kind, BlueprintKind::Build { kind: k } if k == kind))
+                .filter(|bp| {
+                    self.is_tile_discovered(bp.tile)
+                        && matches!(bp.kind, BlueprintKind::Build { kind: k } if k == kind)
+                })
                 .count()
     }
 
@@ -1369,17 +1402,26 @@ impl Colony {
         Ok(id)
     }
 
-    /// Dynamic bot cap: 48 at the capital, +12 per satellite city,
-    /// hard-capped at `MAX_BOT_CAP` (single-city colonies keep the
-    /// original `BOT_CAP` exactly).
-    /// True if a storage building exists that accepts `res` (raw node
-    /// yield: Wood / Stone / IronOre / AetherCrystal).
+    /// True if a discovered storage building accepts `res` (raw node yield:
+    /// Wood / Stone / IronOre / AetherCrystal). Decision-making uses this
+    /// knowledge-only view so hidden infrastructure cannot affect targeting.
     pub fn has_storage_for(&self, res: Resource) -> bool {
+        self.buildings
+            .iter()
+            .any(|b| b.kind.storage_resource() == Some(res) && self.is_tile_discovered(b.tile))
+    }
+
+    /// True if a storage building physically exists, regardless of discovery.
+    /// Used only when applying real world execution, not for planning.
+    pub fn has_physical_storage_for(&self, res: Resource) -> bool {
         self.buildings
             .iter()
             .any(|b| b.kind.storage_resource() == Some(res))
     }
 
+    /// Dynamic bot cap: 48 at the capital, +12 per satellite city,
+    /// hard-capped at `MAX_BOT_CAP` (single-city colonies keep the
+    /// original `BOT_CAP` exactly).
     pub fn bot_cap(&self) -> usize {
         (actions::BOT_CAP + (self.city_hubs().len().saturating_sub(1)) * BOT_CAP_PER_CITY)
             .min(MAX_BOT_CAP)
@@ -1432,11 +1474,16 @@ impl Colony {
     /// walk to it. Unworkable blueprints are the "18 disconnected ghosts" that
     /// wedged the flat-only engineering deadlock.
     pub fn blueprint_is_workable(&self, bp: &Blueprint) -> bool {
-        bot::blueprint_workable(self, bp)
+        let knowledge = bot::PlanningKnowledge::new(self);
+        bot::blueprint_workable_with_knowledge(self, &knowledge, bp)
             && self
                 .bots
                 .iter()
-                .any(|b| b.kind.harvests() && !b.is_depleted() && self.can_work_from(b.tile, bp.tile))
+                .any(|b| {
+                    b.kind.harvests()
+                        && !b.is_depleted()
+                        && knowledge.can_work_from(b.tile, bp.tile)
+                })
     }
 
     /// M18: true when the engineering queue is empty OR at least one queued
@@ -1598,6 +1645,11 @@ impl Colony {
         (labs, staffed, spires)
     }
 
+    /// Current guided quest, using the colony's monotonic progress cursor.
+    pub fn current_quest(&self) -> quests::QuestInfo {
+        quests::current_quest(self)
+    }
+
     pub fn tick(&mut self) {
         // M19: dynamic planetary eras rotate deterministically every
         // ERA_DURATION_TICKS ticks (boot always starts in Temperate).
@@ -1658,15 +1710,19 @@ impl Colony {
         if self.tick_count.is_multiple_of(8)
             && !self.blueprints.is_empty()
             && !self.has_any_workable_blueprint()
-            && !self.world.nodes.iter().any(|n| {
+        {
+            let knowledge = bot::PlanningKnowledge::new(self);
+            let has_known_workable_resource = self.known_nodes().any(|n| {
                 crate::sim::tools::ToolInventory::can_mine(self.tools.effective(), n.kind)
                     && n.kind.yields().is_some_and(|r| self.has_storage_for(r))
-                    && self.is_work_reachable(n.tile)
-            })
-        {
-            self.prune_dead_blueprints();
+                    && knowledge.is_work_reachable(n.tile)
+            });
+            if !has_known_workable_resource {
+                self.prune_dead_blueprints();
+            }
         }
         self.sim_seconds += Self::GAME_SECONDS_PER_TICK;
+        quests::advance(self);
     }
 
     /// Living biosphere ecology: every 20 ticks, if planetary forests drop
@@ -2352,6 +2408,95 @@ mod tests {
     }
 
     #[test]
+    fn storage_knowledge_ignores_hidden_storage() {
+        let mut c = Colony::new(11);
+        let hidden = step_tile(c.core_tile, 3, 0);
+        c.buildings.push(Placed {
+            kind: Building::StoneStorage,
+            tile: hidden,
+        });
+        c.discovered.fill(255);
+        c.discovered[hidden.index()] = 0;
+        assert!(
+            !c.has_storage_for(Resource::Stone),
+            "hidden storage must not make a resource known to planners"
+        );
+        assert!(c.has_storage_for(Resource::Wood));
+    }
+
+    #[test]
+    fn blueprint_workability_ignores_hidden_harvester() {
+        let mut c = Colony::new(3);
+        let core = c.core_tile;
+        let bp_tile = step_tile(core, 1, 0);
+        let hidden_bot_tile = step_tile(core, 2, 0);
+        c.discovered.fill(0);
+        c.reveal_disc(core, 0, 255);
+        c.reveal_disc(bp_tile, 0, 255);
+        let h = c.world.height(core);
+        for tile in [core, bp_tile, hidden_bot_tile] {
+            c.world.set_height(tile, h);
+        }
+        c.bots.truncate(1);
+        c.bots[0].tile = hidden_bot_tile;
+        c.blueprints.push(Blueprint {
+            tile: bp_tile,
+            kind: BlueprintKind::Build {
+                kind: Building::ChargingStation,
+            },
+            progress: 0.0,
+        });
+        c.sync_reachable();
+        assert!(
+            !c.blueprint_is_workable(&c.blueprints[0]),
+            "an undiscovered harvester must not make a blueprint workable"
+        );
+    }
+
+    #[test]
+    fn self_heal_ignores_hidden_reachable_resources() {
+        let mut c = Colony::new(11);
+        let core = c.core_tile;
+        let hidden = step_tile(core, 1, 0);
+        let h = c.world.height(core);
+        c.world.set_height(hidden, h);
+        c.world.nodes.clear();
+        c.world.nodes.push(crate::voxel::SurfaceNode {
+            tile: hidden,
+            kind: Block::Wood,
+        });
+        c.discovered.fill(255);
+        // The core's reveal pulse adds only 64, below the known threshold.
+        c.discovered[hidden.index()] = 0;
+        let remote = step_tile(core, 20, 20);
+        c.bots.truncate(4);
+        for bot in &mut c.bots {
+            bot.kind = bot::BotKind::Miner;
+            bot.tile = remote;
+            bot.prev_tile = remote;
+            bot.path.clear();
+            bot.target = None;
+            bot.carrying = None;
+            bot.energy = 0.0;
+            bot.age = 0;
+            bot.repro_cooldown = u32::MAX;
+        }
+        c.blueprints.push(Blueprint {
+            tile: step_tile(core, 3, 0),
+            kind: BlueprintKind::Cut { target_h: h },
+            progress: 0.0,
+        });
+        c.tick_count = 7;
+        c.sync_reachable();
+        assert!(c.is_work_reachable(hidden), "fixture node must be physically reachable");
+        c.tick();
+        assert!(
+            c.blueprints.is_empty(),
+            "a hidden resource must not preserve a dead unpaid blueprint"
+        );
+    }
+
+    #[test]
     fn fog_of_war_reveals_gradually_with_bot_exploration_and_roundtrips_save() {
         let mut c = Colony::new(23);
         assert_eq!(c.discovered.len(), 6 * FACE_TILES);
@@ -2768,6 +2913,8 @@ mod tests {
     #[test]
     fn charging_station_restores_energy_and_attracts_low_bots() {
         let mut c = Colony::new(11);
+        // This is a physical charging test, not a fog/decision test.
+        c.discovered.fill(255);
         let far = step_tile(c.core_tile, 20, 20);
         // Low-energy bot + charger pad 1 tile away (inside the 3-tile radius).
         let low_id = c.next_bot_id;
@@ -3240,6 +3387,7 @@ mod tests {
             c.bots.push(baby);
         }
         assert!(c.local_harvesters(s_same, 16) < 2, "target satellite staffed");
+        c.reveal_disc(s_same, 0, 255);
         c.tick_count = 80; // migration gate: tick_count multiple of 80
         c.tick();
         assert!(

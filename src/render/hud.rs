@@ -162,25 +162,36 @@ pub const INSIGHTS_REFRESH_TICKS: u64 = 16;
 /// M18 Survival Insights cache (see [`crate::sim::insights`]).
 #[derive(Clone, Debug, Default)]
 pub struct InsightsCache {
-    /// Cached heavy planet scan (keyed by seed / sculpt epoch / network size).
+    /// Cached heavy planet scan (keyed by seed / sculpt epoch / known network).
     pub stats: Option<insights::WorldTerrainStats>,
     /// Cached light ranking + facts snapshot.
     pub insights: Option<insights::SurvivalInsights>,
     pub last_tick: u64,
+    /// Discovery revision used to invalidate known-terrain snapshots.
+    pub fog_epoch: u64,
 }
 
 impl InsightsCache {
     /// Refresh (terrain scan only when the key changed) and return the
     /// current snapshot. `force` = the Insights tab is on screen.
     pub fn ensure(&mut self, colony: &Colony, force: bool) -> Option<&insights::SurvivalInsights> {
-        let network_sig = colony.road_decks.len() + colony.tunnels.len();
-        let fresh = self
-            .stats
-            .is_some_and(|s| s.key() == (colony.seed, colony.sculpt_epoch, network_sig));
-        if !fresh {
+        let network_sig = colony
+            .road_decks
+            .keys()
+            .chain(colony.tunnels.keys())
+            .filter(|tile| colony.is_tile_discovered(**tile))
+            .count();
+        let fresh = self.fog_epoch == colony.fog_epoch
+            && self
+                .stats
+                .is_some_and(|s| s.key() == (colony.seed, colony.sculpt_epoch, network_sig));
+        let stats_refreshed = !fresh;
+        if stats_refreshed {
             self.stats = Some(insights::compute_world_terrain_stats(&colony.world, colony));
+            self.fog_epoch = colony.fog_epoch;
         }
         let stale = self.insights.is_none()
+            || stats_refreshed
             || colony.tick_count.saturating_sub(self.last_tick) >= INSIGHTS_REFRESH_TICKS;
         if (force || stale)
             && let Some(stats) = self.stats
@@ -203,9 +214,41 @@ fn feed_color(kind: FeedKind) -> Color32 {
     }
 }
 
+/// Evaluate a player-facing value only when its tile is known. Keeping the
+/// read inside the callback makes it impossible for hidden terrain or
+/// infrastructure to influence a HUD result indirectly.
+fn discovered_value<T>(
+    colony: &Colony,
+    tile: TileCoord,
+    read: impl FnOnce() -> T,
+) -> Option<T> {
+    colony.is_tile_discovered(tile).then(read)
+}
+
+/// Average off-road surface drain for a highway preview, excluding unknown
+/// tiles before reading their surface. `None` means no known preview tile.
+fn discovered_preview_drain(
+    colony: &Colony,
+    preview: &[(TileCoord, BlueprintKind)],
+) -> Option<f32> {
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for (tile, _) in preview {
+        if !colony.is_tile_discovered(*tile) {
+            continue;
+        }
+        sum += colony.world.surface_block(*tile).energy_drain_mult();
+        count += 1;
+    }
+    (count > 0).then_some(sum / count as f32)
+}
+
 /// Can `kind` be placed on `tile` right now? (dry land, free, tech-gated,
 /// affordable). `None` = valid.
 pub fn build_check(colony: &Colony, kind: Building, tile: TileCoord) -> Option<String> {
+    if !colony.is_tile_discovered(tile) {
+        return Some("Unexplored".into());
+    }
     let h = colony.world.height(tile);
     if kind != Building::Road && (h < SEA_LEVEL || colony.world.is_water(tile)) {
         return Some(format!("{} needs dry land", kind.name()));
@@ -375,6 +418,32 @@ fn minimap_terrain(theme: PlanetTheme, surf: Block) -> [u8; 3] {
     }
 }
 
+const MINIMAP_MIST_RGB: [u8; 3] = [25, 38, 58];
+
+/// Returns terrain colors only for tiles the colony has discovered. Unknown
+/// tiles return before reading any world terrain data.
+fn minimap_tile_color(colony: &Colony, tile: TileCoord) -> [u8; 3] {
+    if !colony.is_tile_discovered(tile) {
+        return MINIMAP_MIST_RGB;
+    }
+
+    let theme = colony.world.theme;
+    let h = colony.world.height(tile);
+    if colony.world.is_water(tile) {
+        minimap_water(theme, h + 1 >= SEA_LEVEL)
+    } else {
+        let elev = ((h as i32 - SEA_LEVEL as i32).clamp(-2, 10)) as f32;
+        let shade = (0.86 + elev * 0.032).clamp(0.75, 1.25);
+        let base: [f32; 3] =
+            minimap_terrain(theme, colony.world.surface_block(tile)).map(|c| c as f32);
+        [
+            (base[0] * shade).clamp(0.0, 255.0) as u8,
+            (base[1] * shade).clamp(0.0, 255.0) as u8,
+            (base[2] * shade).clamp(0.0, 255.0) as u8,
+        ]
+    }
+}
+
 impl MinimapCache {
     const W: usize = 160;
     const H: usize = 80;
@@ -393,39 +462,13 @@ impl MinimapCache {
             fog_enabled,
         );
         if self.tex.is_none() || self.key != key {
-            let theme = colony.world.theme;
             let mut rgba = vec![0u8; Self::W * Self::H * 4];
             for py in 0..Self::H {
                 let v = (py as f32 + 0.5) / Self::H as f32;
                 for px in 0..Self::W {
                     let u = (px as f32 + 0.5) / Self::W as f32;
                     let tile = sphere_to_tile(map_uv_to_dir(u, v));
-                    let h = colony.world.height(tile);
-                    let mut rgb = if colony.world.is_water(tile) {
-                        minimap_water(theme, h + 1 >= SEA_LEVEL)
-                    } else {
-                        let elev = ((h as i32 - SEA_LEVEL as i32).clamp(-2, 10)) as f32;
-                        let shade = (0.86 + elev * 0.032).clamp(0.75, 1.25);
-                        let base: [f32; 3] = minimap_terrain(theme, colony.world.surface_block(tile))
-                            .map(|c| c as f32);
-                        [
-                            (base[0] * shade).clamp(0.0, 255.0) as u8,
-                            (base[1] * shade).clamp(0.0, 255.0) as u8,
-                            (base[2] * shade).clamp(0.0, 255.0) as u8,
-                        ]
-                    };
-                    if fog_enabled {
-                        let disc = colony.discovered.get(tile.index()).copied().unwrap_or(255);
-                        if disc < 128 {
-                            let mist = 1.0 - disc as f32 / 255.0;
-                            let mist_col = [25.0, 38.0, 58.0];
-                            for (channel, fog_channel) in rgb.iter_mut().zip(mist_col) {
-                                *channel = ((*channel as f32) * (1.0 - mist)
-                                    + fog_channel * mist)
-                                    .clamp(0.0, 255.0) as u8;
-                            }
-                        }
-                    }
+                    let rgb = minimap_tile_color(colony, tile);
                     let idx = (py * Self::W + px) * 4;
                     rgba[idx] = rgb[0];
                     rgba[idx + 1] = rgb[1];
@@ -511,6 +554,8 @@ pub struct HudState {
     // ---- M10/M11 spectator + strategy visibility ----
     /// Play Mode selector (Manual / Optimal / Learned AI).
     pub play_mode: PlayMode,
+    /// Whether a trained learned policy is loaded in the app.
+    pub learned_available: bool,
     /// Rolling civ-score history (sampled every 10 ticks by the app).
     pub score_hist: score::ScoreHistory,
     /// [Follow AI] camera toggle (ON by default in spectator modes).
@@ -543,6 +588,8 @@ pub struct HudState {
     // ---- Bottom-right clickable 360-degree globe minimap ----
     /// Expanded by default; click [-] to collapse to a compact pill.
     pub minimap_open: bool,
+    /// F2 full-screen map view; other HUD cards are hidden while active.
+    pub minimap_fullscreen: bool,
     /// App consumes + clears: smoothly rotate globe camera to this direction.
     pub minimap_dir_request: Option<glam::Vec3>,
     /// Cached 160x80 terrain texture keyed by `(seed, sculpt_epoch)`.
@@ -622,16 +669,31 @@ fn sep(ui: &mut egui::Ui) {
     ui.label(RichText::new("|").color(Color32::from_rgb(90, 105, 125)));
 }
 
+/// Advance the displayed speed by one step, capped at the slider maximum.
+fn speed_plus_one(current: u32) -> u32 {
+    current.saturating_add(1).min(1000)
+}
+
 /// Colored toggle button (active = amber). Returns the raw egui Response
 /// so callers can read `.clicked()` and hang hover tooltips on it.
 fn toggle_btn(ui: &mut egui::Ui, active: bool, text: &str) -> egui::Response {
+    toggle_btn_enabled(ui, active, text, true)
+}
+
+fn toggle_btn_enabled(
+    ui: &mut egui::Ui,
+    active: bool,
+    text: &str,
+    enabled: bool,
+) -> egui::Response {
     if active {
-        ui.add(
+        ui.add_enabled(
+            enabled,
             egui::Button::new(RichText::new(text).color(Color32::from_rgb(10, 14, 22)).strong())
                 .fill(Color32::from_rgb(110, 195, 255)),
         )
     } else {
-        ui.button(RichText::new(text))
+        ui.add_enabled(enabled, egui::Button::new(RichText::new(text)))
     }
 }
 
@@ -671,7 +733,7 @@ pub fn draw(
                     .inner_margin(6.0)
                     .show(ui, |ui| {
                         ui.label(
-                            RichText::new("Cinema Mode — F1 to show HUD")
+                            RichText::new("Cinema Mode - F1/Esc to show HUD")
                                 .color(Color32::from_rgba_unmultiplied(150, 165, 185, 200))
                                 .size(10.5),
                         );
@@ -679,9 +741,15 @@ pub fn draw(
             });
         return;
     }
+    // F2 gives the globe map the whole window without the other HUD cards.
+    if st.minimap_fullscreen {
+        globe_minimap_card(ctx, colony, st, cam_focus_dir, egui::Rect::ZERO);
+        return;
+    }
     // ---- #1: ROAD-BURN hover preview (Highway tool): predicted burn
     // reduction along the planned corridor (off-road drain x -> paved 0.45x).
-    if st.tool == Tool::Highway && !st.highway_preview.is_empty() {
+    let preview_avg = discovered_preview_drain(colony, &st.highway_preview);
+    if st.tool == Tool::Highway && !st.highway_preview.is_empty() && preview_avg.is_some() {
         let era_drain = colony.era.offroad_drain_mult();
         let theme_drain = colony.world.theme.offroad_drain_mult();
         let n = st.highway_preview.len();
@@ -690,14 +758,7 @@ pub fn draw(
             .iter()
             .filter(|(_, k)| matches!(k, BlueprintKind::Road { .. } | BlueprintKind::Ramp))
             .count();
-        let sum_off: f32 = st
-            .highway_preview
-            .iter()
-            .map(|(t, _)| {
-                colony.world.surface_block(*t).energy_drain_mult() * era_drain * theme_drain
-            })
-            .sum();
-        let avg_off = (sum_off / n as f32).max(0.01);
+        let avg_off = (preview_avg.unwrap() * era_drain * theme_drain).max(0.01);
         let reduction = (1.0 - 0.45 / avg_off) * 100.0;
         egui::Area::new(egui::Id::unique("road_burn_preview"))
             .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(8.0, -112.0))
@@ -825,6 +886,15 @@ pub fn draw(
             st.speed = spd;
             st.last_speed = spd;
         }
+        if ui
+            .small_button("+1")
+            .on_hover_text("Increase the displayed speed by 1x (maximum 1000x); resumes if paused")
+            .clicked()
+        {
+            let next = speed_plus_one(spd);
+            st.speed = next;
+            st.last_speed = next;
+        }
         sep(ui);
         ui.label(
             RichText::new(colony.clock_string())
@@ -926,7 +996,9 @@ pub fn draw(
         sep(ui);
         ui.label("Play:");
         for mode in [PlayMode::Manual, PlayMode::SimOptimal, PlayMode::SimLearned] {
-            if toggle_btn(ui, st.play_mode == mode, mode.label()).clicked() {
+            let available = mode != PlayMode::SimLearned || st.learned_available;
+            let resp = toggle_btn_enabled(ui, st.play_mode == mode, mode.label(), available);
+            if resp.clicked() {
                 st.play_mode = mode;
                 // M20: Play Mode buttons double as 1-click autonomy presets.
                 match mode {
@@ -947,6 +1019,16 @@ pub fn draw(
                     st.follow_ai = true;
                 }
             }
+            let tip = if !available {
+                "Learned AI unavailable: no trained policy is loaded. Use Optimal or Manual."
+            } else {
+                match mode {
+                    PlayMode::Manual => "You place every building and tool directly. Auto toggles are off.",
+                    PlayMode::SimOptimal => "Optimal AI mines, hauls, researches and builds automatically.",
+                    PlayMode::SimLearned => "Use the loaded learned policy to automate the colony.",
+                }
+            };
+            resp.on_hover_text(tip).on_disabled_hover_text(tip);
         }
         // M20: modular autonomy toggles beside the Play modes (hidden for
         // Learned AI — its learned policy drives everything).
@@ -1045,6 +1127,8 @@ pub fn draw(
             ui.label("Build:");
             for kind in BUILD_ROW {
                 let active = st.tool == Tool::Build(kind);
+                let block_reason = crate::sim::actions::building_block_reason(colony, kind);
+                let blocked = block_reason.is_some();
                 let resp = if active {
                     ui.add(
                         egui::Button::new(
@@ -1055,7 +1139,7 @@ pub fn draw(
                         .fill(Color32::from_rgb(110, 195, 255)),
                     )
                 } else {
-                    ui.button(kind.name())
+                    ui.add_enabled(block_reason.is_none(), egui::Button::new(kind.name()))
                 };
                 if resp.clicked() {
                     st.tool = Tool::Build(kind);
@@ -1074,18 +1158,33 @@ pub fn draw(
                 } else {
                     cost_txt
                 };
-                resp.on_hover_text(format!(
+                let mut tip = format!(
                     "{} | {}\nCost: {}\nEffect: {}",
                     kind.name(),
                     kind.category(),
                     cost_txt,
                     kind.recipe_summary()
-                ));
+                );
+                if let Some(reason) = block_reason {
+                    tip.push('\n');
+                    tip.push_str(&reason);
+                }
+                if blocked && !active {
+                    resp.on_hover_text(tip.clone())
+                        .on_disabled_hover_text(tip);
+                } else {
+                    resp.on_hover_text(tip);
+                }
             }
             sep(ui);
             ui.label("Recruit:");
             for kind in [BotKind::Miner, BotKind::Hauler, BotKind::Researcher] {
-                let resp = ui.button(kind.name());
+                let block_reason = crate::sim::actions::recruit_block_reason(colony, kind);
+                let blocked = block_reason.is_some();
+                let resp = ui.add_enabled(
+                    block_reason.is_none(),
+                    egui::Button::new(kind.name()),
+                );
                 if resp.clicked() {
                     st.recruit_request = Some(kind);
                 }
@@ -1100,11 +1199,21 @@ pub fn draw(
                     BotKind::Hauler => "Hauls deposits to storage + refiners",
                     BotKind::Researcher => "Patrols + generates Science",
                 };
-                resp.on_hover_text(format!(
+                let mut tip = format!(
                     "{} | Cost: {}\nRole: {role}",
                     kind.name(),
                     cost_txt
-                ));
+                );
+                if let Some(reason) = block_reason {
+                    tip.push('\n');
+                    tip.push_str(&reason);
+                }
+                if blocked {
+                    resp.on_hover_text(tip.clone())
+                        .on_disabled_hover_text(tip);
+                } else {
+                    resp.on_hover_text(tip);
+                }
             }
             if let Some(reason) = &st.build_reason {
                 ui.label(RichText::new(reason).color(Color32::from_rgb(255, 120, 100)));
@@ -1367,7 +1476,7 @@ pub fn draw(
             }
             let milestones = crate::ai::strategy::OptimalAgent::colony_milestones(colony);
             // ---- M13 NEXT QUEST (gold header; visible in ALL modes) ----
-            let q = crate::ai::strategy::current_quest(colony);
+            let q = colony.current_quest();
             ui.label(
                 RichText::new(format!("QUEST [{}/{}]: {}", q.step, q.total, q.title))
                     .color(Color32::from_rgb(255, 190, 70))
@@ -1634,7 +1743,7 @@ pub fn draw(
                 .inner_margin(6.0)
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new("LMB drag turn globe / click inspect - RMB orbit - WASD glide - Wheel zoom - Tab overview - Esc close - H home - F1 cinema")
+                        RichText::new("LMB drag turn globe / click inspect - RMB orbit - WASD glide - Wheel zoom - Tab overview - Esc close - H home - F1 cinema - F2 map")
                             .color(Color32::from_rgb(150, 165, 185))
                             .size(11.0),
                     );
@@ -1904,12 +2013,20 @@ fn bot_inspector(ctx: &egui::Context, colony: &Colony, st: &mut HudState) -> boo
     let life_frac = (bot.age as f32 / bot.max_age.max(1) as f32).clamp(0.0, 1.0);
     // M15 P3: depleted bots read as STOPPED (awaiting charge/share);
     // awake low-energy harvesters with Chargers around read as SEEKING.
-    let chargers_exist = colony
-        .buildings
-        .iter()
-        .any(|b| b.kind == Building::ChargingStation);
+    let known_tile = colony.is_tile_discovered(bot.tile);
+    let chargers_exist = discovered_value(colony, bot.tile, || {
+        colony.buildings.iter().any(|b| {
+            b.kind == Building::ChargingStation && colony.is_tile_discovered(b.tile)
+        })
+    })
+    .unwrap_or(false);
     let ok_col = Color32::from_rgb(150, 235, 200);
-    let (status, status_col) = if bot.is_depleted() {
+    let (status, status_col) = if !known_tile {
+        (
+            "Unexplored — location contents hidden".to_string(),
+            Color32::from_rgb(170, 185, 205),
+        )
+    } else if bot.is_depleted() {
         (
             "Stopped (Low Battery - awaiting charge/share)".to_string(),
             Color32::from_rgb(255, 95, 60),
@@ -1927,18 +2044,26 @@ fn bot_inspector(ctx: &egui::Context, colony: &Colony, st: &mut HudState) -> boo
     } else if bot.mining_accum > 0.0 {
         let node = bot
             .target
-            .and_then(|t| colony.world.node_at(t))
+            .and_then(|t| discovered_value(colony, t, || colony.world.node_at(t)).flatten())
             .map(|n| n.kind.name())
             .unwrap_or("node");
         (format!("Mining {node}"), ok_col)
-    } else if colony.tunnels.contains_key(&bot.tile) {
+    } else if discovered_value(colony, bot.tile, || {
+        colony.tunnels.contains_key(&bot.tile)
+    })
+    .unwrap_or(false)
+    {
         // M17 P2: bot is boring through a mountain tunnel right now.
         ("In Tunnel".to_string(), Color32::from_rgb(130, 200, 255))
-    } else if colony.blueprints.iter().any(|bp| bp.tile == bot.tile)
-        || colony
-            .blueprints
-            .iter()
-            .any(|bp| crate::sim::pathfinding::heuristic(bp.tile, bot.tile) <= 1)
+    } else if colony.blueprints.iter().any(|bp| {
+        colony.is_tile_discovered(bp.tile) && bp.tile == bot.tile
+    }) || colony
+        .blueprints
+        .iter()
+        .any(|bp| {
+            colony.is_tile_discovered(bp.tile)
+                && crate::sim::pathfinding::heuristic(bp.tile, bot.tile) <= 1
+        })
     {
         // M17 P2: bot is on / next to a queued blueprint it is constructing.
         ("Building blueprint".to_string(), Color32::from_rgb(255, 190, 90))
@@ -2211,6 +2336,21 @@ fn building_inspector(ctx: &egui::Context, colony: &Colony, st: &mut HudState) {
                 .inner_margin(8.0)
                 .show(ui, |ui| {
                     ui.set_width(225.0);
+                    if !colony.is_tile_discovered(sel) {
+                        ui.label(format!(
+                            "Tile {} ({},{})",
+                            sel.face.name(),
+                            sel.u,
+                            sel.v
+                        ));
+                        ui.label("Unexplored — terrain and resources hidden");
+                        if ui.button("[X]").clicked() {
+                            st.selected_building = None;
+                            st.selected_tile = None;
+                            st.selected_bot = None;
+                        }
+                        return;
+                    }
                     match placed {
                         Some(p) => {
                             let kind = p.kind;
@@ -2889,10 +3029,21 @@ fn bot_roster_card(ctx: &egui::Context, colony: &Colony, st: &mut HudState, civ_
 /// theme) + breeding readiness (energy / age / gathered / cooldown).
 fn overview_metabolism_tab(ui: &mut egui::Ui, colony: &Colony, _st: &mut HudState) {
     use crate::sim::bot::{MAX_ENERGY, REPRO_ENERGY, REPRO_MIN_AGE, REPRO_MIN_GATHERED};
-    let roads = crate::sim::buildings::road_tiles(&colony.buildings);
-    let ramps = colony.ramp_tiles();
+    let roads: std::collections::HashSet<TileCoord> = colony
+        .buildings
+        .iter()
+        .filter(|b| b.kind == Building::Road && colony.is_tile_discovered(b.tile))
+        .map(|b| b.tile)
+        .collect();
+    let ramps: std::collections::HashSet<TileCoord> = colony
+        .buildings
+        .iter()
+        .filter(|b| b.kind == Building::Ramp && colony.is_tile_discovered(b.tile))
+        .map(|b| b.tile)
+        .collect();
     let on_paved = |t: TileCoord| {
-        roads.contains(&t) || ramps.contains(&t) || colony.tunnels.contains_key(&t)
+        colony.is_tile_discovered(t)
+            && (roads.contains(&t) || ramps.contains(&t) || colony.tunnels.contains_key(&t))
     };
     let era_drain = colony.era.offroad_drain_mult();
     let theme_drain = colony.world.theme.offroad_drain_mult();
@@ -2925,8 +3076,26 @@ fn overview_metabolism_tab(ui: &mut egui::Ui, colony: &Colony, _st: &mut HudStat
         })
         .count();
     let depleted = bots.iter().filter(|b| b.is_depleted()).count();
-    let on_road = bots.iter().filter(|b| on_paved(b.tile)).count();
+    let on_road = bots
+        .iter()
+        .filter(|b| colony.is_tile_discovered(b.tile) && on_paved(b.tile))
+        .count();
+    let unexplored = bots
+        .iter()
+        .filter(|b| !colony.is_tile_discovered(b.tile))
+        .count();
+    let off_road = n.saturating_sub(on_road + unexplored);
     let paved_tiles = roads.len() + ramps.len();
+    let known_city_hubs = colony
+        .city_hubs()
+        .into_iter()
+        .filter(|tile| colony.is_tile_discovered(*tile))
+        .count();
+    let known_bot_cap = (crate::sim::actions::BOT_CAP
+        + known_city_hubs
+            .saturating_sub(1)
+            .saturating_mul(crate::sim::BOT_CAP_PER_CITY))
+    .min(crate::sim::MAX_BOT_CAP);
 
     ui.label(
         RichText::new("COLONY METABOLISM")
@@ -2938,7 +3107,7 @@ fn overview_metabolism_tab(ui: &mut egui::Ui, colony: &Colony, _st: &mut HudStat
         RichText::new(format!(
             "Bots {}/{}  |  AvgE {:.0}  min {:.0}  max {:.0}  (cap {:.0})  |  Eligible-to-breed {}  |  Depleted {}",
             n,
-            colony.bot_cap(),
+            known_bot_cap,
             sum_e,
             min_e,
             max_e,
@@ -2951,10 +3120,11 @@ fn overview_metabolism_tab(ui: &mut egui::Ui, colony: &Colony, _st: &mut HudStat
     );
     ui.label(
         RichText::new(format!(
-            "Roads: {} paved tiles  |  {} bots on-road (burn x0.45)  |  {} off-road",
+            "Roads: {} paved tiles  |  {} bots on-road (burn x0.45)  |  {} off-road  |  {} unexplored",
             paved_tiles,
             on_road,
-            n.saturating_sub(on_road),
+            off_road,
+            unexplored,
         ))
         .color(Color32::from_rgb(205, 215, 230))
         .size(11.0),
@@ -3011,8 +3181,13 @@ fn overview_metabolism_tab(ui: &mut egui::Ui, colony: &Colony, _st: &mut HudStat
         .show(ui, |ui| {
             for idx in order {
                 let b = &bots[idx];
-                let on = on_paved(b.tile);
-                let burn = b.metabolic_burn_on(&colony.world, on, era_drain) * burn_mult;
+                let known_tile = colony.is_tile_discovered(b.tile);
+                let on = known_tile && on_paved(b.tile);
+                let burn = if known_tile {
+                    b.metabolic_burn_on(&colony.world, on, era_drain) * burn_mult
+                } else {
+                    0.0
+                };
                 let eng_pct = ((b.energy / b.max_energy.max(1.0)) * 100.0).round() as u32;
                 let eng_col = if b.is_depleted() {
                     Color32::from_rgb(255, 110, 60)
@@ -3025,7 +3200,12 @@ fn overview_metabolism_tab(ui: &mut egui::Ui, colony: &Colony, _st: &mut HudStat
                 } else {
                     Color32::from_rgb(255, 105, 95)
                 };
-                let (burn_col, burn_txt) = if on {
+                let (burn_col, burn_txt) = if !known_tile {
+                    (
+                        Color32::from_rgb(170, 185, 205),
+                        "  -- Unexplored".to_string(),
+                    )
+                } else if on {
                     (
                         Color32::from_rgb(80, 235, 255),
                         format!("{burn:>5.2} ROAD"),
@@ -3596,7 +3776,7 @@ fn overview_resources_tab(ui: &mut egui::Ui, colony: &Colony) {
             .strong()
             .color(Color32::from_rgb(190, 205, 225)),
     );
-    let count_kind = |k: Block| colony.world.nodes.iter().filter(|n| n.kind == k).count();
+    let count_kind = |k: Block| colony.known_nodes().filter(|n| n.kind == k).count();
     let count_b = |k: Building| colony.buildings.iter().filter(|b| b.kind == k).count();
     let tool = colony.tools.effective();
     let rows: [(Resource, Resource, u8, Block, Building, Building, &str); 4] = [
@@ -4094,6 +4274,46 @@ fn overview_bots_evo_tab(ui: &mut egui::Ui, colony: &Colony, st: &mut HudState) 
     });
 }
 
+#[derive(Default)]
+struct TerrainCensus {
+    ocean: u64,
+    beach: u64,
+    grass: u64,
+    rock: u64,
+    snow: u64,
+}
+
+/// Terrain bands for the player-facing overview. Unknown tiles are skipped
+/// before reading their height so hidden topography cannot affect the counts.
+fn discovered_terrain_census(colony: &Colony) -> TerrainCensus {
+    let mut census = TerrainCensus::default();
+    for face in crate::voxel::Face::ALL {
+        for v in 0..crate::voxel::FACE_N {
+            for u in 0..crate::voxel::FACE_N {
+                let tile = TileCoord::new(face, u, v);
+                if colony.discovered.get(tile.index()).copied().unwrap_or(0)
+                    < crate::sim::DISCOVERED_KNOWN_THRESHOLD
+                {
+                    continue;
+                }
+                let h = colony.world.height(tile);
+                if h < SEA_LEVEL {
+                    census.ocean += 1;
+                } else if h == SEA_LEVEL {
+                    census.beach += 1;
+                } else if h <= 9 {
+                    census.grass += 1;
+                } else if h <= 11 {
+                    census.rock += 1;
+                } else {
+                    census.snow += 1;
+                }
+            }
+        }
+    }
+    census
+}
+
 /// `Cities & World` tab: 360° voxel planet summary (seed, surface census,
 /// terrain breakdown, paved roads, mined voxels) + per-city radius-14
 /// stats with [Fly To] buttons.
@@ -4123,30 +4343,13 @@ fn overview_cities_world_tab(ui: &mut egui::Ui, colony: &Colony, st: &mut HudSta
         .size(10.5),
     );
     // Live terrain breakdown (same census bands as the playtest).
-    let mut ocean = 0u64;
-    let mut beach = 0u64;
-    let mut grass = 0u64;
-    let mut rock = 0u64;
-    let mut snow = 0u64;
-    for face in crate::voxel::Face::ALL {
-        for v in 0..crate::voxel::FACE_N {
-            for u in 0..crate::voxel::FACE_N {
-                let t = TileCoord::new(face, u, v);
-                let h = colony.world.height(t);
-                if h < SEA_LEVEL {
-                    ocean += 1;
-                } else if h == SEA_LEVEL {
-                    beach += 1;
-                } else if h <= 9 {
-                    grass += 1;
-                } else if h <= 11 {
-                    rock += 1;
-                } else {
-                    snow += 1;
-                }
-            }
-        }
-    }
+    let TerrainCensus {
+        ocean,
+        beach,
+        grass,
+        rock,
+        snow,
+    } = discovered_terrain_census(colony);
     ui.label(
         RichText::new(format!(
             "Terrain: Ocean {ocean} | Beach {beach} | Grass {grass} | Rock {rock} | Snow {snow}"
@@ -4499,12 +4702,22 @@ fn globe_minimap_card(
     cam_focus_dir: glam::Vec3,
     civ_rect: egui::Rect,
 ) {
-    let map_w = 224.0;
-    let map_h = 112.0;
     let screen_rect = ctx.viewport_rect();
+    let map_w = if st.minimap_fullscreen {
+        (screen_rect.width() * 0.82).clamp(160.0, 1100.0)
+    } else {
+        224.0
+    };
+    let map_h = map_w * 0.5;
     let dock_top = screen_rect.bottom() - 74.0;
     // M19 Pass B: +24px for the compact overlay toggle row below the map.
-    let card_h = if st.minimap_open { 190.0 } else { 36.0 };
+    let card_h = if st.minimap_fullscreen {
+        map_h + 78.0
+    } else if st.minimap_open {
+        190.0
+    } else {
+        36.0
+    };
     // Bottom-right corner when CIV SCORE clears it (1080p/1440p+); on compact
     // 720p windows where CIV SCORE reaches the bottom dock, shift neatly left
     // of CIV SCORE so there is ZERO overlap at any resolution!
@@ -4513,8 +4726,13 @@ fn globe_minimap_card(
     } else {
         -(civ_rect.width() + 16.0)
     };
+    let (anchor, offset) = if st.minimap_fullscreen {
+        (egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+    } else {
+        (egui::Align2::RIGHT_BOTTOM, egui::vec2(anchor_x, -76.0))
+    };
     egui::Area::new(egui::Id::unique("globe_minimap_card"))
-        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(anchor_x, -76.0))
+        .anchor(anchor, offset)
         .order(egui::Order::Foreground)
         .fade_in(false)
         .show(ctx, |ui| {
@@ -4547,7 +4765,12 @@ fn globe_minimap_card(
                     ui.with_layout(egui::Layout::right_to_left(Align::RIGHT), |ui| {
                         let lbl = if st.minimap_open { "[-]" } else { "[+]" };
                         if ui.small_button(lbl).clicked() {
-                            st.minimap_open = !st.minimap_open;
+                            if st.minimap_fullscreen {
+                                st.minimap_fullscreen = false;
+                                st.minimap_open = true;
+                            } else {
+                                st.minimap_open = !st.minimap_open;
+                            }
                         }
                     });
                 });
@@ -4594,12 +4817,9 @@ fn globe_minimap_card(
                 if st.map_show_ores {
                     // IronOre: copper-orange 2.4px dots; AetherCore: vivid
                     // glowing cyan 3px dots.
-                    for n in colony
-                        .world
-                        .nodes
-                        .iter()
-                        .filter(|n| matches!(n.kind, Block::IronOre | Block::AetherCore))
-                    {
+                    for n in colony.known_nodes().filter(|n| {
+                        matches!(n.kind, Block::IronOre | Block::AetherCore)
+                    }) {
                         let p = to_pos(tile_normal(n.tile));
                         let (col, r) = if n.kind == Block::AetherCore {
                             (Color32::from_rgb(80, 240, 255), 1.5f32)
@@ -4612,7 +4832,7 @@ fn globe_minimap_card(
                 if st.map_show_forests {
                     // Forest (Wood) nodes: crisp bright-green 2px dots.
                     let forest_col = Color32::from_rgb(75, 225, 95);
-                    for n in colony.world.nodes.iter().filter(|n| n.kind == Block::Wood) {
+                    for n in colony.known_nodes().filter(|n| n.kind == Block::Wood) {
                         painter.rect_filled(
                             egui::Rect::from_center_size(to_pos(tile_normal(n.tile)), Vec2::splat(2.0)),
                             0.0,
@@ -4901,7 +5121,8 @@ impl Default for HudState {
             prev_tick: 0,
             tick_rate: 4.0,
             home_request: false,
-            play_mode: PlayMode::Manual,
+            play_mode: PlayMode::SimOptimal,
+            learned_available: false,
             score_hist: score::ScoreHistory::default(),
             follow_ai: true,
             feed: Vec::new(),
@@ -4915,6 +5136,7 @@ impl Default for HudState {
             roster_sort: BotSort::Score,
             insights_cache: InsightsCache::default(),
             minimap_open: true,
+            minimap_fullscreen: false,
             minimap_dir_request: None,
             minimap_cache: MinimapCache::default(),
             map_show_bots: true,
@@ -4934,9 +5156,9 @@ impl Default for HudState {
             cinema_mode: false,
             highway_start: None,
             highway_preview: Vec::new(),
-            auto_build: false,
-            auto_roads: false,
-            auto_recruit: false,
+            auto_build: true,
+            auto_roads: true,
+            auto_recruit: true,
         }
     }
 }
@@ -4944,6 +5166,24 @@ impl Default for HudState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hud_state_defaults_to_optimal_mode() {
+        let st = HudState::default();
+        assert_eq!(st.play_mode, PlayMode::SimOptimal);
+        assert!(st.auto_build);
+        assert!(st.auto_roads);
+        assert!(st.auto_recruit);
+        assert!(st.follow_ai);
+    }
+
+    #[test]
+    fn speed_plus_one_steps_by_one_and_caps() {
+        assert_eq!(speed_plus_one(0), 1);
+        assert_eq!(speed_plus_one(1), 2);
+        assert_eq!(speed_plus_one(999), 1000);
+        assert_eq!(speed_plus_one(1000), 1000);
+    }
 
     /// M16 P2: HudState::default() initializes the overview state cleanly
     /// (dialog closed, Buildings tab, Locate cycle at 0, roster open).
@@ -4995,6 +5235,44 @@ mod tests {
         assert!(!st.victory_modal_open);
         assert!(!st.victory_modal_shown);
         assert!(!st.deploy_new_planet_request);
+    }
+
+    #[test]
+    fn build_check_does_not_reveal_undiscovered_tiles() {
+        let mut colony = Colony::new(11);
+        let hidden = TileCoord::new(crate::voxel::Face::NegY, 0, 0);
+        colony.discovered.fill(0);
+        assert_eq!(
+            build_check(&colony, Building::Road, hidden).as_deref(),
+            Some("Unexplored")
+        );
+    }
+
+    #[test]
+    fn minimap_unknown_tiles_are_fixed_mist_and_ignore_hidden_terrain() {
+        let mut colony = Colony::new(11);
+        let tile = TileCoord::new(crate::voxel::Face::NegY, 0, 0);
+        let known_height = SEA_LEVEL + 3;
+        colony.world.set_height(tile, known_height);
+        colony.world.overlay.insert(tile, Block::Grass);
+        colony.discovered.fill(255);
+        let known_color = minimap_tile_color(&colony, tile);
+        assert_ne!(known_color, [25, 38, 58]);
+
+        colony.discovered.fill(0);
+        let hidden_color = minimap_tile_color(&colony, tile);
+        assert_eq!(hidden_color, [25, 38, 58]);
+
+        colony.world.set_height(tile, SEA_LEVEL - 1);
+        colony.world.overlay.insert(tile, Block::AetherCore);
+        assert_eq!(minimap_tile_color(&colony, tile), hidden_color);
+        colony.discovered[tile.index()] = crate::sim::DISCOVERED_KNOWN_THRESHOLD - 1;
+        assert_eq!(minimap_tile_color(&colony, tile), hidden_color);
+
+        colony.world.set_height(tile, known_height);
+        colony.world.overlay.insert(tile, Block::Grass);
+        colony.discovered[tile.index()] = crate::sim::DISCOVERED_KNOWN_THRESHOLD;
+        assert_eq!(minimap_tile_color(&colony, tile), known_color);
     }
 
     #[test]
@@ -5055,6 +5333,29 @@ mod tests {
         assert_eq!(refreshed_archetype, archetype0);
     }
 
+    #[test]
+    fn insights_cache_rescans_when_discovery_changes() {
+        let mut c = Colony::new(11);
+        let mut st = HudState::default();
+        st.insights_cache.ensure(&c, true);
+        let before = st.insights_cache.stats.expect("initial terrain scan");
+        let hidden = crate::voxel::Face::ALL.iter().find_map(|&face| {
+            (0..crate::voxel::FACE_N).find_map(|u| {
+                (0..crate::voxel::FACE_N)
+                    .map(|v| TileCoord::new(face, u, v))
+                    .find(|tile| !c.is_tile_discovered(*tile))
+            })
+        });
+        let tile = hidden.expect("boot colony must have undiscovered terrain");
+        c.world.overlay.insert(tile, Block::Obsidian);
+        c.discovered[tile.index()] = crate::sim::DISCOVERED_KNOWN_THRESHOLD;
+        c.fog_epoch = c.fog_epoch.wrapping_add(1);
+
+        st.insights_cache.ensure(&c, true);
+        let after = st.insights_cache.stats.expect("discovery terrain scan");
+        assert!(after.total_tiles > before.total_tiles);
+    }
+
     /// M16 P2: all_quests returns all 10 quests in order (steps 1..=10,
     /// total 10 each); the boot colony has completed none of them yet.
     #[test]
@@ -5074,5 +5375,210 @@ mod tests {
             quests[9].title,
             "Assemble & Launch the Colony Starship"
         );
+    }
+
+    fn collect_inspector_text(shape: &egui::Shape, text: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(label) => text.push(label.galley.text().to_owned()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_inspector_text(shape, text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn inspector_text(colony: &Colony, st: &mut HudState) -> String {
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                [800.0, 600.0].into(),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input(), |ui| {
+            building_inspector(ui.ctx(), colony, st);
+        });
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(input(), |ui| {
+            building_inspector(ui.ctx(), colony, st);
+        });
+        out.textures_delta.clear();
+        let mut text = Vec::new();
+        for shape in &out.shapes {
+            collect_inspector_text(&shape.shape, &mut text);
+        }
+        text.join("\n")
+    }
+
+    #[test]
+    fn inspector_conceals_undiscovered_terrain_and_resources() {
+        let mut colony = Colony::new(11);
+        let tile = TileCoord::new(crate::voxel::Face::NegY, 0, 0);
+        colony.discovered.fill(255);
+        colony
+            .world
+            .add_node(crate::voxel::SurfaceNode {
+                tile,
+                kind: Block::AetherCore,
+            });
+        let mut st = HudState::default();
+        st.selected_tile = Some(tile);
+        let known = inspector_text(&colony, &mut st);
+        assert!(known.contains("AetherCore"), "known inspector: {known}");
+
+        colony.discovered[tile.index()] = 0;
+        let hidden = inspector_text(&colony, &mut st);
+        assert!(hidden.contains("Unexplored"), "hidden inspector: {hidden}");
+        assert!(!hidden.contains("AetherCore"), "hidden inspector: {hidden}");
+        assert!(!hidden.contains("Surface:"), "hidden inspector: {hidden}");
+        assert!(!hidden.contains("Height"), "hidden inspector: {hidden}");
+    }
+
+    #[test]
+    fn terrain_census_ignores_undiscovered_heights() {
+        let mut colony = Colony::new(12);
+        let known = TileCoord::new(crate::voxel::Face::PosY, 1, 1);
+        let hidden = TileCoord::new(crate::voxel::Face::PosY, 2, 2);
+        colony.discovered.fill(0);
+        colony.discovered[known.index()] = 255;
+        colony.world.heights[known.index()] = SEA_LEVEL + 20;
+        colony.world.heights[hidden.index()] = SEA_LEVEL + 30;
+
+        let census = discovered_terrain_census(&colony);
+        assert_eq!(census.snow, 1);
+        assert_eq!(census.ocean, 0);
+    }
+
+    #[test]
+    fn highway_preview_drain_uses_only_discovered_tiles() {
+        let mut colony = Colony::new(13);
+        let known = TileCoord::new(crate::voxel::Face::NegY, 3, 3);
+        let hidden = TileCoord::new(crate::voxel::Face::NegY, 4, 4);
+        colony.discovered.fill(0);
+        colony.discovered[known.index()] = 255;
+        colony.world.overlay.insert(known, Block::Grass);
+        colony.world.overlay.insert(hidden, Block::Obsidian);
+        let preview = vec![
+            (known, BlueprintKind::Ramp),
+            (hidden, BlueprintKind::Ramp),
+        ];
+
+        assert_eq!(
+            discovered_preview_drain(&colony, &preview),
+            Some(Block::Grass.energy_drain_mult())
+        );
+        colony.discovered[known.index()] = 0;
+        assert_eq!(discovered_preview_drain(&colony, &preview), None);
+    }
+
+    #[test]
+    fn bot_inspector_does_not_reveal_hidden_infrastructure() {
+        let mut colony = Colony::new(15);
+        let hidden = TileCoord::new(crate::voxel::Face::PosY, 5, 5);
+        colony.discovered.fill(0);
+        let id = colony.bots[0].id;
+        {
+            let bot = colony.bots.iter_mut().find(|b| b.id == id).unwrap();
+            bot.tile = hidden;
+            bot.prev_tile = hidden;
+            bot.path.clear();
+            bot.target = None;
+            bot.carrying = None;
+            bot.mining_accum = 0.0;
+        }
+        colony.tunnels.insert(hidden, 5);
+        let mut st = HudState::default();
+        st.selected_bot = Some(id);
+
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                [800.0, 600.0].into(),
+            )),
+            ..Default::default()
+        };
+        let mut first = ctx.run_ui(input(), |ui| {
+            bot_inspector(ui.ctx(), &colony, &mut st);
+        });
+        first.textures_delta.clear();
+        let out = ctx.run_ui(input(), |ui| {
+            bot_inspector(ui.ctx(), &colony, &mut st);
+        });
+        let mut text = Vec::new();
+        for shape in &out.shapes {
+            collect_inspector_text(&shape.shape, &mut text);
+        }
+        let rendered = text.join("\n");
+        assert!(
+            !rendered.contains("In Tunnel"),
+            "hidden tunnel leaked into bot inspector: {rendered}"
+        );
+        assert!(
+            rendered.contains("Unexplored"),
+            "hidden bot location should be marked unexplored: {rendered}"
+        );
+    }
+
+    #[test]
+    fn metabolism_tab_conceals_hidden_bot_terrain_and_infrastructure() {
+        let mut colony = Colony::new(15);
+        let hidden_tunnel = TileCoord::new(crate::voxel::Face::PosY, 5, 5);
+        let hidden_surface = TileCoord::new(crate::voxel::Face::NegY, 6, 6);
+        colony.discovered.fill(0);
+        colony.tunnels.insert(hidden_tunnel, 5);
+        colony.world.overlay.insert(hidden_surface, Block::Obsidian);
+        for (bot, tile) in colony.bots.iter_mut().zip([hidden_tunnel, hidden_surface]) {
+            bot.tile = tile;
+            bot.prev_tile = tile;
+            bot.path.clear();
+        }
+        let mut st = HudState::default();
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                [800.0, 600.0].into(),
+            )),
+            ..Default::default()
+        };
+        let mut first = ctx.run_ui(input(), |ui| {
+            overview_metabolism_tab(ui, &colony, &mut st);
+        });
+        first.textures_delta.clear();
+        let out = ctx.run_ui(input(), |ui| {
+            overview_metabolism_tab(ui, &colony, &mut st);
+        });
+        let mut text = Vec::new();
+        for shape in &out.shapes {
+            collect_inspector_text(&shape.shape, &mut text);
+        }
+        let rendered = text.join("\n");
+        assert!(
+            !rendered.contains("Obsidian"),
+            "hidden surface material leaked into metabolism: {rendered}"
+        );
+        assert!(
+            !rendered.contains("ROAD"),
+            "hidden tunnel/road status leaked into metabolism: {rendered}"
+        );
+        assert!(
+            rendered.contains("Unexplored"),
+            "hidden bot burn should be marked unexplored: {rendered}"
+        );
+    }
+
+    #[test]
+    fn undiscovered_bot_reads_are_not_evaluated() {
+        let mut colony = Colony::new(14);
+        let hidden = TileCoord::new(crate::voxel::Face::PosY, 5, 5);
+        colony.discovered.fill(0);
+        let value = discovered_value(&colony, hidden, || {
+            panic!("hidden terrain read was evaluated")
+        });
+        assert_eq!(value, None);
     }
 }

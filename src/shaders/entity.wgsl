@@ -119,10 +119,12 @@ fn sample_fog_vis(wpos: vec3<f32>) -> f32 {
     let pi = 3.14159265358979323846;
     let au = (atan(dot(d, u_axis) * inv) / (pi * 0.25) + 1.0) * 32.0;
     let av = (atan(dot(d, v_axis) * inv) / (pi * 0.25) + 1.0) * 32.0;
-    let local_u = clamp(au / 64.0, 0.5 / 64.0, 63.5 / 64.0);
-    let local_v = clamp(av / 64.0, 0.5 / 64.0, 63.5 / 64.0);
-    let uv = vec2<f32>((face * 64.0 + local_u * 64.0) / 384.0, local_v);
-    return textureSample(fog_atlas, fog_sampler, uv).r;
+    // Use the same discrete atlas lookup as terrain, so interpolation cannot
+    // reveal an unknown entity next to a surveyed tile.
+    let face_i = i32(face);
+    let tile_u = clamp(i32(floor(au)), 0, 63);
+    let tile_v = clamp(i32(floor(av)), 0, 63);
+    return textureLoad(fog_atlas, vec2<i32>(face_i * 64 + tile_u, tile_v), 0).r;
 }
 
 fn apply_mist(col: vec3<f32>, wpos: vec3<f32>, vis: f32, local_night: f32, twilight: f32) -> vec3<f32> {
@@ -147,6 +149,9 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     let sun = normalize(g.sun_dir.xyz);
     let ndl = max(dot(n, sun), 0.0);
     let fog_vis = sample_fog_vis(i.wpos);
+    if (fog_vis < 128.0 / 255.0) {
+        discard;
+    }
     var local_night = g.params.y;
     var twilight = 0.0;
     if (g.era_tint.w > 0.5) {

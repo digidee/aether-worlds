@@ -13,8 +13,7 @@ pub struct ScenePipelines {
     pub water: wgpu::RenderPipeline,
     pub shadow: wgpu::RenderPipeline,
     pub entity: wgpu::RenderPipeline,
-    /// uniform@0 only (shadow pass shader uses `g`).
-    pub global_bg: wgpu::BindGroup,
+    /// uniform@0 + fog discovery atlas@1 + sampler@2 for the shadow pass.
     /// uniform@0 + shadow texture@1 (voxel/water FS).
     pub scene_bg: wgpu::BindGroup,
     /// uniform@0 + inst storage@1 (entity pipeline, per-frame BG built by caller).
@@ -30,6 +29,13 @@ pub struct ScenePipelines {
     pub clouds: wgpu::RenderPipeline,
     pub cloud_bg: wgpu::BindGroup,
     pub cloud_uniform_buf: wgpu::Buffer,
+    // Opaque fog backing sphere, drawn before terrain. It has its own uniform
+    // buffer/bind group so later halo/cloud writes cannot alter this draw.
+    pub fog_shell: wgpu::RenderPipeline,
+    pub fog_shell_bg: wgpu::BindGroup,
+    pub fog_shell_uniform_buf: wgpu::Buffer,
+    /// uniform@0 + discovery atlas@1 + sampler@2 for the shadow pass.
+    pub shadow_bg: wgpu::BindGroup,
 }
 
 fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
@@ -107,9 +113,9 @@ pub fn create(
         count: None,
     };
 
-    let global_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("global-bgl"),
-        entries: &[uniform_entry(0)],
+    let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("shadow-fog-bgl"),
+        entries: &[uniform_entry(0), fog_texture_entry(1), fog_sampler_entry(2)],
     });
     let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("scene-bgl"),
@@ -148,14 +154,6 @@ pub fn create(
         ],
     });
 
-    let global_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("global-bg"),
-        layout: &global_bgl,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: uniform_buf.as_entire_binding(),
-        }],
-    });
     let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("scene-bg"),
         layout: &scene_bgl,
@@ -253,7 +251,25 @@ pub fn create(
     // Voxel + entity passes alpha-fade (params.x = voxel_fade).
     let voxel = pipeline_base(&voxel_src, &[Some(&scene_bgl)], alpha_blend, true);
     let water = pipeline_base(&voxel_src, &[Some(&scene_bgl)], alpha_blend, true);
-    let shadow = pipeline_base(&shadow_src, &[Some(&global_bgl)], None, false);
+    let shadow = pipeline_base(&shadow_src, &[Some(&shadow_bgl)], None, false);
+    let shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("shadow-fog-bg"),
+        layout: &shadow_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(fog_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(fog_sampler),
+            },
+        ],
+    });
     let entity = pipeline_base(&entity_src, &[Some(&inst_bgl)], alpha_blend, true);
 
     // ---- Milestone 2: water surface uniform buffer (params.w = 1) ----
@@ -447,12 +463,70 @@ pub fn create(
         device.create_render_pipeline(&desc)
     };
 
+    let fog_src = device.create_shader_module(wgpu::include_wgsl!("../shaders/fog.wgsl"));
+    let fog_shell = {
+        let desc = wgpu::RenderPipelineDescriptor {
+            label: Some("fog-backing-shell"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("fog-shell-layout"),
+                bind_group_layouts: &[Some(&cloud_bgl)],
+                immediate_size: 0,
+            })),
+            vertex: wgpu::VertexState {
+                module: &fog_src,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(globe_vertex_layout.clone())],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_fmt,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &fog_src,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        };
+        device.create_render_pipeline(&desc)
+    };
+    let fog_shell_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("fog-shell-uniforms"),
+        size: std::mem::size_of::<crate::render::HaloUniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let fog_shell_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("fog-shell-bg"),
+        layout: &cloud_bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: fog_shell_uniform_buf.as_entire_binding(),
+        }],
+    });
+
     ScenePipelines {
         voxel,
         water,
         shadow,
         entity,
-        global_bg,
         scene_bg,
         inst_bgl,
         water_uniform_buf,
@@ -463,5 +537,9 @@ pub fn create(
         clouds,
         cloud_bg,
         cloud_uniform_buf,
+        fog_shell,
+        fog_shell_bg,
+        fog_shell_uniform_buf,
+        shadow_bg,
     }
 }

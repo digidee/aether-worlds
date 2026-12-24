@@ -1149,6 +1149,7 @@ impl App {
             ..Default::default()
         };
         renderer.egui_ctx.begin_pass(raw);
+        self.hud.learned_available = self.learned.is_some();
         render::hud::draw(
             &renderer.egui_ctx,
             &self.colony,
@@ -1248,16 +1249,24 @@ impl ApplicationHandler for App {
             } => {
                 let pressed = key.state == ElementState::Pressed;
                 if key.physical_key == PhysicalKey::Code(KeyCode::Escape) && pressed {
-                    // M16 P2 Esc chain: close the overlay dialogs first,
-                    // then clear selection + reset the tool; quits only
-                    // when fully idle. M20: an unpin-pending highway start
-                    // cancels first.
-                    if self.hud.highway_start.is_some() {
-                        self.hud.highway_start = None;
-                        self.hud.build_reason = None;
-                    } else if self.hud.overview_open || self.hud.evo_graph_open {
+                    // M16 P2 Esc chain: close cinema/map/overlay dialogs first,
+                    // then cancel a highway start, clear selection + reset the
+                    // tool; quits only when fully idle.
+                    if self.hud.cinema_mode {
+                        self.hud.cinema_mode = false;
+                    } else if self.hud.minimap_fullscreen {
+                        self.hud.minimap_fullscreen = false;
+                        self.hud.minimap_open = true;
+                    } else if self.hud.overview_open
+                        || self.hud.evo_graph_open
+                        || self.hud.victory_modal_open
+                    {
                         self.hud.overview_open = false;
                         self.hud.evo_graph_open = false;
+                        self.hud.victory_modal_open = false;
+                    } else if self.hud.highway_start.is_some() {
+                        self.hud.highway_start = None;
+                        self.hud.build_reason = None;
                     } else if self.hud.selected_building.is_some()
                         || self.hud.selected_tile.is_some()
                         || self.hud.selected_bot.is_some()
@@ -1321,6 +1330,15 @@ impl ApplicationHandler for App {
                         // M22 Pass B: F1 cinema / photo mode (hide ALL HUD).
                         PhysicalKey::Code(KeyCode::F1) => {
                             self.hud.cinema_mode = !self.hud.cinema_mode;
+                            if self.hud.cinema_mode {
+                                self.hud.minimap_fullscreen = false;
+                            }
+                        }
+                        // F2 full-screen globe map; Esc or the [-] button returns.
+                        PhysicalKey::Code(KeyCode::F2) => {
+                            self.hud.minimap_fullscreen = !self.hud.minimap_fullscreen;
+                            self.hud.minimap_open = true;
+                            self.hud.cinema_mode = false;
                         }
                         _ => {}
                     }

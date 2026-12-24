@@ -18,7 +18,88 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
-use crate::voxel::{SEA_LEVEL, TileCoord, World, step_tile};
+use crate::voxel::block::Block;
+use crate::voxel::{Face, SEA_LEVEL, TileCoord, World, FACE_N, step_tile};
+
+/// Read-only surface data used by planning. `World` implements this physical
+/// view; `KnowledgeWorld` implements the discovery-filtered view.
+pub trait Surface {
+    fn height(&self, t: TileCoord) -> u8;
+    fn surface_block(&self, t: TileCoord) -> Block;
+    fn is_water(&self, t: TileCoord) -> bool {
+        self.height(t) < SEA_LEVEL
+    }
+}
+
+impl Surface for World {
+    fn height(&self, t: TileCoord) -> u8 {
+        World::height(self, t)
+    }
+    fn surface_block(&self, t: TileCoord) -> Block {
+        World::surface_block(self, t)
+    }
+    fn is_water(&self, t: TileCoord) -> bool {
+        World::is_water(self, t)
+    }
+}
+
+/// A planning snapshot containing data only for discovered tiles. Unknown
+/// tiles are deliberately represented as ocean and have no infrastructure.
+#[derive(Clone, Debug)]
+pub struct KnowledgeWorld {
+    heights: Vec<u8>,
+    surfaces: Vec<Block>,
+    known: Vec<bool>,
+}
+
+impl KnowledgeWorld {
+    pub fn new(world: &World, discovered: &[u8]) -> Self {
+        let mut heights = vec![0; world.heights.len()];
+        let mut surfaces = vec![Block::Water; world.heights.len()];
+        let mut known = vec![false; world.heights.len()];
+        for face in Face::ALL {
+            for u in 0..FACE_N {
+                for v in 0..FACE_N {
+                    let t = TileCoord::new(face, u, v);
+                    let idx = t.index();
+                    if discovered.get(idx).copied().unwrap_or(0)
+                        >= crate::sim::DISCOVERED_KNOWN_THRESHOLD
+                    {
+                        heights[idx] = world.height(t);
+                        surfaces[idx] = world.surface_block(t);
+                        known[idx] = true;
+                    }
+                }
+            }
+        }
+        Self {
+            heights,
+            surfaces,
+            known,
+        }
+    }
+
+    pub fn is_known(&self, t: TileCoord) -> bool {
+        self.known.get(t.index()).copied().unwrap_or(false)
+    }
+}
+
+impl Surface for KnowledgeWorld {
+    fn height(&self, t: TileCoord) -> u8 {
+        self.heights.get(t.index()).copied().unwrap_or(0)
+    }
+    fn surface_block(&self, t: TileCoord) -> Block {
+        self.surfaces.get(t.index()).copied().unwrap_or(Block::Water)
+    }
+}
+
+/// Infrastructure navigation, with the same step rules as `NavLayers`.
+pub trait Navigation {
+    fn road_deck(&self, t: TileCoord) -> Option<u8>;
+    fn has_ramp(&self, t: TileCoord) -> bool;
+    fn tunnel_floor(&self, t: TileCoord) -> Option<u8>;
+    fn has_paved(&self) -> bool;
+}
 
 /// Land tile (bots stand/walk on the surface ground).
 pub fn standable(world: &World, t: TileCoord) -> bool {
@@ -31,7 +112,7 @@ pub const ROAD_SPEED: f32 = 3.00;
 
 /// M13: bot movement speed on tile `t` (tiles per tick): ROAD_SPEED when
 /// paved, else the surface material's off-road speed.
-pub fn tile_move_speed(world: &World, t: TileCoord, on_road: bool) -> f32 {
+pub fn tile_move_speed<S: Surface + ?Sized>(world: &S, t: TileCoord, on_road: bool) -> f32 {
     if on_road {
         ROAD_SPEED
     } else {
@@ -53,7 +134,12 @@ pub fn step_cost(world: &World, t: TileCoord, on_road: bool) -> usize {
 /// bots strongly hug paved roads & bridges (off-road inflated up to 1.5x)
 /// while low-`road_affinity` bots discount off-road travel (down to 0.7x)
 /// and cut straight cross-country.
-pub fn step_cost_affine(world: &World, t: TileCoord, on_road: bool, road_affinity: f32) -> usize {
+pub fn step_cost_affine<S: Surface + ?Sized>(
+    world: &S,
+    t: TileCoord,
+    on_road: bool,
+    road_affinity: f32,
+) -> usize {
     if on_road {
         10
     } else {
@@ -241,20 +327,94 @@ pub struct NavLayers<'a> {
     pub tunnels: &'a HashMap<TileCoord, u8>,
 }
 
+impl Navigation for NavLayers<'_> {
+    fn road_deck(&self, t: TileCoord) -> Option<u8> {
+        self.road_decks.get(&t).copied()
+    }
+    fn has_ramp(&self, t: TileCoord) -> bool {
+        self.ramps.contains(&t)
+    }
+    fn tunnel_floor(&self, t: TileCoord) -> Option<u8> {
+        self.tunnels.get(&t).copied()
+    }
+    fn has_paved(&self) -> bool {
+        !self.road_decks.is_empty() || !self.ramps.is_empty() || !self.tunnels.is_empty()
+    }
+}
+
+/// Owned navigation data filtered at construction time. No hidden road,
+/// ramp, or tunnel key is copied into the planning snapshot.
+#[derive(Clone, Debug, Default)]
+pub struct KnowledgeNav {
+    road_decks: HashMap<TileCoord, u8>,
+    ramps: HashSet<TileCoord>,
+    tunnels: HashMap<TileCoord, u8>,
+}
+
+impl KnowledgeNav {
+    pub fn new(
+        world: &KnowledgeWorld,
+        road_decks: &HashMap<TileCoord, u8>,
+        ramps: &HashSet<TileCoord>,
+        tunnels: &HashMap<TileCoord, u8>,
+    ) -> Self {
+        let mut known = Self::default();
+        for face in Face::ALL {
+            for u in 0..FACE_N {
+                for v in 0..FACE_N {
+                    let t = TileCoord::new(face, u, v);
+                    if !world.is_known(t) {
+                        continue;
+                    }
+                    if let Some(&h) = road_decks.get(&t) {
+                        known.road_decks.insert(t, h);
+                    }
+                    if ramps.contains(&t) {
+                        known.ramps.insert(t);
+                    }
+                    if let Some(&h) = tunnels.get(&t) {
+                        known.tunnels.insert(t, h);
+                    }
+                }
+            }
+        }
+        known
+    }
+}
+
+impl Navigation for KnowledgeNav {
+    fn road_deck(&self, t: TileCoord) -> Option<u8> {
+        self.road_decks.get(&t).copied()
+    }
+    fn has_ramp(&self, t: TileCoord) -> bool {
+        self.ramps.contains(&t)
+    }
+    fn tunnel_floor(&self, t: TileCoord) -> Option<u8> {
+        self.tunnels.get(&t).copied()
+    }
+    fn has_paved(&self) -> bool {
+        !self.road_decks.is_empty() || !self.ramps.is_empty() || !self.tunnels.is_empty()
+    }
+}
+
 /// M17: the walkable elevation of a tile under the flat-only rule:
 /// 1. tunnel floor (`floor_h < terrain_h` — bores straight through!),
 /// 2. paved road deck (level road / viaduct over ocean or valley),
 /// 3. ramp tile on dry land (its own terrain height),
 /// 4. dry terrain (`height >= SEA_LEVEL && !is_water`),
 /// 5. else not walkable at all.
-pub fn walk_elevation(world: &World, t: TileCoord, nav: &NavLayers) -> Option<u8> {
-    if let Some(&fh) = nav.tunnels.get(&t) {
+pub fn walk_elevation<S: Surface + ?Sized, N: Navigation + ?Sized>(
+    world: &S,
+    t: TileCoord,
+    nav: &N,
+) -> Option<u8> {
+    if let Some(fh) = nav.tunnel_floor(t) {
         return Some(fh); // tunnel cuts through the mountain!
     }
-    if let Some(&dh) = nav.road_decks.get(&t) {
+    if let Some(dh) = nav.road_deck(t) {
         return Some(dh); // level road or elevated viaduct/bridge
     }
-    if nav.ramps.contains(&t) && world.height(t) >= SEA_LEVEL {
+    if nav.has_ramp(t) && world.height(t) >= SEA_LEVEL {
         return Some(world.height(t));
     }
     if world.height(t) >= SEA_LEVEL && !world.is_water(t) {
@@ -265,16 +425,19 @@ pub fn walk_elevation(world: &World, t: TileCoord, nav: &NavLayers) -> Option<u8
 
 /// M17: paved = road deck / ramp / tunnel — full `ROAD_SPEED` 3.00 + the
 /// low 0.45x battery drain everywhere else in the sim.
-pub fn is_paved(t: TileCoord, nav: &NavLayers) -> bool {
-    nav.road_decks.contains_key(&t)
-        || nav.ramps.contains(&t)
-        || nav.tunnels.contains_key(&t)
+pub fn is_paved<N: Navigation + ?Sized>(t: TileCoord, nav: &N) -> bool {
+    nav.road_deck(t).is_some() || nav.has_ramp(t) || nav.tunnel_floor(t).is_some()
 }
 
 /// M17: the ONE step rule (M17 1A): strictly flat off-road (`ha == hb`);
 /// ramps additionally bridge a 1-voxel step. Bots can NO LONGER climb up
 /// or down un-ramped elevation changes.
-pub fn can_step(world: &World, a: TileCoord, b: TileCoord, nav: &NavLayers) -> bool {
+pub fn can_step<S: Surface + ?Sized, N: Navigation + ?Sized>(
+    world: &S,
+    a: TileCoord,
+    b: TileCoord,
+    nav: &N,
+) -> bool {
     let (Some(ha), Some(hb)) =
         (walk_elevation(world, a, nav), walk_elevation(world, b, nav))
     else {
@@ -283,21 +446,30 @@ pub fn can_step(world: &World, a: TileCoord, b: TileCoord, nav: &NavLayers) -> b
     if ha == hb {
         return true; // strictly flat step
     }
-    (nav.ramps.contains(&a) || nav.ramps.contains(&b)) && ha.abs_diff(hb) <= 1
+    (nav.has_ramp(a) || nav.has_ramp(b)) && ha.abs_diff(hb) <= 1
 }
 
-fn nav_passable(world: &World, t: TileCoord, nav: &NavLayers) -> bool {
+pub(crate) fn nav_passable<S: Surface + ?Sized, N: Navigation + ?Sized>(
+    world: &S,
+    t: TileCoord,
+    nav: &N,
+) -> bool {
     walk_elevation(world, t, nav).is_some()
 }
 
 /// The 4 cardinal neighbours of `t` (M17 nav code filters by elevation).
-fn neighbors_raw(t: TileCoord) -> [TileCoord; 4] {
+pub(crate) fn neighbors_raw(t: TileCoord) -> [TileCoord; 4] {
     [(1i32, 0i32), (0, 1), (-1, 0), (0, -1)].map(|(du, dv)| step_tile(t, du, dv))
 }
 
 /// M17 nav A* cost: paved tiles move at road speed (cost 10); off-road uses
 /// the material-scaled grass cost with the bot's road-affinity gene.
-fn nav_step_cost(world: &World, t: TileCoord, nav: &NavLayers, road_affinity: f32) -> usize {
+fn nav_step_cost<S: Surface + ?Sized, N: Navigation + ?Sized>(
+    world: &S,
+    t: TileCoord,
+    nav: &N,
+    road_affinity: f32,
+) -> usize {
     if is_paved(t, nav) {
         10
     } else {
@@ -305,9 +477,8 @@ fn nav_step_cost(world: &World, t: TileCoord, nav: &NavLayers, road_affinity: f3
     }
 }
 
-fn h_weight_nav(nav: &NavLayers, road_affinity: f32) -> usize {
-    let paved_any =
-        !nav.road_decks.is_empty() || !nav.ramps.is_empty() || !nav.tunnels.is_empty();
+fn h_weight_nav<N: Navigation + ?Sized>(nav: &N, road_affinity: f32) -> usize {
+    let paved_any = nav.has_paved();
     if paved_any {
         10
     } else {
@@ -317,11 +488,11 @@ fn h_weight_nav(nav: &NavLayers, road_affinity: f32) -> usize {
     }
 }
 
-fn nudge_nav(
-    world: &World,
+fn nudge_nav<S: Surface + ?Sized, N: Navigation + ?Sized>(
+    world: &S,
     start: TileCoord,
     goal: TileCoord,
-    nav: &NavLayers,
+    nav: &N,
 ) -> Option<TileCoord> {
     // M17: a passable start is kept as-is (nudging it toward the goal would
     // let blocked 1-voxel cliffs "pass" by teleporting onto the goal).
@@ -350,11 +521,11 @@ fn nudge_nav(
 /// (`heuristic > 20`) plus a fast weighted-A* fallback (`w = 50`, 14k budget)
 /// so bots on Day 30+ NEVER stall `Idle` when their nearest forest or highway
 /// frontier is 60–120 tiles away across the globe!
-fn astar_nav(
-    world: &World,
+fn astar_nav<S: Surface + ?Sized, N: Navigation + ?Sized>(
+    world: &S,
     start: TileCoord,
     goal: TileCoord,
-    nav: &NavLayers,
+    nav: &N,
     road_affinity: f32,
     max_nodes: usize,
     reach: bool,
@@ -384,11 +555,11 @@ fn astar_nav(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn astar_nav_once(
-    world: &World,
+fn astar_nav_once<S: Surface + ?Sized, N: Navigation + ?Sized>(
+    world: &S,
     start: TileCoord,
     goal: TileCoord,
-    nav: &NavLayers,
+    nav: &N,
     road_affinity: f32,
     w: usize,
     max_nodes: usize,
@@ -443,11 +614,11 @@ fn astar_nav_once(
 
 /// M17: full flat-only A* path (empty nav == strictly flat terrain).
 #[allow(dead_code)] // spec surface; exercised by tests.
-pub fn find_path_nav(
-    world: &World,
+pub fn find_path_nav<S: Surface + ?Sized, N: Navigation + ?Sized>(
+    world: &S,
     start: TileCoord,
     goal: TileCoord,
-    nav: &NavLayers,
+    nav: &N,
     road_affinity: f32,
 ) -> Option<Vec<TileCoord>> {
     astar_nav(world, start, goal, nav, road_affinity, 8_000, false)
@@ -456,11 +627,11 @@ pub fn find_path_nav(
 /// M17: flat-only reach path — succeeds when the walker can stand on `goal`
 /// or any 4-connected neighbour of it (mineral voxels + blueprints are
 /// worked from adjacent flat ground).
-pub fn find_path_to_reach_nav(
-    world: &World,
+pub fn find_path_to_reach_nav<S: Surface + ?Sized, N: Navigation + ?Sized>(
+    world: &S,
     start: TileCoord,
     goal: TileCoord,
-    nav: &NavLayers,
+    nav: &N,
     road_affinity: f32,
     max_nodes: usize,
 ) -> Option<Vec<TileCoord>> {
@@ -470,11 +641,11 @@ pub fn find_path_to_reach_nav(
 /// M17: greedy flat-only step toward `goal` (never worse than standing
 /// still on walkable terrain).
 #[allow(dead_code)] // spec surface; exercised by tests.
-pub fn greedy_step_toward_nav(
-    world: &World,
+pub fn greedy_step_toward_nav<S: Surface + ?Sized, N: Navigation + ?Sized>(
+    world: &S,
     cur: TileCoord,
     goal: TileCoord,
-    nav: &NavLayers,
+    nav: &N,
 ) -> Option<TileCoord> {
     if cur == goal {
         return None;

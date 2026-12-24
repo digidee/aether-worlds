@@ -185,6 +185,58 @@ fn cost_str(cost: &[(Resource, u32)]) -> String {
         .join(" + ")
 }
 
+/// Exact resource shortfall for a construction or recruitment button tooltip.
+pub fn resource_shortfall(colony: &Colony, cost: &[(Resource, u32)]) -> Option<String> {
+    let missing = cost
+        .iter()
+        .filter_map(|&(resource, needed)| {
+            let have = colony.stockpile.get(resource);
+            (have < needed).then(|| {
+                format!(
+                    "{} more {} (have {})",
+                    needed - have,
+                    resource.name(),
+                    have
+                )
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    (!missing.is_empty()).then_some(format!("Missing: {missing}"))
+}
+
+/// Why a building button cannot start construction, if it cannot.
+pub fn building_block_reason(colony: &Colony, kind: Building) -> Option<String> {
+    if let Some(tech) = kind.tech_gate()
+        && !colony.tech.researched.contains(&tech)
+    {
+        return Some(format!("{} needs {}", kind.name(), tech.name()));
+    }
+    if kind == Building::Launchpad {
+        if !colony.has_orbital_rocketry() {
+            return Some("Launchpad needs Orbital Rocketry".to_string());
+        }
+        if colony.count_or_planned(Building::Launchpad) > 0 {
+            return Some("Max 1 Launchpad per planet".to_string());
+        }
+    }
+    if kind == Building::CityHub
+        && colony.buildings.iter().filter(|b| b.kind == Building::CityHub).count()
+            >= crate::sim::MAX_CITIES
+    {
+        return Some(format!("Max {} cities", crate::sim::MAX_CITIES));
+    }
+    resource_shortfall(colony, &kind.cost())
+}
+
+/// Why a recruitment button cannot spend its cost or exceed the bot cap.
+pub fn recruit_block_reason(colony: &Colony, kind: BotKind) -> Option<String> {
+    if colony.bots.len() >= colony.bot_cap() {
+        return Some(format!("Bot capacity reached ({})", colony.bots.len()));
+    }
+    resource_shortfall(colony, &recruit_cost(kind))
+}
+
 /// Apply one action to the live colony.
 pub fn apply_action(colony: &mut Colony, action: &GameAction) -> ActionResult {
     match action {
@@ -285,7 +337,8 @@ fn find_pad_from(
                     continue;
                 }
                 let tile = crate::voxel::step_tile(origin, du, dv);
-                if colony.world.is_water(tile)
+                if !colony.is_tile_discovered(tile)
+                    || colony.world.is_water(tile)
                     || r#terraform::building_at(colony, tile).is_some()
                     || !colony.is_work_reachable(tile)
                     || (anchor_has_harvesters && !colony.can_work_from(origin, tile))
@@ -312,7 +365,11 @@ fn find_pad_from(
 ///   (or the least crowded hub if core is full).
 fn find_pad(colony: &mut Colony, kind: Building) -> Option<TileCoord> {
     let core = colony.core_tile;
-    let all_hubs = colony.city_hubs();
+    let all_hubs: Vec<TileCoord> = colony
+        .city_hubs()
+        .into_iter()
+        .filter(|&hub| colony.is_tile_discovered(hub))
+        .collect();
     let multi_city = all_hubs.len() > 1;
     // A district site on an empty satellite component can never be built by
     // its harvesters.  Anchor only to hubs with a living local workforce;
@@ -342,15 +399,15 @@ fn find_pad(colony: &mut Colony, kind: Building) -> Option<TileCoord> {
                     .buildings
                     .iter()
                     .filter(|b| {
-                        b.kind == kind && heuristic(b.tile, *hub) <= 14
+                        b.kind == kind
+                            && colony.is_tile_discovered(b.tile)
+                            && heuristic(b.tile, *hub) <= 14
                     })
                     .count();
                 let nodes = match_kind
                     .map(|bk| {
                         colony
-                            .world
-                            .nodes
-                            .iter()
+                            .known_nodes()
                             .filter(|n| n.kind == bk && heuristic(n.tile, *hub) <= 14)
                             .count()
                     })
@@ -378,7 +435,9 @@ fn find_pad(colony: &mut Colony, kind: Building) -> Option<TileCoord> {
             let crowd = colony
                 .buildings
                 .iter()
-                .filter(|b| heuristic(b.tile, *hub) <= 14)
+                .filter(|b| {
+                    colony.is_tile_discovered(b.tile) && heuristic(b.tile, *hub) <= 14
+                })
                 .count();
             if best.as_ref().is_none_or(|(c, _)| crowd < *c) {
                 best = Some((crowd, *hub));
@@ -401,7 +460,11 @@ fn find_pad(colony: &mut Colony, kind: Building) -> Option<TileCoord> {
 /// adjacent to sampled surface nodes (~400 spread) + a deterministic
 /// stride-8 grid across all 6 faces. The winning tile's node is cleared.
 fn find_city_site(colony: &mut Colony) -> Option<TileCoord> {
-    let hubs = colony.city_hubs();
+    let hubs: Vec<TileCoord> = colony
+        .city_hubs()
+        .into_iter()
+        .filter(|&hub| colony.is_tile_discovered(hub))
+        .collect();
     if hubs.len() >= crate::sim::MAX_CITIES {
         return None;
     }
@@ -412,6 +475,7 @@ fn find_city_site(colony: &mut Colony) -> Option<TileCoord> {
     // within 10 tiles of the banner FIRST (before the standard distant
     // continent search).
     if let Some(rally) = colony.rally_tile
+        && colony.is_tile_discovered(rally)
         && hubs.iter().all(|h| heuristic(rally, *h) >= 12)
     {
         // Axis-by-axis edge-table stepping (handles face crossings).
@@ -433,7 +497,8 @@ fn find_city_site(colony: &mut Colony) -> Option<TileCoord> {
                 if d > 10 {
                     continue;
                 }
-                if colony.world.is_water(cand)
+                if !colony.is_tile_discovered(cand)
+                    || colony.world.is_water(cand)
                     || r#terraform::building_at(colony, cand).is_some()
                     || hubs.iter().any(|h| heuristic(cand, *h) < 12)
                 {
@@ -450,13 +515,17 @@ fn find_city_site(colony: &mut Colony) -> Option<TileCoord> {
         }
     }
     let valid = |colony: &Colony, tile: TileCoord| -> bool {
-        !colony.world.is_water(tile)
+        colony.is_tile_discovered(tile)
+            && !colony.world.is_water(tile)
             && r#terraform::building_at(colony, tile).is_none()
             && hubs.iter().all(|h| heuristic(tile, *h) >= MIN_CITY_SEP)
     };
     let score_candidate = |colony: &Colony, tile: TileCoord| -> i32 {
         let mut s = 0i32;
         for n in &colony.world.nodes {
+            if !colony.is_tile_discovered(n.tile) {
+                continue;
+            }
             if heuristic(n.tile, tile) <= 10 {
                 s += match n.kind {
                     crate::voxel::block::Block::Wood => 2,
@@ -509,11 +578,9 @@ fn find_city_site(colony: &mut Colony) -> Option<TileCoord> {
     };
     // Candidates 1: tiles adjacent to surface resource nodes (~400 spread).
     let node_tiles: Vec<TileCoord> = colony
-        .world
-        .nodes
-        .iter()
+        .known_nodes()
         .map(|n| n.tile)
-        .step_by((colony.world.nodes.len() / 400).max(1))
+        .step_by((colony.known_nodes().count() / 400).max(1))
         .collect();
     for ntile in &node_tiles {
         for &(du, dv) in &cardinals {
@@ -691,6 +758,7 @@ fn build_rocket_stage(colony: &mut Colony) -> ActionResult {
 /// mountain peaks (cost 50) when the colony does not yet have a pickaxe!
 fn road_line_from(
     colony: &Colony,
+    knowledge: &crate::sim::bot::PlanningKnowledge,
     target: TileCoord,
     include_all_hubs: bool,
     saving_launchpad_bricks: bool,
@@ -698,6 +766,9 @@ fn road_line_from(
 ) -> Vec<TileCoord> {
     use std::cmp::Reverse;
     use std::collections::{BinaryHeap, HashMap};
+    if !colony.is_tile_discovered(colony.core_tile) || !colony.is_tile_discovered(target) {
+        return Vec::new();
+    }
     let deck_h = colony.road_deck_h(colony.core_tile);
     let tier = colony.tools.effective();
     // M18: MATERIAL AWARENESS. A dip/step is only crossable when the colony
@@ -738,15 +809,16 @@ fn road_line_from(
     // Road/Ramp/Tunnel: doing so recreates the exact unreachable blueprint
     // loop that the reachability guard is meant to prevent.
     let can_seed = |tile: TileCoord| {
-        colony.is_reachable(tile)
+        knowledge.is_reachable(tile)
             && if include_all_hubs {
                 colony.bots.iter().any(|bot| {
-                    bot.kind.harvests()
+                    colony.is_tile_discovered(bot.tile)
+                        && bot.kind.harvests()
                         && !bot.is_depleted()
-                        && colony.same_component(bot.tile, tile)
+                        && knowledge.same_component(bot.tile, tile)
                 })
             } else {
-                colony.same_component(colony.core_tile, tile)
+                knowledge.same_component(colony.core_tile, tile)
             }
     };
     for b in &colony.buildings {
@@ -777,9 +849,12 @@ fn road_line_from(
         }
         for (du, dv) in [(1i32, 0i32), (0, 1), (-1, 0), (0, -1)] {
             let n = crate::voxel::step_tile(c, du, dv);
+            if !colony.is_tile_discovered(n) {
+                continue;
+            }
             let h = colony.world.height(n);
             let can_cut = crate::sim::tools::ToolInventory::can_mine(tier, colony.world.surface_block(n));
-            let existing_deck = colony.road_decks.contains_key(&n) && colony.is_reachable(n);
+            let existing_deck = colony.road_decks.contains_key(&n) && knowledge.is_reachable(n);
             let mut step_w: u32 = if existing_deck || (h == deck_h && !colony.world.is_water(n)) {
                 1 // existing deck or flat ground
             } else if h < deck_h {
@@ -849,7 +924,7 @@ fn count_stone_storage(colony: &Colony) -> usize {
     colony
         .buildings
         .iter()
-        .filter(|b| b.kind == Building::StoneStorage)
+        .filter(|b| b.kind == Building::StoneStorage && colony.is_tile_discovered(b.tile))
         .count()
 }
 
@@ -858,6 +933,14 @@ fn count_stone_storage(colony: &Colony) -> usize {
 /// reachable tiles count: an unlinked satellite hub must not make a distant
 /// resource look safe to harvest.
 pub(crate) fn pavement_tiles(colony: &Colony) -> std::collections::HashSet<TileCoord> {
+    let knowledge = crate::sim::bot::PlanningKnowledge::new(colony);
+    pavement_tiles_with_knowledge(colony, &knowledge)
+}
+
+pub(crate) fn pavement_tiles_with_knowledge(
+    colony: &Colony,
+    knowledge: &crate::sim::bot::PlanningKnowledge,
+) -> std::collections::HashSet<TileCoord> {
     colony
         .buildings
         .iter()
@@ -865,7 +948,7 @@ pub(crate) fn pavement_tiles(colony: &Colony) -> std::collections::HashSet<TileC
             matches!(
                 b.kind,
                 Building::ColonyCore | Building::CityHub | Building::Road | Building::Ramp
-            ) && colony.is_reachable(b.tile)
+            ) && knowledge.is_reachable(b.tile)
         })
         .map(|b| b.tile)
         .chain(
@@ -873,7 +956,7 @@ pub(crate) fn pavement_tiles(colony: &Colony) -> std::collections::HashSet<TileC
                 .tunnels
                 .keys()
                 .copied()
-                .filter(|&tile| colony.is_reachable(tile)),
+                .filter(|&tile| knowledge.is_reachable(tile)),
         )
         .collect()
 }
@@ -908,9 +991,7 @@ pub(crate) fn has_paved_near_node(
     pavement: &std::collections::HashSet<TileCoord>,
 ) -> bool {
     colony
-        .world
-        .nodes
-        .iter()
+        .known_nodes()
         .filter(|n| {
             n.kind == block
                 && colony.bots.iter().any(|b| {
@@ -928,9 +1009,7 @@ fn push_pavement_rescue_targets(
     nearest_hub_dist: &dyn Fn(TileCoord) -> i64,
 ) {
     let mut nodes: Vec<TileCoord> = colony
-        .world
-        .nodes
-        .iter()
+        .known_nodes()
         .filter(|n| {
             n.kind == block
                 && (!colony.is_work_reachable(n.tile)
@@ -988,7 +1067,12 @@ fn place_road(colony: &mut Colony) -> ActionResult {
         });
     }
     let core = colony.core_tile;
-    let hubs = colony.city_hubs();
+    let knowledge = crate::sim::bot::PlanningKnowledge::new(colony);
+    let hubs: Vec<TileCoord> = colony
+        .city_hubs()
+        .into_iter()
+        .filter(|&hub| colony.is_tile_discovered(hub))
+        .collect();
     let dist2 = |a: TileCoord, b: TileCoord| crate::sim::pathfinding::heuristic(a, b) as i64;
     // Measure resource priority distance from hubs where harvester bots
     // ACTUALLY live (not empty 0-bot satellite hubs across the planet).
@@ -999,7 +1083,8 @@ fn place_road(colony: &mut Colony) -> ActionResult {
             colony
                 .bots
                 .iter()
-                .any(|b| b.kind.harvests() && !b.is_depleted() && colony.same_component(b.tile, h))
+                .filter(|b| colony.is_tile_discovered(b.tile))
+                .any(|b| b.kind.harvests() && !b.is_depleted() && knowledge.same_component(b.tile, h))
         })
         .collect();
     if active_hubs.is_empty() {
@@ -1015,8 +1100,10 @@ fn place_road(colony: &mut Colony) -> ActionResult {
     // M19: a built Road / CityHub within 2 tiles of the Rally banner =>
     // the corridor ARRIVED — auto-clear the banner.
     if let Some(rally) = colony.rally_tile
+        && colony.is_tile_discovered(rally)
         && colony.buildings.iter().any(|b| {
-            (b.kind == Building::Road || b.kind == Building::CityHub)
+            colony.is_tile_discovered(b.tile)
+                && (b.kind == Building::Road || b.kind == Building::CityHub)
                 && dist2(b.tile, rally) <= 2
         })
     {
@@ -1026,7 +1113,10 @@ fn place_road(colony: &mut Colony) -> ActionResult {
     let needed_bricks = if colony.can_queue_launchpad() { 16 } else { 8 };
     let needed_ingots = if colony.has_orbital_rocketry() { 12 } else { 4 };
     let needed_cells = if colony.has_orbital_rocketry() { 8 } else { 2 };
-    let pavement = pavement_tiles(colony);
+    let pavement: std::collections::HashSet<TileCoord> = pavement_tiles_with_knowledge(colony, &knowledge)
+        .into_iter()
+        .filter(|&tile| colony.is_tile_discovered(tile))
+        .collect();
     // A node that is technically reachable but sits far from pavement still
     // causes the off-road battery yo-yo.  Treat those nodes as starved so the
     // corridor planner extends pavement toward them instead of idling.
@@ -1047,7 +1137,7 @@ fn place_road(colony: &mut Colony) -> ActionResult {
             3,
             &pavement,
         );
-    let iron_starved = colony.buildings.iter().any(|b| b.kind == Building::OreStorage)
+    let iron_starved = colony.has_storage_for(Resource::IronOre)
         && colony.stockpile.get(Resource::IronOre) == 0
         && colony.stockpile.get(Resource::IronIngot) < needed_ingots
         && !has_paved_near_node(
@@ -1056,7 +1146,7 @@ fn place_road(colony: &mut Colony) -> ActionResult {
             3,
             &pavement,
         );
-    let crystal_starved = colony.buildings.iter().any(|b| b.kind == Building::CrystalStorage)
+    let crystal_starved = colony.has_storage_for(Resource::AetherCrystal)
         && colony.stockpile.get(Resource::AetherCrystal) == 0
         && colony.stockpile.get(Resource::AetherCell) < needed_cells
         && !has_paved_near_node(
@@ -1079,26 +1169,25 @@ fn place_road(colony: &mut Colony) -> ActionResult {
     let core_has_bots = colony
         .bots
         .iter()
-        .any(|b| b.kind.harvests() && !b.is_depleted() && colony.same_component(b.tile, core));
+        .filter(|b| colony.is_tile_discovered(b.tile))
+        .any(|b| b.kind.harvests() && !b.is_depleted() && knowledge.same_component(b.tile, core));
     let core_has_workable_bp = colony.blueprints.iter().any(|bp| {
-        crate::sim::bot::blueprint_workable(colony, bp) && colony.can_work_from(core, bp.tile)
+        crate::sim::bot::blueprint_workable(colony, bp) && knowledge.can_work_from(core, bp.tile)
     });
-    let core_has_node = colony.world.nodes.iter().any(|n| {
+    let core_has_node = colony.known_nodes().any(|n| {
         crate::sim::tools::ToolInventory::can_mine(tier, n.kind)
             && n.kind.yields().is_some_and(|r| colony.has_storage_for(r))
-            && colony.can_work_from(core, n.tile)
+            && knowledge.can_work_from(core, n.tile)
     });
     if core_has_bots && !core_has_workable_bp && !core_has_node {
         let need_wood = colony.stockpile.get(Resource::Wood) == 0
             && colony.stockpile.get(Resource::Planks) < 12;
         let mut core_nodes: Vec<(i64, TileCoord)> = colony
-            .world
-            .nodes
-            .iter()
+            .known_nodes()
             .filter(|n| {
                 crate::sim::tools::ToolInventory::can_mine(tier, n.kind)
                     && n.kind.yields().is_some_and(|r| colony.has_storage_for(r))
-                    && !colony.can_work_from(core, n.tile)
+                    && !knowledge.can_work_from(core, n.tile)
             })
             .map(|n| {
                 let bonus = if need_wood && n.kind == crate::voxel::block::Block::Wood {
@@ -1187,7 +1276,8 @@ fn place_road(colony: &mut Colony) -> ActionResult {
         let has_local_bot = colony
             .bots
             .iter()
-            .any(|b| b.kind.harvests() && !b.is_depleted() && colony.same_component(b.tile, hub));
+            .filter(|b| colony.is_tile_discovered(b.tile))
+            .any(|b| b.kind.harvests() && !b.is_depleted() && knowledge.same_component(b.tile, hub));
         if !has_local_bot {
             continue;
         }
@@ -1202,13 +1292,15 @@ fn place_road(colony: &mut Colony) -> ActionResult {
         let local_roads = colony
             .buildings
             .iter()
-            .filter(|b| b.kind == Building::Road && dist2(b.tile, hub) <= 10)
+            .filter(|b| {
+                b.kind == Building::Road
+                    && colony.is_tile_discovered(b.tile)
+                    && dist2(b.tile, hub) <= 10
+            })
             .count();
         if local_roads < 6 {
             let mut local_nodes: Vec<TileCoord> = colony
-                .world
-                .nodes
-                .iter()
+                .known_nodes()
                 .filter(|n| {
                     dist2(n.tile, hub) <= 14
                         && crate::sim::tools::ToolInventory::can_mine(tier, n.kind)
@@ -1225,17 +1317,23 @@ fn place_road(colony: &mut Colony) -> ActionResult {
     // M19 Rally / Expand banner: right after the local starter streets,
     // engineer the highway/bridge corridor straight toward the banner
     // (BFS seeded from the capital network only — `false`).
-    if let Some(rally) = colony.rally_tile {
+    if let Some(rally) = colony.rally_tile
+        && colony.is_tile_discovered(rally)
+    {
         targets.push((rally, false));
     }
     let mut unconnected_hubs: Vec<TileCoord> = colony
         .buildings
         .iter()
-        .filter(|b| b.kind == Building::CityHub)
+        .filter(|b| b.kind == Building::CityHub && colony.is_tile_discovered(b.tile))
         .filter(|b| {
             ![(1i32, 0i32), (-1, 0), (0, 1), (0, -1)].iter().any(|&(du, dv)| {
                 let nb = crate::voxel::step_tile(b.tile, du, dv);
-                colony.buildings.iter().any(|r| r.kind == Building::Road && r.tile == nb)
+                colony.buildings.iter().any(|r| {
+                    r.kind == Building::Road
+                        && r.tile == nb
+                        && colony.is_tile_discovered(r.tile)
+                })
             })
         })
         .map(|b| b.tile)
@@ -1251,15 +1349,14 @@ fn place_road(colony: &mut Colony) -> ActionResult {
             b.kind != Building::Road
                 && b.kind != Building::ColonyCore
                 && b.kind != Building::CityHub
+                && colony.is_tile_discovered(b.tile)
         })
         .filter(|b| dist2(b.tile, core) >= 5)
         .map(|b| b.tile)
         .collect();
     far_buildings.sort_by_key(|t| nearest_hub_dist(*t));
     let mut active_nodes: Vec<TileCoord> = colony
-        .world
-        .nodes
-        .iter()
+        .known_nodes()
         .filter(|n| {
             crate::sim::tools::ToolInventory::can_mine(tier, n.kind)
                 && n.kind.yields().is_some_and(|r| colony.has_storage_for(r))
@@ -1274,12 +1371,13 @@ fn place_road(colony: &mut Colony) -> ActionResult {
             b.kind != Building::Road
                 && b.kind != Building::ColonyCore
                 && b.kind != Building::CityHub
+                && colony.is_tile_discovered(b.tile)
         })
         .filter(|b| dist2(b.tile, core) < 5)
         .map(|b| b.tile)
         .collect();
     other_buildings.sort_by_key(|t| dist2(*t, core));
-    let mut all_nodes: Vec<TileCoord> = colony.world.nodes.iter().map(|n| n.tile).collect();
+    let mut all_nodes: Vec<TileCoord> = colony.known_nodes().map(|n| n.tile).collect();
     all_nodes.sort_by_key(|t| nearest_hub_dist(*t));
     for t in far_buildings.into_iter().take(4) {
         targets.push((t, true));
@@ -1338,6 +1436,7 @@ fn place_road(colony: &mut Colony) -> ActionResult {
         let max_pops = if target_index == 0 { 25_000 } else { 4_000 };
         let line = road_line_from(
             colony,
+            &knowledge,
             t,
             include_all_hubs,
             saving_launchpad_bricks,
@@ -1990,6 +2089,9 @@ fn frontier_expand_fallback(
     bricks_avail: bool,
     fill_avail: bool,
 ) -> Option<TileCoord> {
+    if !colony.is_tile_discovered(target) {
+        return None;
+    }
     let mut active_components = std::collections::HashSet::new();
     for bot in colony
         .bots
@@ -2010,12 +2112,18 @@ fn frontier_expand_fallback(
         }
     }
 
-    let mut anchors = colony.city_hubs();
+    let mut anchors: Vec<TileCoord> = colony
+        .city_hubs()
+        .into_iter()
+        .filter(|&hub| colony.is_tile_discovered(hub))
+        .collect();
     anchors.extend(
         colony
             .buildings
             .iter()
-            .filter(|b| b.kind == Building::ChargingStation)
+            .filter(|b| {
+                b.kind == Building::ChargingStation && colony.is_tile_discovered(b.tile)
+            })
             .map(|b| b.tile),
     );
 
@@ -2026,6 +2134,9 @@ fn frontier_expand_fallback(
         for v in 0..crate::voxel::FACE_N {
             for u in 0..crate::voxel::FACE_N {
                 let tile_u = TileCoord::new(face, u, v);
+                if !colony.is_tile_discovered(tile_u) {
+                    continue;
+                }
                 let comp_u = colony
                     .reachable
                     .get(tile_u.index())
@@ -2039,6 +2150,9 @@ fn frontier_expand_fallback(
                 };
                 for (du, dv) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
                     let tile_v = crate::voxel::step_tile(tile_u, du, dv);
+                    if !colony.is_tile_discovered(tile_v) {
+                        continue;
+                    }
                     let dist_u = crate::sim::pathfinding::heuristic(tile_u, target);
                     let dist_v = crate::sim::pathfinding::heuristic(tile_v, target);
                     if dist_v > dist_u {
@@ -2154,9 +2268,7 @@ fn free_hill_cut(colony: &mut Colony, deck_h: u8) -> usize {
     let core = colony.core_tile;
     let heuristic = crate::sim::pathfinding::heuristic;
     let unreached: Vec<TileCoord> = colony
-        .world
-        .nodes
-        .iter()
+        .known_nodes()
         .filter(|n| {
             matches!(
                 n.kind,
@@ -2175,6 +2287,9 @@ fn free_hill_cut(colony: &mut Colony, deck_h: u8) -> usize {
                     continue;
                 }
                 let t = crate::voxel::step_tile(core, du, dv);
+                if !colony.is_tile_discovered(t) {
+                    continue;
+                }
                 let height = colony.world.height(t);
                 if height <= deck_h || height > deck_h + 2 {
                     continue; // only shallow hills within two layers above the deck
@@ -2226,6 +2341,9 @@ fn dirt_borrow_tile(
     corridor: &std::collections::HashSet<TileCoord>,
 ) -> Option<TileCoord> {
     let core = colony.core_tile;
+    if !colony.is_tile_discovered(core) || !colony.is_tile_discovered(target) {
+        return None;
+    }
     let heuristic = crate::sim::pathfinding::heuristic;
     let core_target = heuristic(core, target);
     let active_causeway_neighbour = |t: TileCoord| {
@@ -2252,6 +2370,9 @@ fn dirt_borrow_tile(
                     continue;
                 }
                 let t = crate::voxel::step_tile(core, du, dv);
+                if !colony.is_tile_discovered(t) {
+                    continue;
+                }
                 let height = colony.world.height(t);
                 if height != deck_h || height <= crate::voxel::SEA_LEVEL {
                     continue; // plateau edge only, and never cut into the sea
@@ -2322,9 +2443,10 @@ fn dirt_borrow_tile(
     // any safe dry tile around the capital and each actively inhabited hub.
     let mut search_hubs = vec![core];
     search_hubs.extend(colony.city_hubs().into_iter().skip(1).filter(|&hub| {
-        colony.bots.iter().any(|b| {
-            b.kind.harvests() && !b.is_depleted() && colony.same_component(b.tile, hub)
-        })
+        colony.is_tile_discovered(hub)
+            && colony.bots.iter().any(|b| {
+                b.kind.harvests() && !b.is_depleted() && colony.same_component(b.tile, hub)
+            })
     }));
     for hub in search_hubs {
         for radius in 2i32..=28 {
@@ -2334,7 +2456,8 @@ fn dirt_borrow_tile(
                         continue;
                     }
                     let t = crate::voxel::step_tile(hub, du, dv);
-                    if colony.world.height(t) <= crate::voxel::SEA_LEVEL
+                    if !colony.is_tile_discovered(t)
+                        || colony.world.height(t) <= crate::voxel::SEA_LEVEL
                         || corridor.contains(&t)
                         || colony.filled_tiles.contains(&t)
                         || r#terraform::building_at(colony, t).is_some()
@@ -2391,6 +2514,22 @@ mod tests {
 
     fn boot() -> Colony {
         Colony::new(11)
+    }
+
+    #[test]
+    fn button_reasons_report_exact_shortfalls() {
+        let mut c = boot();
+        let reason = building_block_reason(&c, Building::Sawmill).unwrap();
+        assert!(reason.contains("4 more Wood"), "{reason}");
+        assert!(reason.contains("have 0"), "{reason}");
+        c.stockpile.add(Resource::Wood, 3);
+        let reason = building_block_reason(&c, Building::Sawmill).unwrap();
+        assert!(reason.contains("1 more Wood"), "{reason}");
+        assert!(reason.contains("have 3"), "{reason}");
+        c.stockpile.add(Resource::Wood, 1);
+        assert_eq!(building_block_reason(&c, Building::Sawmill), None);
+        let reason = recruit_block_reason(&c, BotKind::Miner).unwrap();
+        assert!(reason.contains("6 more Planks"), "{reason}");
     }
 
     #[test]
@@ -2583,8 +2722,495 @@ mod tests {
         assert!(c.stockpile.get(Resource::StoneBrick) < s0);
     }
 
+    #[test]
+    fn automatic_dirt_borrow_ignores_undiscovered_tiles() {
+        let mut c = boot();
+        c.sync_reachable();
+        c.discovered.fill(0);
+        c.discovered[c.core_tile.index()] = 255;
+        let core = c.core_tile;
+        let target = crate::voxel::step_tile(core, 10, 0);
+        c.discovered[target.index()] = 255;
+        let deck = c.road_deck_h(core);
+        let tile = dirt_borrow_tile(&c, deck, target, &std::collections::HashSet::new());
+        assert!(
+            tile.is_none_or(|tile| c.is_tile_discovered(tile)),
+            "dirt borrow selected undiscovered tile {:?}",
+            tile
+        );
+    }
+
+    #[test]
+    fn automatic_frontier_fallback_ignores_undiscovered_tiles() {
+        let mut c = boot();
+        c.sync_reachable();
+        c.discovered.fill(0);
+        c.discovered[c.core_tile.index()] = 255;
+        let target = crate::voxel::step_tile(c.core_tile, 10, 0);
+        c.discovered[target.index()] = 255;
+        let tile = frontier_expand_fallback(&mut c, target, true, true);
+        assert!(
+            tile.is_none_or(|tile| c.is_tile_discovered(tile)),
+            "frontier fallback queued undiscovered tile {:?}",
+            tile
+        );
+    }
+
+    #[test]
+    fn automatic_free_hill_cut_ignores_undiscovered_tiles() {
+        let mut c = boot();
+        c.discovered.fill(0);
+        let deck = c.road_deck_h(c.core_tile);
+        let queued = free_hill_cut(&mut c, deck);
+        assert_eq!(queued, 0, "queued a cut in fog: {:?}", c.blueprints);
+    }
+
+    #[test]
+    fn automatic_road_corridor_ignores_undiscovered_tiles() {
+        let mut c = boot();
+        let core = c.core_tile;
+        let target = crate::voxel::step_tile(core, 5, 0);
+        c.discovered.fill(0);
+        c.discovered[core.index()] = 255;
+        c.discovered[target.index()] = 255;
+        let path = road_line_from(
+            &c,
+            &crate::sim::bot::PlanningKnowledge::new(&c),
+            target,
+            false,
+            false,
+            10_000,
+        );
+        assert!(
+            path.iter().all(|&tile| c.is_tile_discovered(tile)),
+            "road corridor used undiscovered tiles: {:?}",
+            path
+        );
+    }
+
+    #[test]
+    fn automatic_city_site_ignores_hidden_hub_distance() {
+        let mut c = boot();
+        let core = c.core_tile;
+        let rally = crate::voxel::step_tile(core, 20, 0);
+        let hidden_hub = crate::voxel::step_tile(rally, 5, 0);
+        c.world.nodes.clear();
+        c.discovered.fill(255);
+        c.discovered[hidden_hub.index()] = 0;
+        c.buildings.retain(|b| b.tile == core);
+        c.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::CityHub,
+            tile: hidden_hub,
+        });
+        c.rally_tile = Some(rally);
+        for du in -2i32..=2 {
+            for dv in -2i32..=2 {
+                c.world
+                    .set_height(crate::voxel::step_tile(rally, du, dv), 9);
+            }
+        }
+        let site = find_city_site(&mut c);
+        assert_eq!(site, Some(rally), "hidden hub changed the city-site choice");
+    }
+
+    #[test]
+    fn automatic_city_site_rally_ignores_undiscovered_tiles() {
+        let mut c = boot();
+        let core = c.core_tile;
+        let rally = crate::voxel::step_tile(core, 20, 0);
+        c.world.nodes.clear();
+        c.discovered.fill(0);
+        c.discovered[core.index()] = 255;
+        c.discovered[rally.index()] = 255;
+        c.rally_tile = Some(rally);
+        c.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::ResearchLab,
+            tile: rally,
+        });
+        let site = find_city_site(&mut c);
+        assert!(
+            site.is_none_or(|tile| c.is_tile_discovered(tile)),
+            "rally city site selected undiscovered tile {:?}",
+            site
+        );
+    }
+
+    #[test]
+    fn automatic_city_site_ignores_undiscovered_tiles() {
+        let mut c = boot();
+        c.discovered.fill(0);
+        let site = find_city_site(&mut c);
+        assert!(
+            site.is_none(),
+            "city site selected undiscovered tile {:?}",
+            site
+        );
+    }
+
+    #[test]
+    fn automatic_building_pad_ignores_hidden_resource_score() {
+        let mut c = boot();
+        let core = c.core_tile;
+        let satellite = crate::voxel::step_tile(core, 20, 0);
+        let known_wood = crate::voxel::step_tile(core, 3, 0);
+        let hidden_wood = crate::voxel::step_tile(satellite, 5, 0);
+        c.world.nodes.clear();
+        c.buildings.retain(|b| b.tile == core);
+        c.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::CityHub,
+            tile: satellite,
+        });
+        c.world.nodes.push(crate::voxel::SurfaceNode {
+            tile: known_wood,
+            kind: crate::voxel::block::Block::Wood,
+        });
+        c.world.nodes.push(crate::voxel::SurfaceNode {
+            tile: hidden_wood,
+            kind: crate::voxel::block::Block::Wood,
+        });
+        c.discovered.fill(255);
+        c.discovered[hidden_wood.index()] = 0;
+        c.reachable.fill(1);
+        c.bots.truncate(1);
+        c.bots[0].tile = satellite;
+        let tile = find_pad(&mut c, Building::WoodStorage);
+        assert!(
+            tile.is_some_and(|tile| crate::sim::pathfinding::heuristic(tile, core) <= 16),
+            "hidden resource changed the building hub score: {:?}",
+            tile
+        );
+    }
+
+    #[test]
+    fn automatic_stone_starvation_ignores_hidden_storage() {
+        let mut c = boot();
+        let core = c.core_tile;
+        let hidden_storage = crate::voxel::step_tile(core, 2, 0);
+        c.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::StoneStorage,
+            tile: hidden_storage,
+        });
+        c.discovered.fill(255);
+        c.discovered[hidden_storage.index()] = 0;
+        assert_eq!(count_stone_storage(&c), 0);
+    }
+
+    #[test]
+    fn automatic_iron_starvation_ignores_hidden_storage() {
+        let mut c = boot();
+        let core = c.core_tile;
+        c.buildings.retain(|b| b.tile == core);
+        c.bots.truncate(1);
+        c.bots[0].tile = core;
+        c.world.nodes.clear();
+        c.blueprints.clear();
+        c.road_decks.clear();
+        c.tunnels.clear();
+        c.filled_tiles.clear();
+        c.discovered.fill(255);
+        let deck_h = c.road_deck_h(core);
+        for du in -12..=12 {
+            for dv in -12..=12 {
+                let tile = crate::voxel::step_tile(core, du, dv);
+                c.world.set_height(tile, deck_h);
+                c.world.overlay.remove(&tile);
+            }
+        }
+        // Keep wood out of the starvation branch so target order is determined
+        // by the hidden ore storage, not by the starter economy.
+        c.stockpile.add(Resource::Wood, 1);
+        c.stockpile.add(Resource::StoneBrick, 99);
+        c.stockpile.add(Resource::Dirt, 99);
+        c.stockpile.add(Resource::Stone, 99);
+        let wood = crate::voxel::step_tile(core, 4, 0);
+        let iron = crate::voxel::step_tile(core, 8, 0);
+        c.world.nodes.push(crate::voxel::SurfaceNode {
+            tile: wood,
+            kind: crate::voxel::block::Block::Wood,
+        });
+        c.world.nodes.push(crate::voxel::SurfaceNode {
+            tile: iron,
+            kind: crate::voxel::block::Block::IronOre,
+        });
+        let hidden_storage = crate::voxel::step_tile(core, 20, 20);
+        c.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::OreStorage,
+            tile: hidden_storage,
+        });
+        c.discovered[hidden_storage.index()] = 0;
+        let result = apply_action(&mut c, &GameAction::PlaceRoad);
+        assert_eq!(
+            result.tile,
+            Some(wood),
+            "hidden OreStorage triggered an iron rescue: {}",
+            result.label
+        );
+    }
+
+    #[test]
+    fn automatic_building_pad_ignores_hidden_hub_anchor() {
+        let mut c = boot();
+        let core = c.core_tile;
+        let hidden_hub = crate::voxel::step_tile(core, 20, 0);
+        c.world.nodes.clear();
+        c.buildings.retain(|b| b.tile == core);
+        c.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::CityHub,
+            tile: hidden_hub,
+        });
+        c.discovered.fill(255);
+        c.discovered[hidden_hub.index()] = 0;
+        c.reachable.fill(1);
+        c.bots.truncate(1);
+        c.bots[0].tile = hidden_hub;
+        let tile = find_pad(&mut c, Building::WoodStorage);
+        assert!(
+            tile.is_some_and(|tile| crate::sim::pathfinding::heuristic(tile, core) <= 16),
+            "hidden hub captured the building pad: {:?}",
+            tile
+        );
+    }
+
+    #[test]
+    fn automatic_building_pad_ignores_undiscovered_tiles() {
+        let mut c = boot();
+        c.discovered.fill(0);
+        let core = c.core_tile;
+        let tile = find_pad_from(&mut c, core, 2..=2);
+        assert!(
+            tile.is_none(),
+            "building pad selected undiscovered tile {:?}",
+            tile
+        );
+    }
+
+    #[test]
+    fn automatic_road_does_not_choose_hidden_building() {
+        let mut c = boot();
+        c.sync_reachable();
+        c.discovered.fill(255);
+        c.world.nodes.clear();
+        c.buildings.retain(|b| b.tile == c.core_tile);
+        let hidden = crate::voxel::step_tile(c.core_tile, 8, 0);
+        c.discovered[hidden.index()] = 0;
+        c.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::ResearchLab,
+            tile: hidden,
+        });
+        let result = apply_action(&mut c, &GameAction::PlaceRoad);
+        assert_ne!(
+            result.tile,
+            Some(hidden),
+            "road action targeted an undiscovered building: {}",
+            result.label
+        );
+    }
+
+    #[test]
+    fn automatic_road_ignores_hidden_road_for_hub_connection() {
+        let mut c = boot();
+        c.sync_reachable();
+        c.discovered.fill(255);
+        c.world.nodes.clear();
+        c.buildings.retain(|b| b.tile == c.core_tile);
+        let hub = crate::voxel::step_tile(c.core_tile, 8, 0);
+        let hidden_road = crate::voxel::step_tile(hub, -1, 0);
+        c.discovered[hidden_road.index()] = 0;
+        c.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::CityHub,
+            tile: hub,
+        });
+        c.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::Road,
+            tile: hidden_road,
+        });
+        let result = apply_action(&mut c, &GameAction::PlaceRoad);
+        assert!(
+            result.executed,
+            "hidden road suppressed the known hub target: {}",
+            result.label
+        );
+        assert!(
+            c.blueprints.iter().all(|bp| c.is_tile_discovered(bp.tile)),
+            "road action queued fog: {:?}",
+            c.blueprints
+        );
+    }
+
+    #[test]
+    fn automatic_road_does_not_choose_hidden_rally() {
+        let mut c = boot();
+        c.sync_reachable();
+        c.discovered.fill(255);
+        c.world.nodes.clear();
+        c.buildings.retain(|b| b.tile == c.core_tile);
+        let hidden = crate::voxel::step_tile(c.core_tile, 8, 0);
+        c.discovered[hidden.index()] = 0;
+        c.rally_tile = Some(hidden);
+        let result = apply_action(&mut c, &GameAction::PlaceRoad);
+        assert_ne!(
+            result.tile,
+            Some(hidden),
+            "road action targeted an undiscovered rally: {}",
+            result.label
+        );
+    }
+
+    #[test]
+    fn automatic_road_does_not_choose_hidden_nearby_building() {
+        let mut c = boot();
+        c.sync_reachable();
+        c.discovered.fill(255);
+        c.world.nodes.clear();
+        c.buildings.retain(|b| b.tile == c.core_tile);
+        let hidden = crate::voxel::step_tile(c.core_tile, 2, 0);
+        c.discovered[hidden.index()] = 0;
+        c.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::ResearchLab,
+            tile: hidden,
+        });
+        let result = apply_action(&mut c, &GameAction::PlaceRoad);
+        assert_ne!(
+            result.tile,
+            Some(hidden),
+            "road action targeted an undiscovered nearby building: {}",
+            result.label
+        );
+    }
+
+    #[test]
+    fn automatic_road_does_not_choose_hidden_city_hub() {
+        let mut c = boot();
+        c.sync_reachable();
+        c.discovered.fill(255);
+        c.world.nodes.clear();
+        c.buildings.retain(|b| b.tile == c.core_tile);
+        let hidden = crate::voxel::step_tile(c.core_tile, 8, 0);
+        c.discovered[hidden.index()] = 0;
+        c.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::CityHub,
+            tile: hidden,
+        });
+        let result = apply_action(&mut c, &GameAction::PlaceRoad);
+        assert_ne!(
+            result.tile,
+            Some(hidden),
+            "road action targeted an undiscovered city hub: {}",
+            result.label
+        );
+        assert!(
+            c.blueprints.iter().all(|bp| c.is_tile_discovered(bp.tile)),
+            "road action queued fog: {:?}",
+            c.blueprints
+        );
+    }
+
     /// M13: PlaceRoad paves at most 3 tiles per action (1 brick each) and
     /// keeps extending outward from the network on subsequent actions.
+    #[test]
+    fn automatic_road_planning_ignores_undiscovered_resources_and_infrastructure() {
+        let mut c = boot();
+        c.discovered.fill(255);
+        c.world.nodes.clear();
+        let hidden_node = crate::voxel::step_tile(c.core_tile, 5, 0);
+        c.world.nodes.push(crate::voxel::SurfaceNode {
+            tile: hidden_node,
+            kind: crate::voxel::block::Block::Wood,
+        });
+        let hidden_road = crate::voxel::step_tile(c.core_tile, 3, 0);
+        c.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::Road,
+            tile: hidden_road,
+        });
+        c.road_decks.insert(hidden_road, c.world.height(hidden_road));
+        c.discovered[hidden_node.index()] = 0;
+        c.discovered[hidden_road.index()] = 0;
+        c.stockpile.add(Resource::StoneBrick, 40);
+        c.stockpile.add(Resource::Dirt, 10);
+        c.blueprints.clear();
+        c.sync_reachable();
+
+        let result = apply_action(&mut c, &GameAction::PlaceRoad);
+        assert!(
+            !result.executed || result.tile.is_none_or(|tile| c.is_tile_discovered(tile)),
+            "action selected hidden tile {:?}: {}",
+            result.tile.unwrap_or(c.core_tile),
+            result.label
+        );
+        assert!(
+            c.blueprints.iter().all(|bp| c.is_tile_discovered(bp.tile)),
+            "queued blueprint behind fog: {:?}",
+            c.blueprints
+        );
+    }
+
+    #[test]
+    fn pavement_knowledge_ignores_hidden_roads_and_tunnels() {
+        let mut c = boot();
+        c.discovered.fill(255);
+        c.buildings.retain(|b| b.kind == Building::ColonyCore);
+        let h = c.world.height(c.core_tile);
+        for d in 0..=3i32 {
+            c.world.set_height(crate::voxel::step_tile(c.core_tile, d, 0), h);
+        }
+        let known_road = crate::voxel::step_tile(c.core_tile, 1, 0);
+        let hidden_road = crate::voxel::step_tile(c.core_tile, 2, 0);
+        let hidden_tunnel = crate::voxel::step_tile(c.core_tile, 3, 0);
+        c.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::Road,
+            tile: known_road,
+        });
+        c.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::Road,
+            tile: hidden_road,
+        });
+        c.road_decks.insert(known_road, h);
+        c.road_decks.insert(hidden_road, h);
+        c.tunnels.insert(hidden_tunnel, h);
+        c.sync_reachable();
+        assert!(c.is_reachable(known_road));
+        assert!(c.is_reachable(hidden_road));
+        assert!(c.is_reachable(hidden_tunnel));
+        c.discovered[hidden_road.index()] = 0;
+        c.discovered[hidden_tunnel.index()] = 0;
+
+        let pavement = pavement_tiles(&c);
+        assert!(pavement.contains(&known_road));
+        assert!(!pavement.contains(&hidden_road));
+        assert!(!pavement.contains(&hidden_tunnel));
+    }
+
+    #[test]
+    fn pavement_knowledge_reachability_ignores_hidden_bridge() {
+        let mut c = boot();
+        c.buildings.retain(|b| b.kind == Building::ColonyCore);
+        let h = c.world.height(c.core_tile);
+        for d in 0..=2i32 {
+            c.world.set_height(crate::voxel::step_tile(c.core_tile, d, 0), h);
+        }
+        let hidden_bridge = crate::voxel::step_tile(c.core_tile, 1, 0);
+        let known_far_road = crate::voxel::step_tile(c.core_tile, 2, 0);
+        for tile in [hidden_bridge, known_far_road] {
+            c.buildings.push(crate::sim::buildings::Placed {
+                kind: Building::Road,
+                tile,
+            });
+            c.road_decks.insert(tile, h);
+        }
+        c.sync_reachable();
+        assert!(c.is_reachable(known_far_road));
+        c.discovered.fill(0);
+        c.discovered[c.core_tile.index()] = 255;
+        c.discovered[known_far_road.index()] = 255;
+
+        let pavement = pavement_tiles(&c);
+        assert!(pavement.contains(&c.core_tile));
+        assert!(
+            !pavement.contains(&known_far_road),
+            "a hidden bridge must not make known infrastructure reachable"
+        );
+    }
+
     #[test]
     fn place_road_caps_at_3_tiles_and_charges_per_tile() {
         let mut c = boot();
@@ -2726,6 +3352,7 @@ mod tests {
         use crate::voxel::{Face, TileCoord};
 
         let mut c = boot();
+        c.discovered.fill(255);
         c.world.nodes.clear();
         // Make every coarse city-site candidate steep except one distant,
         // flat 5x5 plateau. This forces the deterministic site search onto the

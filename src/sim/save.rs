@@ -55,6 +55,8 @@ pub struct ColonySnapshot {
     pub bots: Vec<Bot>,
     pub sculpt_epoch: u64,
     pub mined_total: u32,
+    #[serde(default)]
+    pub quest_step: usize,
     pub tick_count: u64,
     pub sim_seconds: f64,
     pub core_tile: TileCoord,
@@ -119,6 +121,7 @@ impl ColonySnapshot {
             bots: colony.bots.clone(),
             sculpt_epoch: colony.sculpt_epoch,
             mined_total: colony.mined_total,
+            quest_step: colony.quest_step,
             tick_count: colony.tick_count,
             sim_seconds: colony.sim_seconds,
             core_tile: colony.core_tile,
@@ -227,6 +230,7 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         hammer_taps_total: 0,
         last_harvest: None,
         tick_count: snap.tick_count,
+        quest_step: snap.quest_step,
         sim_seconds: snap.sim_seconds,
         core_tile: snap.core_tile,
         next_bot_id: snap.next_bot_id,
@@ -283,6 +287,7 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         col.tunnels.insert(tile, floor_h);
     }
     col.sync_reachable();
+    crate::sim::quests::advance(&mut col);
     // M22 Pass B: loaded bots are settled — re-anchor the visual glide at
     // their saved tile so nothing slides across the planet on load.
     for b in &mut col.bots {
@@ -361,6 +366,7 @@ mod tests {
         assert_eq!(loaded.sim_seconds, c.sim_seconds);
         assert_eq!(loaded.sculpt_epoch, c.sculpt_epoch);
         assert_eq!(loaded.mined_total, c.mined_total);
+        assert_eq!(loaded.quest_step, c.quest_step);
         assert_eq!(loaded.core_tile, c.core_tile);
         assert_eq!(loaded.next_bot_id, c.next_bot_id);
         assert_eq!(loaded.births_total, c.births_total);
@@ -435,5 +441,26 @@ mod tests {
         assert_eq!(default_save_path(), PathBuf::from("saves/colony_save.json"));
         let _ = Face::PosY;
         let _ = BotGenome::random_starter(1, 0);
+    }
+
+    #[test]
+    fn quest_progress_survives_load_and_demolition() {
+        let mut c = Colony::new(42);
+        c.buildings.push(Placed {
+            kind: Building::Sawmill,
+            tile: crate::voxel::step_tile(c.core_tile, 4, 0),
+        });
+        crate::sim::quests::advance(&mut c);
+        assert_eq!(c.quest_step, 1);
+        let path = temp_path("quest_progress");
+        save_colony(&c, &path).expect("save quest progress");
+        let mut loaded = load_colony(&path).expect("load quest progress");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.quest_step, 1);
+        loaded.buildings.retain(|b| b.kind != Building::Sawmill);
+        assert_eq!(loaded.current_quest().step, 2);
+        loaded.tick();
+        assert_eq!(loaded.current_quest().step, 2);
+        assert_eq!(loaded.quest_step, 1);
     }
 }

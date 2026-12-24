@@ -21,12 +21,13 @@
 use crate::sim::actions::{
     GameAction, has_paved_near_node, pavement_tiles, recruit_cost,
 };
-use crate::sim::bot::BotKind;
+use crate::sim::actions::BOT_CAP;
+use crate::sim::bot::{BotKind, PlanningKnowledge, blueprint_workable_with_knowledge};
 use crate::sim::buildings::Building;
 use crate::sim::economy::Resource;
 use crate::sim::tech::Tech;
 use crate::sim::buildings::Placed;
-use crate::sim::Colony;
+use crate::sim::{BOT_CAP_PER_CITY, Colony, MAX_BOT_CAP};
 
 pub struct OptimalAgent;
 
@@ -34,7 +35,9 @@ fn count(colony: &Colony, kind: Building) -> usize {
     colony
         .buildings
         .iter()
-        .filter(|b| b.kind == kind)
+        .filter(|building| {
+            building.kind == kind && colony.is_tile_discovered(building.tile)
+        })
         .count()
 }
 
@@ -49,8 +52,13 @@ fn afford(colony: &Colony, kind: Building) -> bool {
         .all(|&(r, n)| colony.stockpile.has(r, n))
 }
 
-fn recruit_afford(colony: &Colony, kind: BotKind) -> bool {
-    colony.bots.len() < colony.bot_cap()
+fn recruit_afford(
+    colony: &Colony,
+    kind: BotKind,
+    known_bot_count: usize,
+    work_cap: usize,
+) -> bool {
+    known_bot_count < work_cap
         && recruit_cost(kind)
             .iter()
             .all(|&(r, n)| colony.stockpile.has(r, n))
@@ -112,7 +120,8 @@ fn district_targets(cities: usize, research_complete: bool) -> [(Building, usize
 /// 2 once Smelter + ResearchLab are online, then 3..6 as the workforce and
 /// highway network scale up.
 fn desired_cities(colony: &Colony) -> usize {
-    let bots = colony.bots.len();
+    let knowledge = PlanningKnowledge::new(colony);
+    let bots = knowledge.known_bots(&colony.bots).count();
     let roads = count(colony, Building::Road);
     let mut desired = 1;
     if count(colony, Building::ResearchLab) >= 1 && count(colony, Building::Smelter) >= 1 {
@@ -135,171 +144,7 @@ fn desired_cities(colony: &Colony) -> usize {
 
 // ------------------------------------------------------------- M13 quest line
 
-/// One rung of the guided 10-step colony ladder (HUD "NEXT QUEST" block).
-pub struct QuestInfo {
-    pub step: usize,
-    pub total: usize,
-    pub title: String,
-    pub unlocks: String,
-    pub progress: String,
-    pub done: bool,
-}
-
-impl QuestInfo {
-    fn step(step: usize, title: &str, unlocks: &str, progress: String, done: bool) -> Self {
-        Self {
-            step,
-            total: 10,
-            title: title.to_string(),
-            unlocks: unlocks.to_string(),
-            progress,
-            done,
-        }
-    }
-}
-
-/// Every rung of the 10-step ladder (Colony Overview dialog).
-pub fn all_quests(colony: &Colony) -> Vec<QuestInfo> {
-    quest_ladder(colony).into_iter().collect()
-}
-
-fn quest_ladder(colony: &Colony) -> [QuestInfo; 10] {
-    let n = |k: Building| count(colony, k);
-    let res = |r: Resource| colony.stockpile.get(r);
-    let tool = colony.tools.effective();
-    let flag = |ok: bool| if ok { "[x]" } else { "[ ]" };
-    [
-        QuestInfo::step(
-            1,
-            "Build a Sawmill",
-            "Planks for Workshop & Storage",
-            format!(
-                "Sawmill {}/1 | Wood {}/4",
-                n(Building::Sawmill),
-                res(Resource::Wood)
-            ),
-            n(Building::Sawmill) >= 1,
-        ),
-        QuestInfo::step(
-            2,
-            "Build a Workshop",
-            "Tool crafting (WoodPick -> IronPick)",
-            format!(
-                "Workshop {}/1 | Planks {}/6",
-                n(Building::Workshop),
-                res(Resource::Planks)
-            ),
-            n(Building::Workshop) >= 1,
-        ),
-        QuestInfo::step(
-            3,
-            "Craft WoodPick & Build StoneStorage",
-            "Stone voxel mining",
-            format!(
-                "WoodPick {} | StoneStorage {}/1",
-                flag(tool >= 1),
-                n(Building::StoneStorage)
-            ),
-            tool >= 1 && n(Building::StoneStorage) >= 1,
-        ),
-        QuestInfo::step(
-            4,
-            "Build a Stonecutter",
-            "Stone Bricks for Roads & StonePick",
-            format!(
-                "Stonecutter {}/1 | Planks {}/4 | Stone {}/4",
-                n(Building::Stonecutter),
-                res(Resource::Planks),
-                res(Resource::Stone)
-            ),
-            n(Building::Stonecutter) >= 1,
-        ),
-        QuestInfo::step(
-            5,
-            "Pave Roads & Craft StonePick",
-            "Fast bot logistics & Iron mining",
-            format!(
-                "Road {}/2 | StonePick {}",
-                n(Building::Road),
-                flag(tool >= 2)
-            ),
-            n(Building::Road) >= 2 && tool >= 2,
-        ),
-        QuestInfo::step(
-            6,
-            "Build OreStorage & Smelter",
-            "Iron Ore hauling & Iron Ingots",
-            format!(
-                "OreStorage {}/1 | Smelter {}/1",
-                n(Building::OreStorage),
-                n(Building::Smelter)
-            ),
-            n(Building::OreStorage) >= 1 && n(Building::Smelter) >= 1,
-        ),
-        QuestInfo::step(
-            7,
-            "Build a ResearchLab",
-            "Science & Tech Tree",
-            format!(
-                "ResearchLab {}/1 | Planks {}/6 | Bricks {}/6",
-                n(Building::ResearchLab),
-                res(Resource::Planks),
-                res(Resource::StoneBrick)
-            ),
-            n(Building::ResearchLab) >= 1,
-        ),
-        QuestInfo::step(
-            8,
-            "Craft IronPick & Build CrystalStorage",
-            "Aether Crystal mining",
-            format!(
-                "IronPick {} | CrystalStorage {}/1",
-                flag(tool >= 3),
-                n(Building::CrystalStorage)
-            ),
-            tool >= 3 && n(Building::CrystalStorage) >= 1,
-        ),
-        QuestInfo::step(
-            9,
-            "Research Orbital Rocketry & Build Launchpad",
-            "Launchpad & 4-Stage Colony Starship",
-            format!(
-                "OrbitalRocketry {} | Launchpad {}/1",
-                flag(has_tech(colony, Tech::OrbitalRocketry)),
-                n(Building::Launchpad),
-            ),
-            has_tech(colony, Tech::OrbitalRocketry) && n(Building::Launchpad) >= 1,
-        ),
-        QuestInfo::step(
-            10,
-            "Assemble & Launch the Colony Starship",
-            "Age V Starship Program — deploy to a new planet!",
-            format!(
-                "Stage {}/4 | Launched {}",
-                colony.starship_stage.min(4),
-                flag(colony.starship_launched),
-            ),
-            colony.starship_launched,
-        ),
-    ]
-}
-
-/// The player's CURRENT quest: first incomplete rung of the ladder, with
-/// live ASCII progress. All 10 done => "Colony Mastery Complete!".
-pub fn current_quest(colony: &Colony) -> QuestInfo {
-    quest_ladder(colony)
-        .into_iter()
-        .find(|q| !q.done)
-        .unwrap_or_else(|| {
-            QuestInfo::step(
-                10,
-                "Colony Mastery Complete!",
-                "The whole 360° world is yours",
-                "[x] All 10 quests complete".to_string(),
-                true,
-            )
-        })
-}
+pub use crate::sim::quests::{all_quests, current_quest};
 
 impl OptimalAgent {
     /// Decide the next action from the live colony state (all autonomy on).
@@ -317,6 +162,13 @@ impl OptimalAgent {
         auto_roads: bool,
         auto_recruit: bool,
     ) -> GameAction {
+        let knowledge = PlanningKnowledge::new(colony);
+        let known_bot_count = knowledge.known_bots(&colony.bots).count();
+        let known_city_count = colony
+            .city_hubs()
+            .into_iter()
+            .filter(|&tile| knowledge.is_known(tile))
+            .count();
         // ---- 0. M21 SPACE PROGRAM (Age V): once Orbital Rocketry is
         //      researched the ONE Launchpad + the 4 physical starship
         //      stages are the TOP priority. Bank the active purchase's full
@@ -388,7 +240,7 @@ impl OptimalAgent {
         // starter bots, then while the FIRST CityHub is pending, gate extra
         // recruits (6 Planks/bot) on a 12-Plank buffer so surplus Planks bank
         // toward OreStorage/Smelter and CityHub (6/8/2).
-        let cities = colony.city_hubs().len();
+        let cities = known_city_count;
         // ---- 1b. M15 MULTI-CITY EXPANSION: if a new CityHub is affordable
         //      and desired, found it IMMEDIATELY before recruits/roads eat
         //      its 6 Planks + 8 Bricks! ----
@@ -429,20 +281,20 @@ impl OptimalAgent {
         // once eight bots exist do not spend the next 6 Planks on recruits
         // until the stage's reserve plus that recruiting buffer is banked.
         let space_recruit_gate = needed_planks == 0
-            || colony.bots.len() < 8
+            || known_bot_count < 8
             || colony.stockpile.get(Resource::Planks) >= needed_planks + 6;
         let recruit_gate = space_recruit_gate
             && (if core_industry_ready {
-                colony.bots.len() < 6
-                    || (colony.bots.len() < 8 && !saving_city_hub)
+                known_bot_count < 6
+                    || (known_bot_count < 8 && !saving_city_hub)
                     || (!saving_city_hub
                         && (cities >= 2 || colony.stockpile.get(Resource::Planks) >= 12))
             } else {
                 // Grow to 6 bots right after Stonecutter, and up to 8 bots while
                 // keeping a 10-Plank buffer for Lab / OreStorage / Smelter.
-                (colony.bots.len() < 8
+                (known_bot_count < 8
                     && colony.stockpile.get(Resource::Planks) >= 10)
-                    || (colony.bots.len() < 6
+                    || (known_bot_count < 6
                         && count(colony, Building::Stonecutter) >= 1)
             });
 
@@ -453,11 +305,15 @@ impl OptimalAgent {
             && count(colony, Building::Sawmill) >= 1
             && count(colony, Building::Workshop) >= 1
             && count(colony, Building::StoneStorage) >= 1
-            && colony.bots.len() < 12
+            && known_bot_count < 12
             && recruit_gate
         {
+            let early_work_cap = (BOT_CAP
+                + known_city_count.saturating_sub(1) * BOT_CAP_PER_CITY)
+                .min(MAX_BOT_CAP)
+                .min(72);
             for kind in [BotKind::Miner, BotKind::Hauler] {
-                if recruit_afford(colony, kind) {
+                if recruit_afford(colony, kind, known_bot_count, early_work_cap) {
                     return GameAction::RecruitBot(kind);
                 }
             }
@@ -469,34 +325,50 @@ impl OptimalAgent {
         //      earthworks — PlaceRoad lays Cut/Fill (0 StoneBricks) or
         //      Road/Ramp/Tunnel blueprints toward the targets. ----
         let tier = colony.tools.effective();
-        let reachable_need = colony.world.nodes.iter().any(|n| {
+        let reachable_need = colony.known_nodes().any(|n| {
             crate::sim::tools::ToolInventory::can_mine(tier, n.kind)
                 && n.kind.yields().is_some_and(|r| colony.has_storage_for(r))
-                && colony.is_work_reachable(n.tile)
+                && knowledge.is_work_reachable(n.tile)
         });
         // Multi-city fairness: if the Capital's own component has harvesters
         // sitting idle with ZERO reachable nodes AND ZERO workable blueprints
         // on the Capital's continent, trigger PlaceRoad even if a distant
         // 1-bot satellite still has reachable ore!
         let core = colony.core_tile;
-        let core_starved = colony
-            .bots
-            .iter()
-            .any(|b| b.kind.harvests() && !b.is_depleted() && colony.same_component(b.tile, core))
-            && !colony.blueprints.iter().any(|bp| {
-                crate::sim::bot::blueprint_workable(colony, bp)
-                    && colony.can_work_from(core, bp.tile)
+        let core_starved = knowledge
+            .known_bots(&colony.bots)
+            .any(|b| {
+                b.kind.harvests()
+                    && !b.is_depleted()
+                    && knowledge.same_component(b.tile, core)
             })
-            && !colony.world.nodes.iter().any(|n| {
+            && !colony
+                .blueprints
+                .iter()
+                .filter(|bp| knowledge.is_known(bp.tile))
+                .any(|bp| {
+                    blueprint_workable_with_knowledge(colony, &knowledge, bp)
+                        && knowledge.can_work_from(core, bp.tile)
+                })
+            && !colony.known_nodes().any(|n| {
                 crate::sim::tools::ToolInventory::can_mine(tier, n.kind)
                     && n.kind.yields().is_some_and(|r| colony.has_storage_for(r))
-                    && colony.can_work_from(core, n.tile)
+                    && knowledge.can_work_from(core, n.tile)
             });
         // M18 DEADLOCK DETECTOR: when every queued blueprint is a dead ghost
         // (unreachable / unaffordable), `PlaceRoad` must be allowed to fire
         // again so `place_road` can prune them and re-plan a valid corridor.
-        let any_workable_bp = colony.has_any_workable_blueprint();
-        let bp_room = colony.blueprints.len() < 18 || !any_workable_bp;
+        let any_workable_bp = colony
+            .blueprints
+            .iter()
+            .filter(|bp| knowledge.is_known(bp.tile))
+            .any(|bp| blueprint_workable_with_knowledge(colony, &knowledge, bp));
+        let known_blueprint_count = colony
+            .blueprints
+            .iter()
+            .filter(|bp| knowledge.is_known(bp.tile))
+            .count();
+        let bp_room = known_blueprint_count < 18 || !any_workable_bp;
         let bricks_needed = if colony.can_queue_launchpad() {
             16
         } else {
@@ -506,7 +378,7 @@ impl OptimalAgent {
         let cells_needed = if colony.has_orbital_rocketry() { 8 } else { 2 };
         let stone_bricks = colony.stockpile.get(Resource::StoneBrick);
         let launchpad_reserve = colony.can_queue_launchpad() && stone_bricks < 20;
-        let surplus_dirt = colony.stockpile.get(Resource::Dirt) >= 2 && colony.bots.len() >= 6;
+        let surplus_dirt = colony.stockpile.get(Resource::Dirt) >= 2 && known_bot_count >= 6;
         let prerequisite_bricks_needed = count(colony, Building::Stonecutter) >= 1
             && (colony.count_or_planned(Building::OreStorage) == 0
                 || colony.count_or_planned(Building::Smelter) == 0
@@ -591,7 +463,9 @@ impl OptimalAgent {
         //      initial Stonecutter, before road highways drain StoneBricks.
         //      Do not wait for six bots: a small off-road workforce can
         //      otherwise stall on ColonyCore's trickle charge alone. ----
-        let any_low = colony.bots.iter().any(|b| b.is_depleted());
+        let any_low = knowledge
+            .known_bots(&colony.bots)
+            .any(|b| b.is_depleted());
         if auto_build
             && count(colony, Building::Stonecutter) >= 1
             && colony.count_or_planned(Building::ChargingStation) == 0
@@ -785,41 +659,43 @@ impl OptimalAgent {
         // ---- 5. Workforce scaling up to the dynamic city cap (<= 72)
         //      Staff up to three ResearchLabs with Researchers once the core
         //      industry is ready; researchers also recharge depleted teammates. ----
-        let work_cap = colony.bot_cap().min(72);
+        let work_cap = (BOT_CAP
+            + known_city_count.saturating_sub(1) * BOT_CAP_PER_CITY)
+            .min(MAX_BOT_CAP)
+            .min(72);
         let lab_count = count(colony, Building::ResearchLab);
-        let res_count = colony
-            .bots
-            .iter()
+        let res_count = knowledge
+            .known_bots(&colony.bots)
             .filter(|b| b.kind == BotKind::Researcher)
             .count();
         if auto_recruit
-            && colony.bots.len() < work_cap
+            && known_bot_count < work_cap
             && recruit_gate
             && core_industry_ready
-            && colony.bots.len() >= 6
+            && known_bot_count >= 6
             && lab_count >= 1
             && !research_complete
             && res_count < lab_count.min(3)
-            && recruit_afford(colony, BotKind::Researcher)
+            && recruit_afford(colony, BotKind::Researcher, known_bot_count, work_cap)
         {
             return GameAction::RecruitBot(BotKind::Researcher);
         }
-        if auto_recruit && colony.bots.len() < work_cap && recruit_gate {
+        if auto_recruit && known_bot_count < work_cap && recruit_gate {
             for kind in [BotKind::Miner, BotKind::Hauler] {
-                if recruit_afford(colony, kind) {
+                if recruit_afford(colony, kind, known_bot_count, work_cap) {
                     return GameAction::RecruitBot(kind);
                 }
             }
         }
         if auto_recruit
-            && colony.bots.len() < work_cap
+            && known_bot_count < work_cap
             && recruit_gate
             && core_industry_ready
-            && colony.bots.len() >= 6
+            && known_bot_count >= 6
             && lab_count >= 1
             && !research_complete
             && res_count < lab_count.min(3)
-            && recruit_afford(colony, BotKind::Researcher)
+            && recruit_afford(colony, BotKind::Researcher, known_bot_count, work_cap)
         {
             return GameAction::RecruitBot(BotKind::Researcher);
         }
@@ -890,7 +766,13 @@ impl OptimalAgent {
             );
         }
         // M15: satellite city founding in flight (saving / building).
-        let cities = colony.city_hubs().len();
+        let knowledge = PlanningKnowledge::new(colony);
+        let known_bot_count = knowledge.known_bots(&colony.bots).count();
+        let cities = colony
+            .city_hubs()
+            .into_iter()
+            .filter(|&tile| knowledge.is_known(tile))
+            .count();
         let research_complete = colony.tech.next().is_none();
         if count(colony, Building::Smelter) >= 1
             && count(colony, Building::ResearchLab) >= 1
@@ -927,11 +809,12 @@ impl OptimalAgent {
             }
         }
         // Workforce goals.
-        if colony.bots.len() < colony.bot_cap() {
+        let work_cap = (BOT_CAP
+            + cities.saturating_sub(1) * BOT_CAP_PER_CITY)
+            .min(MAX_BOT_CAP);
+        if known_bot_count < work_cap {
             return format!(
-                "Recruiting bots ({}/{})",
-                colony.bots.len(),
-                colony.bot_cap()
+                "Recruiting bots ({known_bot_count}/{work_cap})"
             );
         }
         "Mastering the planet".to_string()
@@ -965,14 +848,19 @@ impl OptimalAgent {
         if has(Building::AetherRefinery) {
             out.push("AetherRefinery online".into());
         }
-        let cities = colony.city_hubs().len();
+        let knowledge = PlanningKnowledge::new(colony);
+        let cities = colony
+            .city_hubs()
+            .into_iter()
+            .filter(|&tile| knowledge.is_known(tile))
+            .count();
         if cities >= 2 {
             out.push(format!("{cities} Cities founded"));
         }
         if has_tech(colony, Tech::PlanetaryUnity) {
             out.push("Planetary Unity mastered".into());
         }
-        if colony.bots.len() >= 16 {
+        if knowledge.known_bots(&colony.bots).count() >= 16 {
             out.push("16+ bot workforce".into());
         }
         out
@@ -1182,7 +1070,7 @@ mod tests {
                 blueprints_seen = blueprints_seen.max(c.blueprints.len());
                 // Anti-stall probe: a non-empty queue of DEAD blueprints with
                 // zero reachable resources is exactly the old deadlock.
-                let reachable_need = c.world.nodes.iter().any(|n| {
+                let reachable_need = c.known_nodes().any(|n| {
                     crate::sim::tools::ToolInventory::can_mine(c.tools.effective(), n.kind)
                         && n.kind.yields().is_some_and(|r| c.has_storage_for(r))
                         && c.is_work_reachable(n.tile)
@@ -1191,7 +1079,7 @@ mod tests {
                     stalls += 1;
                 }
             }
-            let reachable_end = c.world.nodes.iter().any(|n| {
+            let reachable_end = c.known_nodes().any(|n| {
                 crate::sim::tools::ToolInventory::can_mine(c.tools.effective(), n.kind)
                     && n.kind.yields().is_some_and(|r| c.has_storage_for(r))
                     && c.is_work_reachable(n.tile)
@@ -1267,6 +1155,23 @@ mod tests {
         c.tech.add_science(60);
         let m = OptimalAgent::colony_milestones(&c);
         assert!(m.iter().any(|s| s.contains("Research network")), "{m:?}");
+    }
+
+    #[test]
+    fn quest_progress_does_not_regress_when_a_structure_is_removed() {
+        let mut c = boot();
+        c.buildings.push(Placed {
+            kind: Building::Sawmill,
+            tile: crate::voxel::step_tile(c.core_tile, 4, 0),
+        });
+        c.tick();
+        assert_eq!(current_quest(&c).step, 2);
+        c.buildings.retain(|b| b.kind != Building::Sawmill);
+        assert_eq!(
+            current_quest(&c).step,
+            2,
+            "an earned quest must stay earned after demolition"
+        );
     }
 
     #[test]
@@ -1381,5 +1286,82 @@ mod tests {
         assert!(c.can_launch_starship());
         let a = OptimalAgent::decide(&c);
         assert!(!matches!(a, GameAction::BuildRocketStage), "{a:?}");
+    }
+
+    #[test]
+    fn hidden_buildings_and_blueprints_do_not_count_as_known_duplicates() {
+        let mut c = boot();
+        c.discovered.fill(0);
+        let tile = crate::voxel::step_tile(c.core_tile, 3, 0);
+        c.reveal_disc(c.core_tile, 1, 255);
+        c.buildings.clear();
+        c.blueprints.clear();
+        assert_eq!(c.count_or_planned(Building::ChargingStation), 0);
+        c.buildings.push(Placed {
+            kind: Building::ChargingStation,
+            tile,
+        });
+        assert_eq!(
+            c.count_or_planned(Building::ChargingStation),
+            0,
+            "hidden built charger must not become planner knowledge"
+        );
+        c.buildings.clear();
+        c.blueprints.push(crate::sim::buildings::Blueprint {
+            tile,
+            kind: crate::sim::buildings::BlueprintKind::Build {
+                kind: Building::ChargingStation,
+            },
+            progress: 0.0,
+        });
+        assert_eq!(
+            c.count_or_planned(Building::ChargingStation),
+            0,
+            "hidden charger blueprint must not become planner knowledge"
+        );
+    }
+
+    #[test]
+    fn optimal_reachability_does_not_use_hidden_nodes() {
+        let mut c = boot();
+        let core = c.core_tile;
+        let goal = crate::voxel::step_tile(core, 4, 0);
+        c.discovered.fill(0);
+        c.reveal_disc(core, 1, 255);
+        c.reveal_disc(goal, 0, 255);
+        let h = c.world.height(core);
+        for d in 0..=4 {
+            c.world.set_height(crate::voxel::step_tile(core, d, 0), h);
+        }
+        c.world.nodes.clear();
+        c.world.add_node(crate::voxel::SurfaceNode {
+            tile: goal,
+            kind: crate::voxel::block::Block::Stone,
+        });
+        c.buildings.push(Placed {
+            kind: Building::StoneStorage,
+            tile: core,
+        });
+        c.buildings.push(Placed {
+            kind: Building::Stonecutter,
+            tile: core,
+        });
+        c.tools.crafted = 2;
+        c.bots.clear();
+        c.stockpile.counts.clear();
+        c.stockpile.add(Resource::Wood, 1);
+        c.stockpile.add(Resource::Stone, 1);
+        c.sync_reachable();
+        assert!(c.has_storage_for(Resource::Stone));
+        assert!(
+            c.is_work_reachable(goal),
+            "fixture must make the physical fog leak observable"
+        );
+
+        assert_eq!(
+            OptimalAgent::decide_filtered(&c, true, true, false),
+            GameAction::PlaceRoad,
+            "a known node behind fog must not be treated as reachable"
+        );
     }
 }

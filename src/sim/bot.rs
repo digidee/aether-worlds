@@ -17,11 +17,13 @@
 
 use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
+use std::collections::VecDeque;
 
 use crate::sim::buildings::BlueprintKind;
 use crate::sim::economy::Resource;
 use crate::sim::pathfinding::{
-    find_path_to_reach_nav, greedy_step_toward_nav, is_paved, tile_move_speed,
+    KnowledgeNav, KnowledgeWorld, Navigation, Surface, can_step, find_path_to_reach_nav,
+    greedy_step_toward_nav, is_paved, nav_passable, neighbors_raw, tile_move_speed,
 };
 use crate::sim::tools::ToolInventory;
 use crate::voxel::TileCoord;
@@ -540,6 +542,162 @@ impl Bot {
     }
 }
 
+/// Discovery-only planning state. The snapshot owns its data, so it can be
+/// reused during a tick without borrowing the mutable physical colony.
+pub struct PlanningKnowledge {
+    world: KnowledgeWorld,
+    nav: KnowledgeNav,
+    hubs: Vec<TileCoord>,
+    components: Vec<u16>,
+}
+
+impl PlanningKnowledge {
+    pub fn new(colony: &crate::sim::Colony) -> Self {
+        let world = KnowledgeWorld::new(&colony.world, &colony.discovered);
+        let ramps = colony.ramp_tiles();
+        let nav = KnowledgeNav::new(
+            &world,
+            &colony.road_decks,
+            &ramps,
+            &colony.tunnels,
+        );
+        let hubs = colony
+            .city_hubs()
+            .into_iter()
+            .filter(|&tile| world.is_known(tile))
+            .collect();
+        let tile_count = colony.world.heights.len();
+        let mut components = vec![0u16; tile_count];
+        let mut next_component = 1u16;
+        let mut queue = VecDeque::new();
+        for face in crate::voxel::Face::ALL {
+            for u in 0..crate::voxel::FACE_N {
+                for v in 0..crate::voxel::FACE_N {
+                    let start = TileCoord::new(face, u, v);
+                    let start_idx = start.index();
+                    if components[start_idx] != 0
+                        || !world.is_known(start)
+                        || !nav_passable(&world, start, &nav)
+                    {
+                        continue;
+                    }
+                    let component = next_component;
+                    next_component = next_component.saturating_add(1);
+                    components[start_idx] = component;
+                    queue.push_back(start);
+                    while let Some(cur) = queue.pop_front() {
+                        for nb in neighbors_raw(cur) {
+                            let idx = nb.index();
+                            if idx >= tile_count
+                                || components[idx] != 0
+                                || !can_step(&world, cur, nb, &nav)
+                            {
+                                continue;
+                            }
+                            components[idx] = component;
+                            queue.push_back(nb);
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            world,
+            nav,
+            hubs,
+            components,
+        }
+    }
+
+    pub fn is_known(&self, tile: TileCoord) -> bool {
+        self.world.is_known(tile)
+    }
+
+    /// Known bots only: hidden workforce must not influence automatic decisions.
+    pub fn known_bots<'a>(
+        &self,
+        bots: &'a [crate::sim::bot::Bot],
+    ) -> impl Iterator<Item = &'a crate::sim::bot::Bot> {
+        bots.iter().filter(|bot| self.is_known(bot.tile))
+    }
+
+    fn knowledge_reaches(&self, start: TileCoord, goal: TileCoord) -> bool {
+        if !self.world.is_known(start)
+            || !self.world.is_known(goal)
+            || !nav_passable(&self.world, start, &self.nav)
+            || !nav_passable(&self.world, goal, &self.nav)
+        {
+            return false;
+        }
+        let start_component = self.components[start.index()];
+        start_component != 0 && start_component == self.components[goal.index()]
+    }
+
+    /// Knowledge-only equivalent of `Colony::same_component`.
+    pub fn same_component(&self, a: TileCoord, b: TileCoord) -> bool {
+        if !self.world.is_known(a) || !self.world.is_known(b) {
+            return false;
+        }
+        if nav_passable(&self.world, a, &self.nav) {
+            self.knowledge_reaches(a, b)
+        } else {
+            // Match the physical work-reachability rule for a bot standing on
+            // a non-walkable tile: an adjacent walkable component can work.
+            neighbors_raw(a)
+                .into_iter()
+                .any(|nb| self.knowledge_reaches(nb, b))
+        }
+    }
+
+    /// Knowledge-only equivalent of `Colony::can_work_from`.
+    pub fn can_work_from(&self, from: TileCoord, work: TileCoord) -> bool {
+        self.same_component(from, work)
+            || [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)]
+                .iter()
+                .any(|&(du, dv)| self.same_component(from, crate::voxel::step_tile(work, du, dv)))
+    }
+
+    /// Knowledge-only equivalent of `Colony::is_reachable`: the tile itself,
+    /// not an adjacent work tile, must connect to a known city hub.
+    pub fn is_reachable(&self, tile: TileCoord) -> bool {
+        self.world.is_known(tile)
+            && self.hubs.iter().any(|&hub| self.knowledge_reaches(hub, tile))
+    }
+
+    /// Knowledge-only equivalent of `Colony::is_work_reachable`.
+    pub fn is_work_reachable(&self, tile: TileCoord) -> bool {
+        self.world.is_known(tile)
+            && self.hubs.iter().any(|&hub| self.can_work_from(hub, tile))
+    }
+
+    pub fn path_to_reach(
+        &self,
+        start: TileCoord,
+        goal: TileCoord,
+        road_affinity: f32,
+        max_nodes: usize,
+    ) -> Option<Vec<TileCoord>> {
+        if !self.world.is_known(start) || !self.world.is_known(goal) {
+            return None;
+        }
+        find_path_to_reach_nav(
+            &self.world,
+            start,
+            goal,
+            &self.nav,
+            road_affinity,
+            max_nodes,
+        )
+    }
+
+    pub fn greedy_step(&self, from: TileCoord, goal: TileCoord) -> Option<TileCoord> {
+        if !self.world.is_known(from) || !self.world.is_known(goal) {
+            return None;
+        }
+        greedy_step_toward_nav(&self.world, from, goal, &self.nav)
+    }
+}
+
 /// Harvest reach: standing on the node tile or a 4-connected neighbor
 /// (uses cross-face `heuristic` so deposits right across cube seams work).
 fn in_reach(a: TileCoord, b: TileCoord) -> bool {
@@ -563,12 +721,22 @@ fn pick_target_and_path(
     bot_idx: usize,
     genome: BotGenome,
 ) -> Option<(TileCoord, Vec<TileCoord>)> {
+    let knowledge = PlanningKnowledge::new(colony);
+    pick_target_and_path_with_knowledge(colony, &knowledge, bot_tile, tier, bot_idx, genome)
+}
+
+fn pick_target_and_path_with_knowledge(
+    colony: &crate::sim::Colony,
+    knowledge: &PlanningKnowledge,
+    bot_tile: TileCoord,
+    tier: u8,
+    bot_idx: usize,
+    genome: BotGenome,
+) -> Option<(TileCoord, Vec<TileCoord>)> {
     let mut scored: Vec<(i64, usize, TileCoord)> = Vec::new();
-    for n in &colony.world.nodes {
-        // M17: work-reachable in the bot's OWN connected component (O(1)) —
-        // raised mineral voxels are mined from an adjacent flat tile, and
-        // bots on Continent #1 never waste A* on unbridged Continent #2 nodes.
-        if !colony.can_work_from(bot_tile, n.tile) {
+    for n in colony.known_nodes() {
+        // Only the discovered planning graph may establish work reachability.
+        if !knowledge.can_work_from(bot_tile, n.tile) {
             continue;
         }
         if !ToolInventory::can_mine(tier, n.kind) {
@@ -603,21 +771,12 @@ fn pick_target_and_path(
     scored.sort_by_key(|&(s, idx, _)| (s, idx));
     // M15: route with the bot's own ROAD AFFINITY gene (high = hug paved
     // roads & bridges, low = cut straight cross-country). M17: strictly
-    // flat-only reach routing (decks/ramps/tunnels).
-    let ramps = colony.ramp_tiles();
-    let nav = colony.nav_layers_with(&ramps);
+    // flat-only reach routing (decks/ramps/tunnels), using discovered tiles only.
     for &(_, _, tile) in &scored {
-        if in_reach(bot_tile, tile) {
+        if knowledge.is_known(bot_tile) && in_reach(bot_tile, tile) {
             return Some((tile, Vec::new()));
         }
-        if let Some(p) = find_path_to_reach_nav(
-            &colony.world,
-            bot_tile,
-            tile,
-            &nav,
-            genome.road_affinity,
-            4_000,
-        ) {
+        if let Some(p) = knowledge.path_to_reach(bot_tile, tile, genome.road_affinity, 4_000) {
             return Some((tile, p.into_iter().skip(1).collect()));
         }
     }
@@ -653,8 +812,9 @@ pub fn neutral_genome() -> BotGenome {
 
 /// M14: another eligible node of the SAME resource within `radius` tiles —
 /// the multi-carry "keep stocking up" trigger.
-fn same_resource_nearby(
+fn same_resource_nearby_with_knowledge(
     colony: &crate::sim::Colony,
+    knowledge: &PlanningKnowledge,
     from: TileCoord,
     res: Resource,
     tier: u8,
@@ -662,14 +822,12 @@ fn same_resource_nearby(
 ) -> Option<TileCoord> {
     let r = radius.max(0) as usize;
     colony
-        .world
-        .nodes
-        .iter()
+        .known_nodes()
         .filter(|n| {
             n.kind.yields() == Some(res)
                 && ToolInventory::can_mine(tier, n.kind)
                 && crate::sim::pathfinding::heuristic(from, n.tile) <= r
-                && colony.can_work_from(from, n.tile)
+                && knowledge.can_work_from(from, n.tile)
         })
         .min_by_key(|n| crate::sim::pathfinding::heuristic(from, n.tile))
         .map(|n| n.tile)
@@ -694,26 +852,42 @@ fn walk_toward(
     goal: TileCoord,
     genome: BotGenome,
 ) -> bool {
+    let knowledge = PlanningKnowledge::new(colony);
+    walk_toward_with_knowledge(colony, &knowledge, bot, goal, genome)
+}
+
+fn walk_toward_with_knowledge(
+    colony: &crate::sim::Colony,
+    knowledge: &PlanningKnowledge,
+    bot: &mut Bot,
+    goal: TileCoord,
+    genome: BotGenome,
+) -> bool {
+    if !knowledge.is_known(goal) {
+        bot.path.clear();
+        bot.target = None;
+        return false;
+    }
+    if !bot.path.is_empty() {
+        let valid = knowledge.is_known(bot.tile)
+            && bot.path.iter().all(|&next| knowledge.is_known(next));
+        if !valid {
+            bot.path.clear();
+            bot.target = None;
+            bot.move_accum = 0.0;
+        }
+    }
     if bot.path.is_empty() {
         if bot.move_accum < 0.0 {
             bot.move_accum = (bot.move_accum + 1.0).min(0.0);
             return false;
         }
-        let ramps = colony.ramp_tiles();
-        let nav = colony.nav_layers_with(&ramps);
-        match find_path_to_reach_nav(
-            &colony.world,
-            bot.tile,
-            goal,
-            &nav,
-            genome.road_affinity,
-            4_000,
-        ) {
+        match knowledge.path_to_reach(bot.tile, goal, genome.road_affinity, 4_000) {
             Some(p) => bot.path = p.into_iter().skip(1).collect(),
             // M17: strictly flat-only greedy step fallback (NEVER climbs cliffs)
             // plus brief backoff if no closer flat step exists so stranded bots
             // never spin A* every tick.
-            None => match greedy_step_toward_nav(&colony.world, bot.tile, goal, &nav) {
+            None => match knowledge.greedy_step(bot.tile, goal) {
                 Some(nb)
                     if crate::sim::pathfinding::heuristic(nb, goal)
                         < crate::sim::pathfinding::heuristic(bot.tile, goal) =>
@@ -735,20 +909,18 @@ fn walk_toward(
         // fractionally; whole units pop path steps. M17: Road decks, Ramps
         // and Tunnel floors all count as paved. M19: DeepFrost slows the
         // OFF-ROAD base speed (paved roads keep the full speed).
-        let ramps = colony.ramp_tiles();
-        let nav = colony.nav_layers_with(&ramps);
-        let paved = is_paved(bot.tile, &nav);
-        let mut base_speed = tile_move_speed(&colony.world, bot.tile, paved);
+        let paved = is_paved(bot.tile, &knowledge.nav);
+        let mut base_speed = tile_move_speed(&knowledge.world, bot.tile, paved);
         if paved && genome.niche() == EvoNiche::BridgeRunner {
             base_speed *= 1.30;
         }
-        let surface = colony.world.surface_block(bot.tile);
+        let surface = knowledge.world.surface_block(bot.tile);
         let rocky = matches!(
             surface,
             crate::voxel::block::Block::Stone
                 | crate::voxel::block::Block::Snow
                 | crate::voxel::block::Block::Ice
-        ) || colony.tunnels.contains_key(&bot.tile);
+        ) || knowledge.nav.tunnel_floor(bot.tile).is_some();
         if rocky && genome.niche() == EvoNiche::TunnelDriller {
             base_speed *= 1.25;
         }
@@ -788,7 +960,17 @@ fn walk_toward(
 /// M17: is blueprint `bp` physically workable right now — reachable (tile
 /// or a 4-neighbour) AND affordable with real resources/tools?
 pub fn blueprint_workable(colony: &crate::sim::Colony, bp: &crate::sim::buildings::Blueprint) -> bool {
-    if !colony.is_work_reachable(bp.tile) {
+    let knowledge = PlanningKnowledge::new(colony);
+    blueprint_workable_with_knowledge(colony, &knowledge, bp)
+}
+
+/// Variant used by a tick that already has a discovery snapshot.
+pub fn blueprint_workable_with_knowledge(
+    colony: &crate::sim::Colony,
+    knowledge: &PlanningKnowledge,
+    bp: &crate::sim::buildings::Blueprint,
+) -> bool {
+    if !knowledge.is_known(bp.tile) || !knowledge.is_work_reachable(bp.tile) {
         return false;
     }
     match bp.kind {
@@ -836,7 +1018,7 @@ fn complete_blueprint(
             colony.world.set_height(bp.tile, h.saturating_sub(1));
             // Excavated material: preserve a harvestable node's real yield
             // when its storage exists, otherwise use the usual excavation yield.
-            if let Some(res) = node_yield && colony.has_storage_for(res) {
+            if let Some(res) = node_yield && colony.has_physical_storage_for(res) {
                 colony.stockpile.add(res, 1);
             } else if matches!(
                 block,
@@ -954,11 +1136,12 @@ fn engineering_tick(colony: &mut crate::sim::Colony, bot: &mut Bot, bot_idx: usi
         return false;
     }
     let tier = colony.tools.effective();
-    let nodes_nearby = colony.world.nodes.iter().any(|n| {
+    let knowledge = PlanningKnowledge::new(colony);
+    let nodes_nearby = colony.known_nodes().any(|n| {
         ToolInventory::can_mine(tier, n.kind)
             && n.kind.yields().is_some_and(|r| colony.has_storage_for(r))
             && crate::sim::pathfinding::heuristic(bot.tile, n.tile) <= 12
-            && colony.can_work_from(bot.tile, n.tile)
+            && knowledge.can_work_from(bot.tile, n.tile)
     });
     // M20/M21: a PAID building site or starship stage outranks everything
     // — ANY awake, empty-handed harvester (even odd-indexed bots!) works
@@ -979,9 +1162,7 @@ fn engineering_tick(colony: &mut crate::sim::Colony, bot: &mut Bot, bot_idx: usi
     // for 700 ticks).
     let small_wood_scarce = colony.bots.len() <= 6
         && colony
-            .world
-            .nodes
-            .iter()
+            .known_nodes()
             .filter(|n| n.kind == crate::voxel::block::Block::Wood)
             .count()
             < 4;
@@ -999,7 +1180,8 @@ fn engineering_tick(colony: &mut crate::sim::Colony, bot: &mut Bot, bot_idx: usi
         .iter()
         .enumerate()
         .filter(|(_, bp)| {
-            blueprint_workable(colony, bp) && colony.can_work_from(bot.tile, bp.tile)
+            blueprint_workable_with_knowledge(colony, &knowledge, bp)
+                && knowledge.can_work_from(bot.tile, bp.tile)
         })
         .map(|(idx, bp)| (idx, bp.tile))
         .collect();
@@ -1011,11 +1193,9 @@ fn engineering_tick(colony: &mut crate::sim::Colony, bot: &mut Bot, bot_idx: usi
         )
     });
 
-    let ramps = colony.ramp_tiles();
-    let nav = colony.nav_layers_with(&ramps);
     let genome = bot.genome;
     for (bp_idx, bp_tile) in candidates.into_iter().take(6) {
-        if in_reach(bot.tile, bp_tile) {
+        if knowledge.is_known(bot.tile) && in_reach(bot.tile, bp_tile) {
             // In reach: accumulate construction work (live sparks via last_harvest).
             let bp = &mut colony.blueprints[bp_idx];
             let mut power = bot.genome.mining_power;
@@ -1035,21 +1215,19 @@ fn engineering_tick(colony: &mut crate::sim::Colony, bot: &mut Bot, bot_idx: usi
         }
 
         if bot.target == Some(bp_tile) && !bot.path.is_empty() {
-            walk_toward(colony, bot, bp_tile, genome);
+            walk_toward_with_knowledge(colony, &knowledge, bot, bp_tile, genome);
             return true; // handled: engineer en route (claim the tick!)
         }
 
-        if let Some(path) = find_path_to_reach_nav(
-            &colony.world,
+        if let Some(path) = knowledge.path_to_reach(
             bot.tile,
             bp_tile,
-            &nav,
             genome.road_affinity,
             4_000,
         ) {
             bot.target = Some(bp_tile);
             bot.path = path.into_iter().skip(1).collect();
-            walk_toward(colony, bot, bp_tile, genome);
+            walk_toward_with_knowledge(colony, &knowledge, bot, bp_tile, genome);
             return true; // handled: engineer en route (claim the tick!)
         }
     }
@@ -1081,10 +1259,17 @@ fn recharge_tick(colony: &mut crate::sim::Colony) {
     let chargers: Vec<TileCoord> = colony
         .buildings
         .iter()
-        .filter(|b| b.kind == crate::sim::buildings::Building::ChargingStation)
+        .filter(|b| {
+            b.kind == crate::sim::buildings::Building::ChargingStation
+                && colony.is_tile_discovered(b.tile)
+        })
         .map(|b| b.tile)
         .collect();
-    let hubs = colony.city_hubs();
+    let hubs: Vec<TileCoord> = colony
+        .city_hubs()
+        .into_iter()
+        .filter(|&tile| colony.is_tile_discovered(tile))
+        .collect();
     if chargers.is_empty() && hubs.is_empty() {
         return;
     }
@@ -1222,6 +1407,7 @@ pub fn harvest_tick_with_roads(
         bot.mining_accum = 0.0;
         return false;
     }
+    let knowledge = PlanningKnowledge::new(colony);
 
     // Select one rescue destination for this tick. Medics can leave from the
     // normal donor threshold and cover a 12-tile field-rescue radius; other
@@ -1232,7 +1418,9 @@ pub fn harvest_tick_with_roads(
     let rescue_target = if bot.carrying.is_none() && bot.energy >= rescue_threshold {
         stranded
             .iter()
-            .filter(|&&t| t != bot.tile && colony.is_reachable(t))
+            .filter(|&&t| {
+                t != bot.tile && knowledge.can_work_from(bot.tile, t)
+            })
             .filter(|&&t| crate::sim::pathfinding::heuristic(bot.tile, t) <= rescue_range)
             .min_by_key(|&&t| crate::sim::pathfinding::heuristic(bot.tile, t))
             .copied()
@@ -1253,7 +1441,8 @@ pub fn harvest_tick_with_roads(
         let mut best_pad: Option<(usize, TileCoord, usize, bool)> = None;
         for b in &colony.buildings {
             if b.kind == crate::sim::buildings::Building::ChargingStation
-                && colony.same_component(bot.tile, b.tile)
+                && knowledge.is_known(b.tile)
+                && knowledge.same_component(bot.tile, b.tile)
             {
                 let d = crate::sim::pathfinding::heuristic(bot.tile, b.tile);
                 let score = d.saturating_sub(12);
@@ -1263,7 +1452,7 @@ pub fn harvest_tick_with_roads(
             }
         }
         for hub in colony.city_hubs() {
-            if !colony.same_component(bot.tile, hub) {
+            if !knowledge.is_known(hub) || !knowledge.same_component(bot.tile, hub) {
                 continue;
             }
             let d = crate::sim::pathfinding::heuristic(bot.tile, hub);
@@ -1283,7 +1472,7 @@ pub fn harvest_tick_with_roads(
                         bot.path.clear();
                     }
                     let genome = bot.genome;
-                    walk_toward(colony, bot, pad, genome);
+                    walk_toward_with_knowledge(colony, &knowledge, bot, pad, genome);
                 }
                 return false; // charging toward resume threshold
             }
@@ -1301,7 +1490,7 @@ pub fn harvest_tick_with_roads(
             bot.path.clear();
         }
         let genome = bot.genome;
-        walk_toward(colony, bot, stranded_tile, genome);
+        walk_toward_with_knowledge(colony, &knowledge, bot, stranded_tile, genome);
         return false;
     }
 
@@ -1319,21 +1508,30 @@ pub fn harvest_tick_with_roads(
         // while its pack has room and it is not yet aging.
         let top_up = amt < cap
             && !bot.aging()
-            && same_resource_nearby(colony, bot.tile, res, bot.tier, 6).is_some();
+            && same_resource_nearby_with_knowledge(
+                colony,
+                &knowledge,
+                bot.tile,
+                res,
+                bot.tier,
+                6,
+            )
+            .is_some();
         if !top_up {
             let Some(storage) = colony
                 .buildings
                 .iter()
                 .filter(|b| {
                     b.kind.storage_resource() == Some(res)
-                        && colony.same_component(bot.tile, b.tile)
+                        && knowledge.is_known(b.tile)
+                        && knowledge.same_component(bot.tile, b.tile)
                 })
                 .min_by_key(|b| crate::sim::pathfinding::heuristic(bot.tile, b.tile))
                 .map(|b| b.tile)
             else {
                 return false; // no reachable storage for this resource yet: wait
             };
-            if in_reach(bot.tile, storage) {
+            if knowledge.is_known(bot.tile) && in_reach(bot.tile, storage) {
                 // Deposit ALL carried units at once.
                 colony.stockpile.add(res, amt);
                 colony.mined_total += amt;
@@ -1351,12 +1549,19 @@ pub fn harvest_tick_with_roads(
                 return true; // deposited!
             }
             let genome = bot.genome;
-            walk_toward(colony, bot, storage, genome);
+            walk_toward_with_knowledge(colony, &knowledge, bot, storage, genome);
             return false;
         }
         // Keep harvesting: pin the target to the nearest same-resource node
         // (walk to it if out of reach, mine it right away if in reach).
-        if let Some(n) = same_resource_nearby(colony, bot.tile, res, bot.tier, 6)
+        if let Some(n) = same_resource_nearby_with_knowledge(
+            colony,
+            &knowledge,
+            bot.tile,
+            res,
+            bot.tier,
+            6,
+        )
             && bot.target != Some(n)
         {
             bot.target = Some(n);
@@ -1368,11 +1573,17 @@ pub fn harvest_tick_with_roads(
     // M19: a CityHub target is a VALID migration destination (pioneer
     // walks reinforce empty satellite cities) — keep it, don't re-pick.
     let need_new_target = bot.target.is_none_or(|t| {
-        colony.world.node_at(t).is_none_or(|n| {
+        if !colony.is_tile_discovered(t) {
+            return true;
+        }
+        let cityhub = colony.buildings.iter().any(|b| {
+            knowledge.is_known(b.tile)
+                && b.kind == crate::sim::buildings::Building::CityHub
+                && b.tile == t
+        });
+        !cityhub && colony.world.node_at(t).is_none_or(|n| {
             !ToolInventory::can_mine(bot.tier, n.kind)
                 || n.kind.yields().is_none_or(|r| !colony.has_storage_for(r))
-        }) && !colony.buildings.iter().any(|b| {
-            b.kind == crate::sim::buildings::Building::CityHub && b.tile == t
         })
     });
     if need_new_target {
@@ -1385,8 +1596,14 @@ pub fn harvest_tick_with_roads(
         }
         bot.mining_accum = 0.0;
         let genome = bot.genome;
-        if let Some((t, path)) = pick_target_and_path(colony, bot.tile, bot.tier, bot_idx, genome)
-        {
+        if let Some((t, path)) = pick_target_and_path_with_knowledge(
+            colony,
+            &knowledge,
+            bot.tile,
+            bot.tier,
+            bot_idx,
+            genome,
+        ) {
             bot.target = Some(t);
             bot.path = path;
         } else {
@@ -1399,15 +1616,22 @@ pub fn harvest_tick_with_roads(
     let Some(target) = bot.target else { return false };
 
     // ---- Phase 3: walk & multi-tick mining ----
-    if !in_reach(bot.tile, target) {
+    if !knowledge.is_known(bot.tile) || !in_reach(bot.tile, target) {
         bot.mining_accum = 0.0;
         let genome = bot.genome;
-        walk_toward(colony, bot, target, genome);
+        walk_toward_with_knowledge(colony, &knowledge, bot, target, genome);
         return false;
     }
 
     // In reach: mine the node over `mining_duration` ticks (scaled by the
     // bot's MINING POWER gene).
+    // A target may have been assigned before discovery changed; never mine a
+    // resource that the colony has not surveyed yet.
+    if !colony.is_tile_discovered(target) {
+        bot.target = None;
+        bot.path.clear();
+        return false;
+    }
     let Some(node) = colony.world.node_at(target) else {
         bot.target = None;
         return false;
@@ -1481,12 +1705,14 @@ pub fn harvest_tick_with_roads(
 /// visibly walk between ResearchLabs and the plateau perimeter instead of
 /// standing motionless inside ColonyCore.
 pub fn patrol_tick(colony: &crate::sim::Colony, bot: &mut Bot, bot_idx: usize) {
+    let knowledge = PlanningKnowledge::new(colony);
     let local_labs: Vec<TileCoord> = colony
         .buildings
         .iter()
         .filter(|b| {
             b.kind == crate::sim::buildings::Building::ResearchLab
-                && colony.same_component(bot.tile, b.tile)
+                && knowledge.is_known(b.tile)
+                && knowledge.same_component(bot.tile, b.tile)
         })
         .map(|b| b.tile)
         .collect();
@@ -1496,7 +1722,7 @@ pub fn patrol_tick(colony: &crate::sim::Colony, bot: &mut Bot, bot_idx: usize) {
         colony
             .city_hubs()
             .into_iter()
-            .find(|&h| colony.same_component(bot.tile, h))
+            .find(|&h| knowledge.is_known(h) && knowledge.same_component(bot.tile, h))
             .unwrap_or(colony.core_tile)
     };
     let phase = ((colony.tick_count / 24) + bot_idx as u64) % 4;
@@ -1507,16 +1733,16 @@ pub fn patrol_tick(colony: &crate::sim::Colony, bot: &mut Bot, bot_idx: usize) {
         _ => (2, -2),
     };
     let goal = crate::voxel::step_tile(anchor, du, dv);
-    if !colony.same_component(bot.tile, goal) {
+    if !knowledge.same_component(bot.tile, goal) {
         return;
     }
-    if !in_reach(bot.tile, goal) {
+    if !knowledge.is_known(bot.tile) || !in_reach(bot.tile, goal) {
         if bot.target != Some(goal) {
             bot.target = Some(goal);
             bot.path.clear();
         }
         let genome = bot.genome;
-        walk_toward(colony, bot, goal, genome);
+        walk_toward_with_knowledge(colony, &knowledge, bot, goal, genome);
     }
 }
 
@@ -1630,6 +1856,7 @@ mod tests {
             .find(|n| n.kind == Block::Wood)
             .map(|n| n.tile)
             .expect("starter trees");
+        col.reveal_disc(wood_near, 0, 255);
         let picked = pick_target(&col, wood_near, 0, 0).expect("a Wood node");
         assert_eq!(
             col.world.node_at(picked).map(|n| n.kind),
@@ -1649,11 +1876,103 @@ mod tests {
             .find(|n| n.kind == Block::Stone && col.is_reachable(n.tile))
             .map(|n| n.tile)
             .expect("starter boulders");
+        col.reveal_disc(stone_near, 0, 255);
         let picked2 = pick_target(&col, stone_near, 1, 0).expect("stone eligible");
         assert!(col.world.node_at(picked2).is_some());
         // Tier 0 still cannot mine Stone: pick_target must return a Wood node.
         let picked3 = pick_target(&col, stone_near, 0, 0).expect("wood eligible");
         assert_eq!(col.world.node_at(picked3).map(|n| n.kind), Some(Block::Wood));
+    }
+
+    #[test]
+    fn target_selection_requires_discovered_tiles() {
+        let mut col = crate::sim::Colony::new(3);
+        let bot_tile = col.bots[0].tile;
+        let near = step_tile(bot_tile, 1, 0);
+        col.world.nodes.clear();
+        col.discovered.fill(0);
+        col.reveal_disc(step_tile(col.core_tile, 2, 0), 0, 255);
+        col.world.add_node(crate::voxel::SurfaceNode {
+            tile: near,
+            kind: Block::Wood,
+        });
+
+        assert_eq!(pick_target(&col, bot_tile, 0, 0), None);
+        col.reveal_disc(near, 1, 255);
+        assert_eq!(pick_target(&col, bot_tile, 0, 0), Some(near));
+    }
+
+    #[test]
+    fn planning_route_cannot_use_undiscovered_terrain() {
+        let mut col = crate::sim::Colony::new(3);
+        let start = col.core_tile;
+        let goal = step_tile(start, 4, 0);
+        col.discovered.fill(0);
+        col.reveal_disc(start, 0, 255);
+        col.reveal_disc(goal, 0, 255);
+        let h = col.world.height(start);
+        for d in 0..=4 {
+            col.world.set_height(step_tile(start, d, 0), h);
+        }
+        let mut bot = mk_bot(&col, start, 0, Some(goal));
+        walk_toward(&col, &mut bot, goal, g1());
+        assert!(
+            bot.path.is_empty(),
+            "hidden corridor must not produce a planning route: {:?}",
+            bot.path
+        );
+    }
+
+    #[test]
+    fn cached_route_cannot_use_undiscovered_terrain() {
+        let mut col = crate::sim::Colony::new(3);
+        let start = col.core_tile;
+        let hidden = step_tile(start, 1, 0);
+        let goal = step_tile(start, 2, 0);
+        col.discovered.fill(0);
+        col.reveal_disc(start, 0, 255);
+        col.reveal_disc(goal, 0, 255);
+        let h = col.world.height(start);
+        for tile in [start, hidden, goal] {
+            col.world.set_height(tile, h);
+        }
+        let mut bot = mk_bot(&col, start, 0, Some(goal));
+        bot.path = vec![hidden, goal];
+        bot.move_accum = 1.0;
+
+        walk_toward(&col, &mut bot, goal, g1());
+        assert_eq!(bot.tile, start, "a cached path entered hidden terrain");
+        assert!(
+            bot.path.is_empty(),
+            "a cached path survived discovery validation: {:?}",
+            bot.path
+        );
+    }
+
+    #[test]
+    fn blueprint_planning_reachability_cannot_use_undiscovered_terrain() {
+        let mut col = crate::sim::Colony::new(3);
+        let core = col.core_tile;
+        let goal = step_tile(core, 4, 0);
+        col.discovered.fill(0);
+        col.reveal_disc(core, 0, 255);
+        col.reveal_disc(goal, 0, 255);
+        let h = col.world.height(core);
+        for d in 0..=4 {
+            col.world.set_height(step_tile(core, d, 0), h);
+        }
+        col.blueprints.push(crate::sim::buildings::Blueprint {
+            tile: goal,
+            kind: crate::sim::buildings::BlueprintKind::Build {
+                kind: Building::ChargingStation,
+            },
+            progress: 0.0,
+        });
+        col.sync_reachable();
+        assert!(
+            !blueprint_workable(&col, &col.blueprints[0]),
+            "physical reachability through fog must not make a blueprint workable"
+        );
     }
 
     #[test]
@@ -1714,6 +2033,7 @@ mod tests {
     fn road_speed_bonus_2_5x() {
         let mut col = crate::sim::Colony::new(3);
         let start = col.bots[0].tile;
+        col.reveal_disc(start, 12, 255);
         // Far minable target (dx >= 2 > reach 1) => walk branch.
         let mut target = None;
         'find: for du in 2..10i32 {
@@ -1763,6 +2083,7 @@ mod tests {
     fn material_speed_penalties_apply() {
         let mut col = crate::sim::Colony::new(3);
         let start = col.bots[0].tile;
+        col.reveal_disc(start, 12, 255);
         let target = step_tile(start, 5, 0);
         col.world.add_node(crate::voxel::SurfaceNode {
             tile: target,
@@ -1795,6 +2116,7 @@ mod tests {
     fn speed_gene_scales_movement() {
         let mut col = crate::sim::Colony::new(3);
         let start = col.bots[0].tile;
+        col.reveal_disc(start, 12, 255);
         let target = step_tile(start, 5, 0);
         col.world.add_node(crate::voxel::SurfaceNode {
             tile: target,
@@ -2470,6 +2792,7 @@ mod tests {
         // Bridge Runner: paved movement and metabolic burn bonuses.
         let mut col = crate::sim::Colony::new(71);
         let start = col.core_tile;
+        col.reveal_disc(start, 22, 255);
         col.road_decks.insert(start, 7);
         let mut bot = mk_bot(&col, start, 3, None);
         bot.genome = bridge;
@@ -2488,6 +2811,7 @@ mod tests {
         // Tunnel Driller: rocky movement and mineral mining bonuses.
         let mut rocky_col = crate::sim::Colony::new(72);
         let rocky_start = rocky_col.core_tile;
+        rocky_col.reveal_disc(rocky_start, 22, 255);
         rocky_col.world.overlay.insert(rocky_start, Block::Stone);
         let mut rocky_bot = mk_bot(&rocky_col, rocky_start, 3, None);
         rocky_bot.genome = drill;
