@@ -680,3 +680,25 @@ Tests: 108 (new in M6: voxel::raycast 3, sim::terraform 5, camera NDC projection
 
 Tests: 207 passing (`cargo test --release`); `cargo clippy --all-targets -- -D warnings` clean.
 GPU/runtime modes were not run while the local LLM service was active.
+
+## Starship/Optimal release candidate — IN PROGRESS
+
+- Baseline `--soak-space --max-ticks 4800 --threads 16`: 2/16 launches;
+  seeds 2026 (2403 ticks) and 7777 (3591 ticks), with 14 timeouts.
+- Reduced rocket-stage material/work requirements and removed unnecessary
+  late Aether-district requirements from Optimal matching.
+- Gated optional proactive roads during full building autonomy until core
+  industry is ready and outside the active space program. Road-only modes retain
+  bootstrap roads before a Stonecutter is planned; emergency resource rescue
+  remains available.
+- Added focused regressions for rocket costs/work, launchpad priority, road
+  gating, researcher staffing, and full-autonomy/road-only road selection.
+  All four focused road/autonomy tests pass; `cargo clippy --all-targets -- -D warnings` passes.
+- Final seed 11 soak: LAUNCHED at tick 3066 (stage 5), within the 2400-4800 target.
+- Final 16-case `--soak-space --max-ticks 4800 --threads 16`: 5/16 launches
+  (2358, 3066, 3402, 4204, and 4270 ticks), 11 timeouts. This does not meet the
+  most-games-solvable goal; further tuning is paused for architectural review.
+- Full `cargo test --release` passes on the final test revision: 264 passed,
+  0 failed (676.02 s). Publication remains pending because the most-games soak
+  goal is unmet and the requested `digidee/digidee` destination is unresolved;
+  the existing remote is `digidee/aether-worlds`.

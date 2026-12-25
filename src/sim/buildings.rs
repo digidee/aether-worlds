@@ -326,11 +326,12 @@ impl BlueprintKind {
                 Building::Launchpad => 5.0,
                 _ => 4.0,
             },
-            // M21: starship stages — Hull & Frame 5.0, thruster drive +
-            // cryo-seed capsule 6.0 each.
+            // M21: compact orbital assembly keeps the space program on the
+            // early wood/stone/iron supply chain rather than requiring the
+            // late Aether industry before the first launch.
             BlueprintKind::RocketStage { stage } => match stage {
-                2 => 5.0,
-                _ => 6.0,
+                2 => 3.0,
+                _ => 4.0,
             },
         }
     }
@@ -370,16 +371,16 @@ pub fn rocket_stage_name(stage: u8) -> &'static str {
 pub fn rocket_stage_cost(stage: u8) -> &'static [(Resource, u32)] {
     match stage {
         2 => &[
-            (Resource::Planks, 12),
-            (Resource::IronIngot, 16),
+            (Resource::Planks, 8),
+            (Resource::IronIngot, 8),
         ],
         3 => &[
-            (Resource::IronIngot, 12),
-            (Resource::AetherCell, 6),
+            (Resource::StoneBrick, 12),
+            (Resource::IronIngot, 8),
         ],
         4 => &[
             (Resource::Planks, 8),
-            (Resource::AetherCell, 8),
+            (Resource::StoneBrick, 8),
         ],
         _ => &[],
     }
@@ -526,26 +527,26 @@ mod tests {
         assert_eq!(rocket_stage_name(0), "Starship Launched");
         assert_eq!(
             rocket_stage_cost(2),
-            &[(Resource::Planks, 12), (Resource::IronIngot, 16)]
+            &[(Resource::Planks, 8), (Resource::IronIngot, 8)]
         );
         assert_eq!(
             rocket_stage_cost(3),
-            &[(Resource::IronIngot, 12), (Resource::AetherCell, 6)]
+            &[(Resource::StoneBrick, 12), (Resource::IronIngot, 8)]
         );
         assert_eq!(
             rocket_stage_cost(4),
-            &[(Resource::Planks, 8), (Resource::AetherCell, 8)]
+            &[(Resource::Planks, 8), (Resource::StoneBrick, 8)]
         );
         assert_eq!(rocket_stage_cost(1), &[]);
         assert_eq!(rocket_stage_cost(5), &[]);
-        // Work requirements: Launchpad site 5.0, stage 2 = 5.0, 3/4 = 6.0.
+        // Work requirements: Launchpad site 5.0, stage 2 = 3.0, 3/4 = 4.0.
         assert_eq!(
             BlueprintKind::Build { kind: Building::Launchpad }.work_required(),
             5.0
         );
-        assert_eq!(BlueprintKind::RocketStage { stage: 2 }.work_required(), 5.0);
-        assert_eq!(BlueprintKind::RocketStage { stage: 3 }.work_required(), 6.0);
-        assert_eq!(BlueprintKind::RocketStage { stage: 4 }.work_required(), 6.0);
+        assert_eq!(BlueprintKind::RocketStage { stage: 2 }.work_required(), 3.0);
+        assert_eq!(BlueprintKind::RocketStage { stage: 3 }.work_required(), 4.0);
+        assert_eq!(BlueprintKind::RocketStage { stage: 4 }.work_required(), 4.0);
         // Labels.
         assert_eq!(
             BlueprintKind::Build { kind: Building::Launchpad }.label(),

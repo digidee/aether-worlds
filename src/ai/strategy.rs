@@ -174,13 +174,21 @@ impl OptimalAgent {
         //      stages are the TOP priority. Bank the active purchase's full
         //      cost instead of spending its materials on optional districts. ----
         let space_cost = space_program_cost(colony);
+        let space_program_active = colony.has_orbital_rocketry() && colony.starship_stage < 5;
         let research_complete = colony.tech.next().is_none();
-        let core_industry_ready = colony.count_or_planned(Building::Stonecutter) >= 1
+        let stonecutter_started =
+            colony.count_or_planned(Building::Stonecutter) >= 1;
+        let core_industry_ready = stonecutter_started
             && colony.count_or_planned(Building::ChargingStation) >= 1
             && (research_complete
                 || colony.count_or_planned(Building::ResearchLab) >= 1)
             && colony.count_or_planned(Building::OreStorage) >= 1
             && colony.count_or_planned(Building::Smelter) >= 1;
+        // Road-only modes may bootstrap before the Stonecutter because no
+        // building purchase can compete. With building autonomy enabled, wait
+        // for core industry; emergency resource rescue remains below.
+        let proactive_roads_allowed = !space_program_active
+            && (core_industry_ready || (!stonecutter_started && !auto_build));
         if auto_build {
             if colony.can_queue_launchpad() && afford(colony, Building::Launchpad) {
                 return GameAction::PlaceBuilding(Building::Launchpad);
@@ -218,8 +226,6 @@ impl OptimalAgent {
             && [
                 Building::OreStorage,
                 Building::Smelter,
-                Building::CrystalStorage,
-                Building::AetherRefinery,
             ]
             .iter()
             .any(|&kind| colony.count_or_planned(kind) == 0);
@@ -227,8 +233,6 @@ impl OptimalAgent {
             for kind in [
                 Building::OreStorage,
                 Building::Smelter,
-                Building::CrystalStorage,
-                Building::AetherRefinery,
             ] {
                 if colony.count_or_planned(kind) == 0 && afford(colony, kind) {
                     return GameAction::PlaceBuilding(kind);
@@ -430,22 +434,19 @@ impl OptimalAgent {
             && colony.stockpile.get(Resource::StoneBrick) < 16;
         let mining_stalled =
             colony.tick_count.saturating_sub(colony.last_mine_tick) >= 120;
-        let starvation_rescue = !reachable_need
-            || core_starved
+        let resource_rescue = core_starved
             || launchpad_stone_rescue
             || wood_starved
             || stone_starved
             || iron_starved
-            || crystal_starved
-            || mining_stalled;
+            || crystal_starved;
+        let starvation_rescue = !reachable_need || resource_rescue || mining_stalled;
         if auto_build && count(colony, Building::Stonecutter) >= 1 {
             for kind in [
                 Building::ChargingStation,
                 Building::ResearchLab,
                 Building::OreStorage,
                 Building::Smelter,
-                Building::CrystalStorage,
-                Building::AetherRefinery,
             ] {
                 if kind == Building::ResearchLab && research_complete {
                     continue;
@@ -455,7 +456,14 @@ impl OptimalAgent {
                 }
             }
         }
-        if auto_roads && bp_room && starvation_rescue {
+        if auto_roads
+            && bp_room
+            && starvation_rescue
+            && (!space_program_active
+                || !mining_stalled
+                || resource_rescue
+                || !reachable_need)
+        {
             return GameAction::PlaceRoad;
         }
 
@@ -499,6 +507,7 @@ impl OptimalAgent {
             7
         };
         if auto_roads
+            && proactive_roads_allowed
             && count(colony, Building::Stonecutter) >= 1
             && bp_room
             && (roads < 28 || (any_low && cities >= 2 && roads < 140))
@@ -616,6 +625,7 @@ impl OptimalAgent {
             .filter(|n| n.kind == crate::voxel::block::Block::Wood)
             .count();
         if auto_roads
+            && proactive_roads_allowed
             && bp_room
             && wood_nodes < 4
             && wood_starved
@@ -643,6 +653,7 @@ impl OptimalAgent {
         };
         let surplus_bricks = stone_bricks >= brick_floor;
         if auto_roads
+            && proactive_roads_allowed
             && count(colony, Building::ResearchLab) >= 1
             && bp_room
             && (if colony.has_orbital_rocketry() {
@@ -657,8 +668,10 @@ impl OptimalAgent {
         }
 
         // ---- 5. Workforce scaling up to the dynamic city cap (<= 72)
-        //      Staff up to three ResearchLabs with Researchers once the core
-        //      industry is ready; researchers also recharge depleted teammates. ----
+        //      Staff the research network up to the SIM's capacity — two
+        //      Researchers per ResearchLab (`science_breakdown` counts
+        //      `min(researchers, labs*2)`) — once the core industry is
+        //      ready; researchers also recharge depleted teammates. ----
         let work_cap = (BOT_CAP
             + known_city_count.saturating_sub(1) * BOT_CAP_PER_CITY)
             .min(MAX_BOT_CAP)
@@ -675,7 +688,7 @@ impl OptimalAgent {
             && known_bot_count >= 6
             && lab_count >= 1
             && !research_complete
-            && res_count < lab_count.min(3)
+            && res_count < lab_count * 2
             && recruit_afford(colony, BotKind::Researcher, known_bot_count, work_cap)
         {
             return GameAction::RecruitBot(BotKind::Researcher);
@@ -694,7 +707,7 @@ impl OptimalAgent {
             && known_bot_count >= 6
             && lab_count >= 1
             && !research_complete
-            && res_count < lab_count.min(3)
+            && res_count < lab_count * 2
             && recruit_afford(colony, BotKind::Researcher, known_bot_count, work_cap)
         {
             return GameAction::RecruitBot(BotKind::Researcher);
@@ -704,6 +717,7 @@ impl OptimalAgent {
         //      (capped like section 5, using the same reserve as section 4 so
         //      a small brick stock can still reach a starved resource). ----
         if auto_roads
+            && proactive_roads_allowed
             && bp_room
             && (if colony.has_orbital_rocketry() {
                 roads < 300
@@ -1286,6 +1300,183 @@ mod tests {
         assert!(c.can_launch_starship());
         let a = OptimalAgent::decide(&c);
         assert!(!matches!(a, GameAction::BuildRocketStage), "{a:?}");
+    }
+
+    #[test]
+    fn orbital_rocketry_does_not_mandate_aether_districts() {
+        let mut c = boot();
+        for tech in Tech::ORDER {
+            c.tech.researched.push(tech);
+        }
+        c.starship_stage = 1;
+        let near = |du: i32, dv: i32| crate::voxel::step_tile(c.core_tile, du, dv);
+        for (kind, du, dv) in [
+            (Building::Launchpad, 3, 0),
+            (Building::Stonecutter, 2, 0),
+            (Building::ChargingStation, -2, 0),
+            (Building::ResearchLab, 0, 2),
+            (Building::OreStorage, 3, 0),
+            (Building::Smelter, -3, 0),
+        ] {
+            c.buildings.push(Placed {
+                kind,
+                tile: near(du, dv),
+            });
+        }
+        // The remaining stage needs Planks, while the Aether district happens
+        // to be affordable. It must not become a mandatory space-program step.
+        c.stockpile.add(Resource::StoneBrick, 6);
+        c.stockpile.add(Resource::IronIngot, 6);
+        let action = OptimalAgent::decide_filtered(&c, true, false, false);
+        assert!(
+            !matches!(
+                action,
+                GameAction::PlaceBuilding(Building::CrystalStorage)
+                    | GameAction::PlaceBuilding(Building::AetherRefinery)
+            ),
+            "Aether industry is no longer required for Starship assembly: {action:?}"
+        );
+    }
+
+    #[test]
+    fn space_program_suppresses_unneeded_late_game_roads() {
+        let mut c = boot();
+        for tech in Tech::ORDER {
+            c.tech.researched.push(tech);
+        }
+        c.starship_stage = 1;
+        c.tick_count = 1_000;
+        c.last_mine_tick = 0;
+        let near = |du: i32, dv: i32| crate::voxel::step_tile(c.core_tile, du, dv);
+        for (kind, du, dv) in [
+            (Building::Launchpad, 3, 0),
+            (Building::Stonecutter, 2, 0),
+            (Building::ChargingStation, -2, 0),
+            (Building::ResearchLab, 0, 2),
+            (Building::OreStorage, 3, 0),
+            (Building::Smelter, -3, 0),
+        ] {
+            c.buildings.push(Placed {
+                kind,
+                tile: near(du, dv),
+            });
+        }
+        c.stockpile.counts.clear();
+        for (resource, amount) in [
+            (Resource::Wood, 20),
+            (Resource::Planks, 8),
+            (Resource::Stone, 20),
+            (Resource::StoneBrick, 20),
+            (Resource::IronOre, 20),
+        ] {
+            c.stockpile.add(resource, amount);
+        }
+        let action = OptimalAgent::decide_filtered(&c, false, true, false);
+        assert!(
+            !matches!(action, GameAction::PlaceRoad),
+            "a stocked space-program colony should not build optional roads: {action:?}"
+        );
+    }
+
+    #[test]
+    fn full_autonomy_waits_for_stonecutter_before_optional_roads() {
+        let mut c = boot();
+        c.buildings.clear();
+        for (idx, kind) in Building::ALL
+            .into_iter()
+            .filter(|kind| {
+                !matches!(
+                    kind,
+                    Building::Stonecutter
+                        | Building::Road
+                        | Building::Ramp
+                        | Building::Launchpad
+                )
+            })
+            .enumerate()
+        {
+            c.buildings.push(Placed {
+                kind,
+                tile: crate::voxel::step_tile(c.core_tile, idx as i32, 0),
+            });
+        }
+        c.stockpile.counts.clear();
+        c.stockpile.add(Resource::Wood, 1);
+        c.stockpile.add(Resource::Stone, 1);
+        c.stockpile.add(Resource::IronOre, 1);
+        c.stockpile.add(Resource::AetherCrystal, 1);
+        c.stockpile.add(Resource::StoneBrick, 20);
+
+        let action = OptimalAgent::decide_filtered(&c, true, true, false);
+        assert!(
+            !matches!(action, GameAction::PlaceRoad),
+            "full autonomy should prioritize the missing Stonecutter over bootstrap roads: {action:?}"
+        );
+    }
+
+    #[test]
+    fn proactive_roads_wait_for_core_industry() {
+        let mut c = boot();
+        c.buildings.push(Placed {
+            kind: Building::Stonecutter,
+            tile: c.core_tile,
+        });
+        c.stockpile.add(Resource::StoneBrick, 20);
+        c.stockpile.add(Resource::Planks, 20);
+
+        let action = OptimalAgent::decide_filtered(&c, false, true, false);
+        assert!(
+            !matches!(action, GameAction::PlaceRoad),
+            "optional roads must not preempt the missing core industry: {action:?}"
+        );
+    }
+
+    /// M21 science throughput: the sim staffs researchers up to TWO per lab
+    /// (`science_breakdown` counts `min(researchers, labs*2)`), but the agent
+    /// capped recruiting at `min(lab_count, 3)` — starving the pipeline that
+    /// feeds all 4,000 science toward Orbital Rocketry. With 4 labs and 3
+    /// researchers already on staff, the 4th must be recruitable.
+    #[test]
+    fn researcher_staffing_scales_with_lab_capacity() {
+        let mut c = boot();
+        let near = |du: i32, dv: i32| crate::voxel::step_tile(c.core_tile, du, dv);
+        // Core industry + 4 labs (all discovered near the capital).
+        for (kind, du, dv) in [
+            (Building::Stonecutter, 2, 0),
+            (Building::ChargingStation, -2, 0),
+            (Building::ResearchLab, 0, 2),
+            (Building::ResearchLab, 0, -2),
+            (Building::ResearchLab, 2, 2),
+            (Building::ResearchLab, -2, -2),
+            (Building::OreStorage, 3, 0),
+            (Building::Smelter, -3, 0),
+        ] {
+            c.buildings.push(Placed {
+                kind,
+                tile: near(du, dv),
+            });
+        }
+        // Workforce: 4 harvesters + 3 researchers (>= 6 bots, < work cap).
+        c.stockpile.add(Resource::Planks, 100);
+        c.stockpile.add(Resource::StoneBrick, 100);
+        for _ in 0..4 {
+            crate::sim::actions::apply_action(&mut c, &GameAction::RecruitBot(BotKind::Miner));
+        }
+        for _ in 0..3 {
+            crate::sim::actions::apply_action(&mut c, &GameAction::RecruitBot(BotKind::Researcher));
+        }
+        // Researcher price = 4 Planks + 4 Brick; keep >= 12 Planks so the
+        // recruit gate stays open with a single known city.
+        c.stockpile.counts.clear();
+        c.stockpile.add(Resource::Planks, 20);
+        c.stockpile.add(Resource::StoneBrick, 20);
+        // auto_build/auto_roads off: only the workforce ladder can answer.
+        let a = OptimalAgent::decide_filtered(&c, false, false, true);
+        assert_eq!(
+            a,
+            GameAction::RecruitBot(BotKind::Researcher),
+            "4 labs staff 8 researchers in the sim; the agent must hire the 4th"
+        );
     }
 
     #[test]

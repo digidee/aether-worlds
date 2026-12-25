@@ -141,9 +141,9 @@ pub fn compute_world_terrain_stats(world: &World, colony: &Colony) -> WorldTerra
     }
 }
 
-fn known_buildings<'a>(
-    colony: &'a Colony,
-) -> impl Iterator<Item = &'a crate::sim::buildings::Placed> {
+fn known_buildings(
+    colony: &Colony,
+) -> impl Iterator<Item = &crate::sim::buildings::Placed> {
     colony
         .buildings
         .iter()

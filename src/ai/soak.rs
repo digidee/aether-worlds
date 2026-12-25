@@ -803,10 +803,23 @@ fn run_cases(cases: &[SoakCase], max_ticks: u64, verbose: bool, threads: usize) 
             });
         }
         drop(sender);
+        let mut done = 0usize;
         for _ in 0..cases.len() {
             let (index, result) = receiver
                 .recv()
                 .expect("soak worker disconnected before returning a result");
+            // Incremental reporting: a long pole must not hide the finished
+            // cases when an outer timeout kills the whole run.
+            done += 1;
+            println!(
+                "[soak] {}/{} {} seed {} => ticks_to_launch={} stage={}",
+                done,
+                cases.len(),
+                result.status(),
+                result.case.seed,
+                result.ticks_to_launch.map_or_else(|| "-".to_string(), |t| t.to_string()),
+                result.stage,
+            );
             slots[index] = Some(result);
         }
     });

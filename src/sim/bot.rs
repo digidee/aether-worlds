@@ -649,6 +649,22 @@ impl PlanningKnowledge {
         }
     }
 
+    /// True when a discovered storage for `res` is reachable from `from`.
+    /// Deposit execution uses the same component rule, so mining eligibility
+    /// must not accept storage on an unreachable island.
+    pub fn has_storage_for(
+        &self,
+        colony: &crate::sim::Colony,
+        from: TileCoord,
+        res: Resource,
+    ) -> bool {
+        colony.buildings.iter().any(|b| {
+            b.kind.storage_resource() == Some(res)
+                && self.is_known(b.tile)
+                && self.same_component(from, b.tile)
+        })
+    }
+
     /// Knowledge-only equivalent of `Colony::can_work_from`.
     pub fn can_work_from(&self, from: TileCoord, work: TileCoord) -> bool {
         self.same_component(from, work)
@@ -743,7 +759,7 @@ fn pick_target_and_path_with_knowledge(
             continue;
         }
         let Some(res) = n.kind.yields() else { continue };
-        if !colony.has_storage_for(res) {
+        if !knowledge.has_storage_for(colony, bot_tile, res) {
             continue;
         }
         let stock = colony.stockpile.get(res) as i64;
@@ -846,6 +862,7 @@ fn same_resource_nearby_with_knowledge(
 /// M17: flat-only reach routing (`find_path_to_reach_nav`: decks/ramps/
 /// tunnels, succeeds within 1 tile of the goal) with the legacy permissive
 /// greedy fallback kept as the never-freeze safety net.
+#[cfg_attr(not(test), allow(dead_code))]
 fn walk_toward(
     colony: &crate::sim::Colony,
     bot: &mut Bot,
@@ -1847,50 +1864,53 @@ mod tests {
     #[test]
     fn pick_target_respects_tiers_and_storage() {
         let mut col = crate::sim::Colony::new(3);
+        let core = col.core_tile;
+        let wood_near = step_tile(core, 1, 0);
+        let stone_near = step_tile(core, -1, 0);
+        let h = col.world.height(core);
+        col.world.nodes.clear();
+        for tile in [core, wood_near, stone_near, step_tile(core, 2, 0), step_tile(core, 3, 0)] {
+            col.world.set_height(tile, h);
+        }
+        col.world.add_node(crate::voxel::SurfaceNode {
+            tile: wood_near,
+            kind: Block::Wood,
+        });
+        col.world.add_node(crate::voxel::SurfaceNode {
+            tile: stone_near,
+            kind: Block::Stone,
+        });
+        col.reveal_disc(core, 4, 255);
+
         // Boot places WoodStorage only: Wood nodes are the ONLY eligible
         // targets at any tier until more storage units exist.
-        let wood_near = col
-            .world
-            .nodes
-            .iter()
-            .find(|n| n.kind == Block::Wood)
-            .map(|n| n.tile)
-            .expect("starter trees");
-        col.reveal_disc(wood_near, 0, 255);
-        let picked = pick_target(&col, wood_near, 0, 0).expect("a Wood node");
+        let picked = pick_target(&col, core, 0, 0).expect("a Wood node");
         assert_eq!(
             col.world.node_at(picked).map(|n| n.kind),
             Some(Block::Wood),
             "storage gate: Wood only at boot"
         );
+
         // Build StoneStorage => Stone nodes become eligible at tier >= 1.
         col.stockpile.add(Resource::Planks, 6);
-        assert!(col
-            .try_place(Building::StoneStorage, step_tile(col.core_tile, 3, 0))
-            .is_some());
+        assert!(col.try_place(Building::StoneStorage, step_tile(core, 3, 0)).is_some());
         col.sync_reachable();
-        let stone_near = col
-            .world
-            .nodes
-            .iter()
-            .find(|n| n.kind == Block::Stone && col.is_reachable(n.tile))
-            .map(|n| n.tile)
-            .expect("starter boulders");
-        col.reveal_disc(stone_near, 0, 255);
-        let picked2 = pick_target(&col, stone_near, 1, 0).expect("stone eligible");
-        assert!(col.world.node_at(picked2).is_some());
+        let picked2 = pick_target(&col, core, 1, 0).expect("stone eligible");
+        assert_eq!(col.world.node_at(picked2).map(|n| n.kind), Some(Block::Stone));
         // Tier 0 still cannot mine Stone: pick_target must return a Wood node.
-        let picked3 = pick_target(&col, stone_near, 0, 0).expect("wood eligible");
+        let picked3 = pick_target(&col, core, 0, 0).expect("wood eligible");
         assert_eq!(col.world.node_at(picked3).map(|n| n.kind), Some(Block::Wood));
     }
 
     #[test]
     fn target_selection_requires_discovered_tiles() {
         let mut col = crate::sim::Colony::new(3);
-        let bot_tile = col.bots[0].tile;
+        let bot_tile = col.core_tile;
         let near = step_tile(bot_tile, 1, 0);
         col.world.nodes.clear();
         col.discovered.fill(0);
+        // Keep the bot and boot storage known; only the node starts hidden.
+        col.reveal_disc(bot_tile, 0, 255);
         col.reveal_disc(step_tile(col.core_tile, 2, 0), 0, 255);
         col.world.add_node(crate::voxel::SurfaceNode {
             tile: near,
@@ -1900,6 +1920,45 @@ mod tests {
         assert_eq!(pick_target(&col, bot_tile, 0, 0), None);
         col.reveal_disc(near, 1, 255);
         assert_eq!(pick_target(&col, bot_tile, 0, 0), Some(near));
+    }
+
+    #[test]
+    fn target_selection_requires_storage_in_bot_component() {
+        let mut col = crate::sim::Colony::new(3);
+        let bot_tile = col.core_tile;
+        let node = step_tile(bot_tile, 2, 0);
+        let remote_storage = step_tile(bot_tile, 20, 20);
+        let h = col.world.height(bot_tile);
+
+        // A known, flat corridor makes the node work-reachable from the bot.
+        for d in 0..=2 {
+            let tile = step_tile(bot_tile, d, 0);
+            col.world.set_height(tile, h);
+            col.discovered[tile.index()] = 255;
+        }
+        // The only known WoodStorage is isolated by unknown tiles.
+        col.world.set_height(remote_storage, h);
+        col.discovered[remote_storage.index()] = 255;
+        col.buildings.retain(|b| b.kind != Building::WoodStorage);
+        col.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::WoodStorage,
+            tile: remote_storage,
+        });
+        col.world.nodes.clear();
+        col.world.add_node(crate::voxel::SurfaceNode {
+            tile: node,
+            kind: Block::Wood,
+        });
+
+        let knowledge = PlanningKnowledge::new(&col);
+        assert!(col.has_storage_for(Resource::Wood));
+        assert!(knowledge.can_work_from(bot_tile, node));
+        assert!(!knowledge.same_component(bot_tile, remote_storage));
+        assert_eq!(
+            pick_target(&col, bot_tile, 0, 0),
+            None,
+            "a bot must not mine when no discovered storage is in its component"
+        );
     }
 
     #[test]

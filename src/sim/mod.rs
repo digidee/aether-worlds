@@ -3581,7 +3581,7 @@ mod tests {
 
     /// M21: starship stage blueprints are NEVER pruned (paid upfront) and
     /// cancelling one via Demolish refunds `rocket_stage_cost(stage)`
-    /// cleanly (stage 2 = 12 Planks + 16 IronIngot).
+    /// cleanly (stage 2 = 8 Planks + 8 IronIngot).
     #[test]
     fn rocket_stage_demolish_refunds_cost_and_is_never_pruned() {
         let mut c = Colony::new(11);
@@ -3595,10 +3595,10 @@ mod tests {
         c.starship_stage = 1;
         c.stockpile.add(Resource::Planks, 20);
         c.stockpile.add(Resource::IronIngot, 20);
-        // Queue stage 2 (paid upfront: -12 Planks, -16 IronIngot).
+        // Queue stage 2 (paid upfront: -8 Planks, -8 IronIngot).
         assert_eq!(c.queue_rocket_stage(), Ok(2));
-        assert_eq!(c.stockpile.get(Resource::Planks), 8);
-        assert_eq!(c.stockpile.get(Resource::IronIngot), 4);
+        assert_eq!(c.stockpile.get(Resource::Planks), 12);
+        assert_eq!(c.stockpile.get(Resource::IronIngot), 12);
         // Dead-ghost pruning NEVER touches it.
         c.sculpt_epoch = 99; // make any ghost look unreachable
         assert_eq!(c.prune_dead_blueprints(), 0, "stage kept");

@@ -749,7 +749,9 @@ pub fn draw(
     // ---- #1: ROAD-BURN hover preview (Highway tool): predicted burn
     // reduction along the planned corridor (off-road drain x -> paved 0.45x).
     let preview_avg = discovered_preview_drain(colony, &st.highway_preview);
-    if st.tool == Tool::Highway && !st.highway_preview.is_empty() && preview_avg.is_some() {
+    if let Some(avg_off) = preview_avg.filter(|_| {
+        st.tool == Tool::Highway && !st.highway_preview.is_empty()
+    }) {
         let era_drain = colony.era.offroad_drain_mult();
         let theme_drain = colony.world.theme.offroad_drain_mult();
         let n = st.highway_preview.len();
@@ -758,7 +760,7 @@ pub fn draw(
             .iter()
             .filter(|(_, k)| matches!(k, BlueprintKind::Road { .. } | BlueprintKind::Ramp))
             .count();
-        let avg_off = (preview_avg.unwrap() * era_drain * theme_drain).max(0.01);
+        let avg_off = (avg_off * era_drain * theme_drain).max(0.01);
         let reduction = (1.0 - 0.45 / avg_off) * 100.0;
         egui::Area::new(egui::Id::unique("road_burn_preview"))
             .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(8.0, -112.0))
@@ -5424,8 +5426,10 @@ mod tests {
                 tile,
                 kind: Block::AetherCore,
             });
-        let mut st = HudState::default();
-        st.selected_tile = Some(tile);
+        let mut st = HudState {
+            selected_tile: Some(tile),
+            ..Default::default()
+        };
         let known = inspector_text(&colony, &mut st);
         assert!(known.contains("AetherCore"), "known inspector: {known}");
 
@@ -5490,8 +5494,10 @@ mod tests {
             bot.mining_accum = 0.0;
         }
         colony.tunnels.insert(hidden, 5);
-        let mut st = HudState::default();
-        st.selected_bot = Some(id);
+        let mut st = HudState {
+            selected_bot: Some(id),
+            ..Default::default()
+        };
 
         let ctx = egui::Context::default();
         let input = || egui::RawInput {

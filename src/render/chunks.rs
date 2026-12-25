@@ -69,6 +69,7 @@ impl ChunkCache {
     }
 
     /// Remesh dirty chunks without applying player knowledge.
+    #[allow(dead_code)]
     pub fn sync(&mut self, world: &mut World) {
         self.discovered = None;
         self.sync_impl(world, None);

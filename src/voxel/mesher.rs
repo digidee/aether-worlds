@@ -426,6 +426,7 @@ fn push_voxel_column(out: &mut ChunkMesh, w: &World, t: TileCoord, walls: &[Wall
 /// Mesh one 16×16-tile chunk of one face without applying player knowledge.
 /// This legacy entry point is retained for world-generation and other
 /// simulation-facing callers; player rendering uses `mesh_face_chunk_known`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn mesh_face_chunk(w: &World, face: super::Face, cx: u32, cy: u32, mode: MeshMode) -> ChunkMesh {
     mesh_face_chunk_impl(w, None, face, cx, cy, mode)
 }
@@ -433,6 +434,7 @@ pub fn mesh_face_chunk(w: &World, face: super::Face, cx: u32, cy: u32, mode: Mes
 /// Mesh only tiles that the player has discovered. Unknown tiles emit no
 /// terrain or surface-node geometry, so hidden minerals cannot enter a GPU
 /// mesh even before the fog shader discards their fragments.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn mesh_face_chunk_known(
     w: &World,
     discovered: &[u8],
