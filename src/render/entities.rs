@@ -708,6 +708,24 @@ fn push_rally_beacon(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3) {
 const STEEL: [f32; 3] = [0.5, 0.53, 0.58];
 const CYAN: [f32; 3] = [0.25, 0.85, 1.0];
 
+/// Stable per-building phase keeps the living-world pulses desynchronized.
+fn building_phase(tile: TileCoord) -> f32 {
+    ((tile.u.wrapping_mul(31) ^ tile.v.wrapping_mul(17)) % 628) as f32 / 100.0
+}
+
+/// Furnaces breathe warmly; labs and chargers use a softer cyan beacon pulse.
+fn building_pulse(kind: Building, time: f32, phase: f32) -> f32 {
+    match kind {
+        Building::Smelter | Building::AetherRefinery => {
+            0.78 + 0.22 * (time * 3.2 + phase).sin()
+        }
+        Building::ChargingStation | Building::ResearchLab => {
+            0.82 + 0.18 * (time * 2.4 + phase).sin()
+        }
+        _ => 1.0,
+    }
+}
+
 /// M22 Pass B: rising industrial chimney smoke / steam puffs. For each
 /// built Smelter, Sawmill, Stonecutter & AetherRefinery (capped at 40
 /// buildings so instance counts stay tiny): 3 looping puffs rising from
@@ -762,7 +780,14 @@ fn push_chimney_smoke(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3) {
 /// Multi-part building model in the tile frame (local +Y = surface up).
 /// Every building gets >= 3 readable parts and a BOLD signature palette
 /// (M13: sRGB values, linearized in entity.wgsl).
-fn building_visuals(out: &mut Vec<EInst>, frame: Mat4, kind: Building) {
+fn building_visuals(
+    out: &mut Vec<EInst>,
+    frame: Mat4,
+    kind: Building,
+    time: f32,
+    phase: f32,
+) {
+    let pulse = building_pulse(kind, time, phase);
     match kind {
         Building::ColonyCore => {
             // Deep navy-steel stepped base + vivid electric cyan spire.
@@ -842,18 +867,17 @@ fn building_visuals(out: &mut Vec<EInst>, frame: Mat4, kind: Building) {
         }
         Building::Smelter => {
             // Deep CRIMSON-RED brick furnace + dark charcoal chimney +
-            // blazing orange magma hearth.
+            // blazing orange magma hearth with a warm breathing pulse.
             push_box_local(out, frame, [0.0, 0.55, 0.0], [1.3, 1.1, 1.3], [0.68, 0.18, 0.14], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 0.42, 0.56], [0.55, 0.5, 0.22], [0.30, 0.12, 0.08], [1.0, 0.42, 0.06], 1.0);
+            push_box_local(out, frame, [0.0, 0.42, 0.56], [0.55, 0.5, 0.22], [0.30, 0.12, 0.08], [1.0, 0.42, 0.06], 1.6 * pulse);
             push_box_local(out, frame, [0.35, 1.55, -0.3], [0.3, 1.3, 0.3], [0.20, 0.20, 0.22], [0.0, 0.0, 0.0], 0.0);
         }
         Building::AetherRefinery => {
-            // ROYAL PURPLE / VIOLET reactor tower + glowing cyan plasma
-            // rings.
+            // ROYAL PURPLE / VIOLET reactor tower + warm breathing plasma rings.
             push_box_local(out, frame, [0.0, 0.4, 0.0], [1.6, 0.8, 1.6], [0.42, 0.18, 0.68], [0.0, 0.0, 0.0], 0.0);
             push_box_local(out, frame, [0.0, 1.3, 0.0], [0.7, 1.4, 0.7], [0.30, 0.14, 0.50], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 2.15, 0.0], [0.9, 0.24, 0.9], [0.25, 0.95, 1.0], [0.25, 0.95, 1.0], 1.2);
-            push_box_local(out, frame, [0.0, 2.55, 0.0], [0.34, 0.5, 0.34], [0.25, 0.95, 1.0], [0.25, 0.95, 1.0], 1.6);
+            push_box_local(out, frame, [0.0, 2.15, 0.0], [0.9, 0.24, 0.9], [0.25, 0.95, 1.0], [1.0, 0.55, 0.16], 1.2 * pulse);
+            push_box_local(out, frame, [0.0, 2.55, 0.0], [0.34, 0.5, 0.34], [0.25, 0.95, 1.0], [1.0, 0.55, 0.16], 1.6 * pulse);
         }
         Building::Workshop => {
             // Warm TERRACOTTA-AMBER walls + dark iron roof + glowing gold
@@ -865,22 +889,22 @@ fn building_visuals(out: &mut Vec<EInst>, frame: Mat4, kind: Building) {
         }
         Building::ResearchLab => {
             // Royal cobalt-blue base + bright white-ivory observatory dome
-            // + glowing cyan beacon.
+            // + soft cyan beacon with a gentle breathing pulse.
             push_box_local(out, frame, [0.0, 0.3, 0.0], [1.8, 0.6, 1.8], [0.18, 0.36, 0.78], [0.0, 0.0, 0.0], 0.0);
             push_box_local(out, frame, [0.0, 0.75, 0.0], [1.2, 0.5, 1.2], [0.88, 0.92, 0.98], [0.0, 0.0, 0.0], 0.0);
             push_box_local(out, frame, [0.0, 1.12, 0.0], [0.6, 0.4, 0.6], [0.82, 0.87, 0.95], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 1.42, 0.0], [0.18, 0.3, 0.18], [0.5, 0.7, 0.9], CYAN, 1.0);
-            push_box_local(out, frame, [0.0, 0.62, 0.0], [1.86, 0.07, 1.86], [0.4, 0.85, 1.0], CYAN, 0.6);
+            push_box_local(out, frame, [0.0, 1.42, 0.0], [0.18, 0.3, 0.18], [0.5, 0.7, 0.9], CYAN, 1.4 * pulse);
+            push_box_local(out, frame, [0.0, 0.62, 0.0], [1.86, 0.07, 1.86], [0.4, 0.85, 1.0], CYAN, 0.9 * pulse);
         }
         // ---- M15 P3 energy pad: dark slate capacitor base + glowing
-        // electric emerald-lime charge ring + twin dark-steel pylons
+        // cyan-blue charge ring + twin dark-steel pylons
         // bridged by a bright electric-cyan plasma arc.
         Building::ChargingStation => {
             push_box_local(out, frame, [0.0, 0.14, 0.0], [1.6, 0.28, 1.6], [0.20, 0.23, 0.28], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 0.33, 0.0], [1.2, 0.10, 1.2], [0.15, 1.0, 0.72], [0.15, 1.0, 0.72], 1.1);
+            push_box_local(out, frame, [0.0, 0.33, 0.0], [1.2, 0.10, 1.2], [0.25, 0.75, 1.0], [0.25, 0.75, 1.0], 1.3 * pulse);
             push_box_local(out, frame, [-0.52, 0.85, 0.0], [0.16, 1.1, 0.16], [0.30, 0.33, 0.38], [0.0, 0.0, 0.0], 0.0);
             push_box_local(out, frame, [0.52, 0.85, 0.0], [0.16, 1.1, 0.16], [0.30, 0.33, 0.38], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 1.35, 0.0], [1.1, 0.16, 0.16], [0.2, 1.0, 0.9], [0.2, 1.0, 0.9], 1.4);
+            push_box_local(out, frame, [0.0, 1.35, 0.0], [1.1, 0.16, 0.16], [0.2, 0.85, 1.0], [0.2, 0.85, 1.0], 1.6 * pulse);
         }
         // ---- M21 Pass B: Launchpad visuals are routed through
         // `push_starship` (full 4-stage Colony Starship + liftoff anim);
@@ -1042,6 +1066,8 @@ fn rocket_stage_geometry(out: &mut Vec<EInst>, frame: Mat4, stage: u8, frac: f32
 /// flame cone (emissive ~2.6), plus warm smoke/ember cubes billowing near
 /// the blast pad while `lift < 24.0`.
 fn push_liftoff_plume(out: &mut Vec<EInst>, rocket_frame: Mat4, pad_frame: Mat4, t: f32, lift: f32) {
+    // A bounded ignition boost makes the moving exhaust visibly punchier.
+    let boost = if t > 0.0 { 1.35 } else { 1.0 };
     // Layer 1: inner blinding white-cyan Aether plasma core.
     for k in 0..3usize {
         let flick = 0.80 + 0.20 * (t * 47.0 + k as f32 * 2.1).sin();
@@ -1053,7 +1079,7 @@ fn push_liftoff_plume(out: &mut Vec<EInst>, rocket_frame: Mat4, pad_frame: Mat4,
             [w, 0.36, w],
             [0.75, 0.97, 1.0],
             [0.75, 0.97, 1.0],
-            3.5 * flick,
+            3.5 * flick * boost,
         );
     }
     // Layer 2: bright gold-orange flame cone.
@@ -1067,7 +1093,7 @@ fn push_liftoff_plume(out: &mut Vec<EInst>, rocket_frame: Mat4, pad_frame: Mat4,
             [w, 0.40, w],
             [1.0, 0.62, 0.18],
             [1.0, 0.62, 0.18],
-            2.6 * flick,
+            2.6 * flick * boost,
         );
     }
     // Layer 3: warm smoke/ember cubes billowing near the blast pad.
@@ -1087,7 +1113,7 @@ fn push_liftoff_plume(out: &mut Vec<EInst>, rocket_frame: Mat4, pad_frame: Mat4,
                 [0.24, 0.18, 0.24],
                 [0.45, 0.38, 0.32],
                 [1.0, 0.50, 0.15],
-                0.55 * flick,
+                0.55 * flick * boost,
             );
         }
     }
@@ -1227,6 +1253,7 @@ fn bot_visual(kind: BotKind) -> ([f32; 3], [f32; 3]) {
 /// sphere-oriented). `offset` places the voxel world at its planet position.
 pub fn build_entity_instances(colony: &Colony, offset: Vec3) -> Vec<EInst> {
     let mut insts: Vec<EInst> = Vec::new();
+    let time = super::scene_time(colony);
     let roads: std::collections::HashSet<TileCoord> =
         crate::sim::buildings::road_tiles(&colony.buildings)
             .into_iter()
@@ -1250,7 +1277,13 @@ pub fn build_entity_instances(colony: &Colony, offset: Vec3) -> Vec<EInst> {
                 push_starship(&mut insts, colony, p.tile, offset);
             } else {
                 let frame = tile_frame(colony, p.tile, 0.0, offset);
-                building_visuals(&mut insts, frame, p.kind);
+                building_visuals(
+                    &mut insts,
+                    frame,
+                    p.kind,
+                    time,
+                    building_phase(p.tile),
+                );
             }
         }
     }
@@ -1449,6 +1482,7 @@ pub fn build_scene_instances(
     }
     let mut insts: Vec<EInst> = Vec::new();
     let mut models: Vec<(ModelId, EInst)> = Vec::new();
+    let time = super::scene_time(colony);
     let roads: std::collections::HashSet<TileCoord> =
         crate::sim::buildings::road_tiles(&colony.buildings)
             .into_iter()
@@ -1528,8 +1562,18 @@ pub fn build_scene_instances(
                 Building::ColonyCore | Building::CityHub => 1.85,
                 _ => 1.55,
             };
+            let pulse = building_pulse(p.kind, time, building_phase(p.tile));
+            let em = match p.kind {
+                Building::Smelter | Building::AetherRefinery => {
+                    [0.20 * pulse, 0.09 * pulse, 0.025 * pulse]
+                }
+                Building::ChargingStation | Building::ResearchLab => {
+                    [0.035 * pulse, 0.11 * pulse, 0.20 * pulse]
+                }
+                _ => [0.0; 3],
+            };
             let m = frame * Mat4::from_scale(Vec3::splat(scale));
-            push_model(&mut models, mid, m, [1.0; 3], [0.0; 3]);
+            push_model(&mut models, mid, m, [1.0; 3], em);
         }
     }
     push_chimney_smoke(&mut insts, colony, offset);

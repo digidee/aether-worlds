@@ -523,6 +523,21 @@ impl App {
         self.hud.feed.truncate(6);
     }
 
+    /// Keep the Optimal action label concise while retaining its explanation.
+    fn note_optimal_action(&mut self, res: &ActionResult, prefix: &str, reason: &str) {
+        let mut res = res.clone();
+        let mut label = format!("{} -- {}", res.label, reason);
+        if label.len() > 72 {
+            let mut end = 72;
+            while !label.is_char_boundary(end) {
+                end -= 1;
+            }
+            label.truncate(end);
+        }
+        res.label = label;
+        self.note_action(&res, prefix);
+    }
+
     fn frame(&mut self) {
         // Scale factor before any &mut self work (window borrow would clash).
         let ppp = self
@@ -1412,24 +1427,32 @@ impl ApplicationHandler for App {
                 if self.hud.play_mode != PlayMode::Manual
                     && self.colony.tick_count.is_multiple_of(8)
                 {
-                    let action = match self.hud.play_mode {
-                        PlayMode::SimOptimal => ai::strategy::OptimalAgent::decide_filtered(
+                    let decision = match self.hud.play_mode {
+                        PlayMode::SimOptimal => ai::strategy::OptimalAgent::decide_filtered_with_reason(
                             &self.colony,
                             self.hud.auto_build,
                             self.hud.auto_roads,
                             self.hud.auto_recruit,
                         ),
-                        PlayMode::Manual => GameAction::Wait,
+                        PlayMode::Manual => ai::strategy::OptimalDecision {
+                            action: GameAction::Wait,
+                            reason: String::new(),
+                        },
                     };
+                    self.hud.optimal_thought = decision.reason.clone();
                     let prefix = if self.hud.play_mode == PlayMode::SimOptimal {
                         "[Optimal]"
                     } else {
                         "[AI]"
                     };
-                    let res = actions::apply_action(&mut self.colony, &action);
+                    let res = actions::apply_action(&mut self.colony, &decision.action);
                     // Never log Wait: only meaningful actions reach the feed.
-                    if res.executed && !matches!(action, GameAction::Wait) {
-                        self.note_action(&res, prefix);
+                    if res.executed && !matches!(decision.action, GameAction::Wait) {
+                        if self.hud.play_mode == PlayMode::SimOptimal {
+                            self.note_optimal_action(&res, prefix, &decision.reason);
+                        } else {
+                            self.note_action(&res, prefix);
+                        }
                     }
                 }
             }

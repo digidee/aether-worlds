@@ -49,6 +49,10 @@ fn fs_composite(i : VSOut) -> @location(0) vec4<f32> {
     let bloom = textureSample(bloom_tex, bloom_smp, i.uv).rgb;
     var c = (hdr + bloom * pu.params.z) * pu.params.w;
     c = aces(c);
+    // Subtle cinematic edge falloff; the center remains untouched.
+    let d = length(i.uv - vec2<f32>(0.5)) * 1.414;
+    let vig = 1.0 - smoothstep(0.55, 1.35, d) * 0.18;
+    c = c * vig;
     // Linear -> sRGB-ish gamma for the unorm surface format.
     c = pow(c, vec3<f32>(1.0 / 2.2));
     return vec4<f32>(c, 1.0);

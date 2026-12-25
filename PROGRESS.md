@@ -721,3 +721,43 @@ GPU/runtime modes were not run while the local LLM service was active.
 - **Gates**: `git diff --check` clean; `cargo clippy --all-targets -- -D warnings`
   0 warnings; `cargo test --release` **278 passed, 0 failed, 1 ignored (63.36 s)**;
   `cargo build --release` clean. Pushed to `origin/main`.
+
+## Feature Bundle — Optimal Thinking HUD, Living-World Visuals, Dynasty Relics & Frontier Scouting — DONE
+
+- **Optimal Thinking HUD** (`src/ai/strategy.rs`, `src/main.rs`, `src/render/hud.rs`):
+  - Added `OptimalDecision { action, reason }` and `decide_filtered_with_reason`
+    / `decide_with_reason` across every planner branch (with `decide` kept as a
+    thin wrapper).
+  - Wired a live wrapped `THINKING: <reason>` readout above the 3-row Action
+    Feed in `PlayMode::SimOptimal`, plus concise reason-bearing feed entries.
+- **Living-World Visuals & Vignette** (`src/render/entities.rs`, `src/shaders/tonemap.wgsl`):
+  - Added phase-based warm furnace pulses on `Smelter`/`AetherRefinery`, soft
+    cyan beacon pulses on `ChargingStation`/`ResearchLab`, a bounded 1.35×
+    Starship liftoff plume boost, and a subtle cinematic edge vignette in
+    `tonemap.wgsl`.
+- **Dynasty Relics & Planet History** (`src/sim/mod.rs`, `src/sim/bot.rs`,
+  `src/sim/save.rs`, `src/render/hud.rs`):
+  - Added `PlanetRecord`, `conquered_biomes`, `planet_history`, and 5 permanent
+    per-biome Dynasty Relics (*Verdant Charter*, *Forge Mastery*,
+    *Bridgewrights*, *Cryo Cells*, *Astral Resonance*) carried across
+    `deploy_to_new_planet` with backward-compatible `#[serde(default)]` save
+    fields.
+  - Added a top-left `Relics: X/5` tooltip badge and an `OverviewTab::Dynasty`
+    tab showing relic unlocks and the launched-planet history table.
+- **Frontier Scouting & Global Discovery** (`src/sim/bot.rs`, `src/sim/mod.rs`,
+  `src/sim/save.rs`):
+  - Added deterministic fog-frontier scouting (`pick_fog_frontier_target`,
+    2 scouts at 10–23 bots / 3 at 24+) preferring unexplored cube-sphere faces.
+  - Added one-time `+35` science rewards per newly discovered cube-sphere face
+    and `+25` science per 10% globe exploration milestone (20%–90%), persisted
+    via `#[serde(default)]` snapshot cursors.
+- **Final 16-case `--soak-space --max-ticks 4800 --threads 16`**:
+  **14/16 LAUNCHED — 5/5 BIOMES LAUNCHING** (VolcanicIron 303 @ 1431,
+  Terran 7777 @ 1523, 11 @ 1569, 7 @ 1757, 1 @ 1991, 2026 @ 2091,
+  7797926479904853473 @ 2280, 99 @ 2735, FrozenAlpine 202 @ 3074,
+  12221 @ 3352, AetherDesert 404 @ 3664, 4096 @ 3891, Archipelago 101 @ 4419,
+  590278744785759813 @ 4716); remaining 2 (`42`, `1337`) both built Launchpads
+  and reached Stage 2 (16/16 Launchpads).
+- **Gates**: `git diff --check` clean; `cargo clippy --all-targets -- -D warnings`
+  0 warnings; `cargo test --release` **285 passed, 0 failed, 1 ignored (68.00 s)**;
+  `cargo build --release` clean. Pushed to `origin/main`.

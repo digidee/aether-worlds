@@ -31,6 +31,12 @@ use crate::sim::tech::Tech;
 use crate::sim::buildings::Placed;
 use crate::sim::{BOT_CAP_PER_CITY, Colony, MAX_BOT_CAP};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OptimalDecision {
+    pub action: GameAction,
+    pub reason: String,
+}
+
 pub struct OptimalAgent;
 
 fn count(colony: &Colony, kind: Building) -> usize {
@@ -162,19 +168,35 @@ pub use crate::sim::quests::{all_quests, current_quest};
 impl OptimalAgent {
     /// Decide the next action from the live colony state (all autonomy on).
     pub fn decide(colony: &Colony) -> GameAction {
-        Self::decide_filtered(colony, true, true, true)
+        Self::decide_with_reason(colony).action
+    }
+
+    /// Decide with all autonomy on and include the planner's explanation.
+    pub fn decide_with_reason(colony: &Colony) -> OptimalDecision {
+        Self::decide_filtered_with_reason(colony, true, true, true)
     }
 
     /// M20: modular autonomy — each flag gates its own action family:
     /// `auto_build` (PlaceBuilding), `auto_roads` (PlaceRoad),
     /// `auto_recruit` (RecruitBot). A disabled family simply falls through
     /// to the next priority; `Wait` when nothing enabled is actionable.
+    #[allow(dead_code)] // Reason-free API retained for existing callers and tests.
     pub fn decide_filtered(
         colony: &Colony,
         auto_build: bool,
         auto_roads: bool,
         auto_recruit: bool,
     ) -> GameAction {
+        Self::decide_filtered_with_reason(colony, auto_build, auto_roads, auto_recruit).action
+    }
+
+    /// M20 decision with a concise, player-readable explanation.
+    pub fn decide_filtered_with_reason(
+        colony: &Colony,
+        auto_build: bool,
+        auto_roads: bool,
+        auto_recruit: bool,
+    ) -> OptimalDecision {
         let knowledge = PlanningKnowledge::new(colony);
         let known_bot_count = knowledge.known_bots(&colony.bots).count();
         let known_city_count = colony
@@ -204,12 +226,18 @@ impl OptimalAgent {
             && (core_industry_ready || (!stonecutter_started && !auto_build));
         if auto_build {
             if colony.can_queue_launchpad() && afford(colony, Building::Launchpad) {
-                return GameAction::PlaceBuilding(Building::Launchpad);
+                return OptimalDecision {
+                    action: GameAction::PlaceBuilding(Building::Launchpad),
+                    reason: "Launching pad: Orbital Rocketry ready".to_string(),
+                };
             }
             if let Some(stage) = colony.next_rocket_stage()
                 && colony.can_afford_rocket_stage(stage)
             {
-                return GameAction::BuildRocketStage;
+                return OptimalDecision {
+                    action: GameAction::BuildRocketStage,
+                    reason: format!("Building Starship Stage {stage}: materials banked"),
+                };
             }
         }
 
@@ -226,7 +254,10 @@ impl OptimalAgent {
             // M20: duplicate prevention counts PAID construction sites too —
             // never queue a 2nd Sawmill while site #1 is still being hammered.
             if auto_build && colony.count_or_planned(kind) == 0 && afford(colony, kind) {
-                return GameAction::PlaceBuilding(kind);
+                return OptimalDecision {
+                    action: GameAction::PlaceBuilding(kind),
+                    reason: format!("Bootstrap: building {}", kind.name()),
+                };
             }
         }
 
@@ -248,7 +279,10 @@ impl OptimalAgent {
                 Building::Smelter,
             ] {
                 if colony.count_or_planned(kind) == 0 && afford(colony, kind) {
-                    return GameAction::PlaceBuilding(kind);
+                    return OptimalDecision {
+                        action: GameAction::PlaceBuilding(kind),
+                        reason: format!("Space supply: building {} for Starship", kind.name()),
+                    };
                 }
             }
         }
@@ -269,7 +303,10 @@ impl OptimalAgent {
             && (cities < 2 || space_cost.is_empty())
             && afford(colony, Building::CityHub)
         {
-            return GameAction::PlaceBuilding(Building::CityHub);
+            return OptimalDecision {
+                action: GameAction::PlaceBuilding(Building::CityHub),
+                reason: format!("Expanding empire: founding CityHub #{}", cities + 1),
+            };
         }
         let saving_city_hub = !space_supply_pending
             && (cities < 2 || space_cost.is_empty())
@@ -295,7 +332,13 @@ impl OptimalAgent {
             && research_lab_ready
             && afford(colony, Building::ResearchLab)
         {
-            return GameAction::PlaceBuilding(Building::ResearchLab);
+            return OptimalDecision {
+                action: GameAction::PlaceBuilding(Building::ResearchLab),
+                reason: format!(
+                    "Scaling research: building ResearchLab #{}",
+                    research_lab_count + 1
+                ),
+            };
         }
         let needed_planks = space_cost
             .iter()
@@ -343,7 +386,10 @@ impl OptimalAgent {
         if researcher_needed
             && recruit_afford(colony, BotKind::Researcher, known_bot_count, work_cap)
         {
-            return GameAction::RecruitBot(BotKind::Researcher);
+            return OptimalDecision {
+                action: GameAction::RecruitBot(BotKind::Researcher),
+                reason: "Recruiting Researcher: Lab understaffed".to_string(),
+            };
         }
         // When a Researcher is nearly affordable, do not let a generic recruit
         // consume the last Planks/Bricks needed for that hire. The six-bot and
@@ -384,7 +430,13 @@ impl OptimalAgent {
                 if generic_preserves_researcher(kind)
                     && recruit_afford(colony, kind, known_bot_count, early_work_cap)
                 {
-                    return GameAction::RecruitBot(kind);
+                    return OptimalDecision {
+                        action: GameAction::RecruitBot(kind),
+                        reason: format!(
+                            "Recruiting {}: scaling workforce ({known_bot_count}/{work_cap})",
+                            kind.name()
+                        ),
+                    };
                 }
             }
         }
@@ -536,7 +588,10 @@ impl OptimalAgent {
                     continue;
                 }
                 if colony.count_or_planned(kind) == 0 && afford(colony, kind) {
-                    return GameAction::PlaceBuilding(kind);
+                    return OptimalDecision {
+                        action: GameAction::PlaceBuilding(kind),
+                        reason: format!("Industry: building {} for core supply chain", kind.name()),
+                    };
                 }
             }
         }
@@ -549,7 +604,45 @@ impl OptimalAgent {
                 || resource_rescue
                 || !reachable_need)
         {
-            return GameAction::PlaceRoad;
+            let reason = if !reachable_need {
+                "Rescue road: no reachable harvestable nodes".to_string()
+            } else if wood_starved {
+                if smelter_needs_wood {
+                    "Rescue road -> Wood: Smelter needs Wood fuel".to_string()
+                } else {
+                    format!(
+                        "Rescue road -> Wood: Planks {}/{}",
+                        colony.stockpile.get(Resource::Planks),
+                        planks_needed
+                    )
+                }
+            } else if stone_starved {
+                format!(
+                    "Rescue road -> Stone: saving Bricks {stone_bricks}/{bricks_needed}"
+                )
+            } else if iron_starved {
+                format!(
+                    "Rescue road -> IronOre: ingots {}/{}",
+                    colony.stockpile.get(Resource::IronIngot),
+                    ingots_needed
+                )
+            } else if crystal_starved {
+                format!(
+                    "Rescue road -> AetherCore: cells {}/{}",
+                    colony.stockpile.get(Resource::AetherCell),
+                    cells_needed
+                )
+            } else if core_starved {
+                "Rescue road: core harvesters need reachable work".to_string()
+            } else if mining_stalled {
+                "Rescue road: mining stalled for 120 ticks".to_string()
+            } else {
+                "Rescue road: restoring reachable harvest work".to_string()
+            };
+            return OptimalDecision {
+                action: GameAction::PlaceRoad,
+                reason,
+            };
         }
 
         // ---- 2a0. Build the 1st ChargingStation immediately after the
@@ -564,7 +657,10 @@ impl OptimalAgent {
             && colony.count_or_planned(Building::ChargingStation) == 0
             && afford(colony, Building::ChargingStation)
         {
-            return GameAction::PlaceBuilding(Building::ChargingStation);
+            return OptimalDecision {
+                action: GameAction::PlaceBuilding(Building::ChargingStation),
+                reason: "Power: building ChargingStation for workforce".to_string(),
+            };
         }
         // Long highway networks need more charging coverage than the city
         // count alone provides; keep the workforce charged while roads grow.
@@ -573,7 +669,10 @@ impl OptimalAgent {
             && colony.count_or_planned(Building::ChargingStation) < 6
             && afford(colony, Building::ChargingStation)
         {
-            return GameAction::PlaceBuilding(Building::ChargingStation);
+            return OptimalDecision {
+                action: GameAction::PlaceBuilding(Building::ChargingStation),
+                reason: "Power: restoring low-energy workforce coverage".to_string(),
+            };
         }
 
         // ---- 2b. Early road highways IMMEDIATELY once Stonecutter is online:
@@ -599,7 +698,10 @@ impl OptimalAgent {
             && (stone_bricks >= min_bricks_early || surplus_dirt)
             && (!launchpad_reserve || surplus_dirt)
         {
-            return GameAction::PlaceRoad;
+            return OptimalDecision {
+                action: GameAction::PlaceRoad,
+                reason: "Proactive road: expanding network".to_string(),
+            };
         }
 
         // ---- 2c. M15 MULTI-CITY EXPANSION: once heavy industry + the
@@ -614,7 +716,10 @@ impl OptimalAgent {
             && (cities < 2 || space_cost.is_empty())
             && afford(colony, Building::CityHub)
         {
-            return GameAction::PlaceBuilding(Building::CityHub);
+            return OptimalDecision {
+                action: GameAction::PlaceBuilding(Building::CityHub),
+                reason: format!("Expanding empire: founding CityHub #{}", cities + 1),
+            };
         }
 
         // ---- 3. Full progression chain (labs, ore/crystal storages,
@@ -699,7 +804,15 @@ impl OptimalAgent {
                 continue;
             }
             if auto_build && colony.count_or_planned(kind) < cap && afford(colony, kind) {
-                return GameAction::PlaceBuilding(kind);
+                return OptimalDecision {
+                    action: GameAction::PlaceBuilding(kind),
+                    reason: format!(
+                        "Building {}: district target {}/{}",
+                        kind.name(),
+                        colony.count_or_planned(kind),
+                        cap
+                    ),
+                };
             }
         }
 
@@ -723,7 +836,10 @@ impl OptimalAgent {
             && count(colony, Building::Road) < 24
             && (surplus_dirt || stone_bricks >= 3)
         {
-            return GameAction::PlaceRoad;
+            return OptimalDecision {
+                action: GameAction::PlaceRoad,
+                reason: "Proactive road: expanding network".to_string(),
+            };
         }
 
         // ---- 4. Proactive planetary highway & bridge expansion right from
@@ -755,7 +871,10 @@ impl OptimalAgent {
             && (surplus_bricks || surplus_dirt)
             && (!launchpad_reserve || surplus_dirt)
         {
-            return GameAction::PlaceRoad;
+            return OptimalDecision {
+                action: GameAction::PlaceRoad,
+                reason: "Proactive road: expanding network".to_string(),
+            };
         }
 
         // ---- 5. Workforce scaling up to the dynamic city cap (<= 72).
@@ -766,7 +885,13 @@ impl OptimalAgent {
                 if generic_preserves_researcher(kind)
                     && recruit_afford(colony, kind, known_bot_count, work_cap)
                 {
-                    return GameAction::RecruitBot(kind);
+                    return OptimalDecision {
+                        action: GameAction::RecruitBot(kind),
+                        reason: format!(
+                            "Recruiting {}: scaling workforce ({known_bot_count}/{work_cap})",
+                            kind.name()
+                        ),
+                    };
                 }
             }
         }
@@ -785,10 +910,21 @@ impl OptimalAgent {
             && (stone_bricks >= brick_floor || surplus_dirt)
             && (!launchpad_reserve || surplus_dirt)
         {
-            return GameAction::PlaceRoad;
+            return OptimalDecision {
+                action: GameAction::PlaceRoad,
+                reason: "Proactive road: expanding network".to_string(),
+            };
         }
 
-        GameAction::Wait
+        let reason = if !auto_build && !auto_roads && !auto_recruit {
+            "Waiting: autonomy toggles disabled".to_string()
+        } else {
+            format!("Waiting: {}", Self::current_goal(colony))
+        };
+        OptimalDecision {
+            action: GameAction::Wait,
+            reason,
+        }
     }
 
     /// Current goal for the HUD strategy panel (e.g. "Saving for Sawmill
@@ -1014,6 +1150,35 @@ mod tests {
             OptimalAgent::decide_filtered(&c, false, false, true),
             GameAction::RecruitBot(_)
         ));
+    }
+
+    #[test]
+    fn decision_reason_explains_active_bootstrap_build() {
+        let mut c = boot();
+        c.stockpile.counts.clear();
+        for (resource, amount) in Building::Sawmill.cost() {
+            c.stockpile.add(resource, amount);
+        }
+
+        let decision = OptimalAgent::decide_filtered_with_reason(&c, true, false, false);
+        assert_eq!(decision.action, GameAction::PlaceBuilding(Building::Sawmill));
+        assert_eq!(decision.reason, "Bootstrap: building Sawmill");
+        assert!(!decision.reason.is_empty() && decision.reason.is_ascii());
+    }
+
+    #[test]
+    fn decision_reason_explains_banking_wait() {
+        let mut c = boot();
+        for tech in Tech::ORDER {
+            c.tech.researched.push(tech);
+        }
+        c.stockpile.counts.clear();
+
+        let decision = OptimalAgent::decide_filtered_with_reason(&c, true, true, true);
+        assert_eq!(decision.action, GameAction::Wait);
+        assert!(decision.reason.starts_with("Waiting: Saving for Launchpad"), "{}", decision.reason);
+        assert!(decision.reason.contains("Bricks"), "{}", decision.reason);
+        assert!(!decision.reason.is_empty() && decision.reason.is_ascii());
     }
 
     #[test]

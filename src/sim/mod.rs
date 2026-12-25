@@ -28,6 +28,7 @@ use tech::{Tech, TechTree};
 use tools::ToolInventory;
 use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
+use serde::{Deserialize, Serialize};
 use crate::voxel::r#gen::{LANDING, LANDING_H, generate};
 use crate::voxel::{FACE_TILES, PlanetTheme, SEA_LEVEL, TileCoord, World, step_tile};
 
@@ -361,6 +362,40 @@ pub struct ExpeditionEntry {
     pub champion_species: Vec<String>,
 }
 
+/// One departed planet's dynasty history, recorded during Starship deployment.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlanetRecord {
+    pub planet_index: u32,
+    pub seed: u64,
+    pub theme: PlanetTheme,
+    pub launch_tick: u64,
+    pub champion_gen: u32,
+    pub bots_at_launch: usize,
+}
+
+/// Name and gameplay bonus for the relic unlocked by conquering a biome.
+pub fn dynasty_relic_desc(theme: PlanetTheme) -> (&'static str, &'static str) {
+    match theme {
+        PlanetTheme::Terran => (
+            "Verdant Charter",
+            "+1 Plank every 4th Sawmill run",
+        ),
+        PlanetTheme::VolcanicIron => (
+            "Forge Mastery",
+            "+1 IronIngot every 4th Smelter run",
+        ),
+        PlanetTheme::Archipelago => (
+            "Bridgewrights",
+            "+15% engineering build speed",
+        ),
+        PlanetTheme::FrozenAlpine => ("Cryo Cells", "+15% bot max energy"),
+        PlanetTheme::AetherDesert => (
+            "Astral Resonance",
+            "+15% ResearchLab science",
+        ),
+    }
+}
+
 /// Persistent dynasty history shared by every planet in an expedition.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DynastyRecord {
@@ -429,6 +464,11 @@ pub struct Colony {
     pub fog_dirty: bool,
     /// Monotonic revision used by the CPU minimap cache.
     pub fog_epoch: u64,
+    /// Cube faces whose first discovered tile has already paid exploration science.
+    pub explored_faces_rewarded: u8,
+    /// Highest 10%-globe exploration milestone processed (10% is a cursor,
+    /// while paid milestones begin at 20%).
+    pub explored_milestones_rewarded: u8,
     pub seed: u64,
     pub stockpile: Stockpile,
     pub tools: ToolInventory,
@@ -540,6 +580,10 @@ pub struct Colony {
     pub planet_index: u32,
     /// Cross-planet launch history, carried into every deployed colony.
     pub dynasty: DynastyRecord,
+    /// Biomes whose dynasty relics have been unlocked by departure.
+    pub conquered_biomes: Vec<PlanetTheme>,
+    /// Departed planets, oldest launch first.
+    pub planet_history: Vec<PlanetRecord>,
     /// Cached O(1) connected-component ID per tile (`0` = unreachable, `1..=K`
     /// = flat-connected continent/highway component), recomputed only when
     /// `(sculpt_epoch, road_count, tunnel_count, city_count)` changes so bots
@@ -550,6 +594,20 @@ pub struct Colony {
 }
 
 impl Colony {
+    /// Whether a departed biome has unlocked this dynasty relic.
+    pub fn has_relic(&self, theme: PlanetTheme) -> bool {
+        self.conquered_biomes.contains(&theme)
+    }
+
+    /// Apply colony-wide relics to a newly spawned bot. Each bot is adjusted
+    /// exactly once at its construction site, so saved bots are not boosted
+    /// again when a snapshot is loaded.
+    fn apply_spawned_bot_relics(bot: &mut Bot, has_cryo_cells: bool) {
+        if has_cryo_cells {
+            bot.max_energy *= 1.15;
+        }
+    }
+
     /// The single clean constructor: boot the Terran homeworld colony.
     pub fn new(seed: u64) -> Self {
         Self::new_themed(seed, PlanetTheme::Terran)
@@ -576,6 +634,8 @@ impl Colony {
             discovered: vec![0u8; 6 * FACE_TILES],
             fog_dirty: true,
             fog_epoch: 0,
+            explored_faces_rewarded: 1 << (core_tile.face as u8),
+            explored_milestones_rewarded: 0,
             seed,
             // M12 true scratch bootstrap: ZERO of every resource.
             stockpile: Stockpile::starter(),
@@ -635,6 +695,8 @@ impl Colony {
             launch_civ_score: None,
             planet_index: 1,
             dynasty: DynastyRecord::default(),
+            conquered_biomes: Vec::new(),
+            planet_history: Vec::new(),
             reachable: Vec::new(),
             reachable_sig: (u64::MAX, usize::MAX, usize::MAX, usize::MAX),
         };
@@ -743,6 +805,46 @@ impl Colony {
         }
         for (tile, radius, amount) in reveals {
             self.reveal_disc(tile, radius, amount);
+        }
+
+        // Pay each cube face once when its first tile crosses the knowledge
+        // threshold. PosY is pre-marked at boot so this cannot pay twice.
+        for (face_idx, &face) in crate::voxel::Face::ALL.iter().enumerate() {
+            let bit = 1 << (face as u8);
+            if self.explored_faces_rewarded & bit != 0 {
+                continue;
+            }
+            let start = face_idx * FACE_TILES;
+            let face_discovered = self
+                .discovered
+                .get(start..start + FACE_TILES)
+                .is_some_and(|tiles| {
+                    tiles
+                        .iter()
+                        .any(|&value| value >= DISCOVERED_KNOWN_THRESHOLD)
+                });
+            if face_discovered {
+                self.explored_faces_rewarded |= bit;
+                self.tech.add_science(35);
+            }
+        }
+
+        // Global discovery pays 25 science at each 10% milestone from 20%
+        // through 90%. The 10% cursor is intentionally unpaid.
+        let discovered_count = self
+            .discovered
+            .iter()
+            .filter(|&&value| value >= DISCOVERED_KNOWN_THRESHOLD)
+            .count();
+        let total_tiles = self.discovered.len();
+        if let Some(pct) = (discovered_count * 100).checked_div(total_tiles) {
+            let milestone = ((pct / 10) as u8).min(9);
+            while self.explored_milestones_rewarded < milestone {
+                self.explored_milestones_rewarded += 1;
+                if self.explored_milestones_rewarded >= 2 {
+                    self.tech.add_science(25);
+                }
+            }
         }
     }
 
@@ -1102,6 +1204,20 @@ impl Colony {
 
     /// Deploy the launched champion crew while preserving the dynasty record.
     pub fn deploy_to_new_planet(&self, seed: u64, theme: PlanetTheme) -> Self {
+        let departing_theme = self.world.theme;
+        let mut conquered_biomes = self.conquered_biomes.clone();
+        if !conquered_biomes.contains(&departing_theme) {
+            conquered_biomes.push(departing_theme);
+        }
+        let mut planet_history = self.planet_history.clone();
+        planet_history.push(PlanetRecord {
+            planet_index: self.planet_index,
+            seed: self.seed,
+            theme: departing_theme,
+            launch_tick: self.tick_count,
+            champion_gen: self.max_generation,
+            bots_at_launch: self.bots.len(),
+        });
         let mut col = Self::new_with_seed_crew_themed(
             seed,
             theme,
@@ -1109,6 +1225,12 @@ impl Colony {
             &self.starship_crew,
         );
         col.dynasty = self.dynasty.clone();
+        col.conquered_biomes = conquered_biomes;
+        col.planet_history = planet_history;
+        let has_cryo_cells = col.has_relic(PlanetTheme::FrozenAlpine);
+        for bot in &mut col.bots {
+            Self::apply_spawned_bot_relics(bot, has_cryo_cells);
+        }
         col
     }
 
@@ -1391,7 +1513,7 @@ impl Colony {
             self.seed ^ self.tick_count ^ id as u64,
         );
         let tile = self.bot_spawn_tile_near(hub, id as usize);
-        self.bots.push(Bot::spawn(
+        let mut baby = Bot::spawn(
             id,
             parent.kind,
             tile,
@@ -1399,7 +1521,9 @@ impl Colony {
             parent_generation + 1,
             genome,
             self.sculpt_epoch,
-        ));
+        );
+        Self::apply_spawned_bot_relics(&mut baby, self.has_relic(PlanetTheme::FrozenAlpine));
+        self.bots.push(baby);
         self.births_total += 1;
         self.max_generation = self.max_generation.max(parent_generation + 1);
         Ok(id)
@@ -1648,19 +1772,9 @@ impl Colony {
         (labs, staffed, spires)
     }
 
-    /// Current guided quest, using the colony's monotonic progress cursor.
-    pub fn current_quest(&self) -> quests::QuestInfo {
-        quests::current_quest(self)
-    }
-
-    pub fn tick(&mut self) {
-        // M19: dynamic planetary eras rotate deterministically every
-        // ERA_DURATION_TICKS ticks (boot always starts in Temperate).
-        self.era_ticks = self.era_ticks.saturating_add(1);
-        if self.era_ticks >= ERA_DURATION_TICKS {
-            self.era = self.era.next();
-            self.era_ticks = 0;
-        }
+    /// Generate science for this tick, including the Aether Desert relic's
+    /// rounded +15% bonus to the total ResearchLab/network gain.
+    fn science_tick(&mut self) {
         // ResearchLabs generate base science (+1/tick per Lab), boosted by
         // staffed Researcher bots (+1/tick each, up to 2 per Lab) and
         // AetherSpire cities (+1/tick each).
@@ -1674,9 +1788,31 @@ impl Colony {
         } else {
             0
         };
-        if rate + net_sci > 0 {
-            self.tech.add_science(rate + net_sci);
+        let gain = rate + net_sci;
+        let gain = if gain > 0 && self.has_relic(PlanetTheme::AetherDesert) {
+            (gain * 115 + 50) / 100
+        } else {
+            gain
+        };
+        if gain > 0 {
+            self.tech.add_science(gain);
         }
+    }
+
+    /// Current guided quest, using the colony's monotonic progress cursor.
+    pub fn current_quest(&self) -> quests::QuestInfo {
+        quests::current_quest(self)
+    }
+
+    pub fn tick(&mut self) {
+        // M19: dynamic planetary eras rotate deterministically every
+        // ERA_DURATION_TICKS ticks (boot always starts in Temperate).
+        self.era_ticks = self.era_ticks.saturating_add(1);
+        if self.era_ticks >= ERA_DURATION_TICKS {
+            self.era = self.era.next();
+            self.era_ticks = 0;
+        }
+        self.science_tick();
         self.refine_tick();
         self.workshop_tick();
         self.sync_reachable();
@@ -2071,6 +2207,7 @@ impl Colony {
             genome,
             self.sculpt_epoch,
         );
+        Self::apply_spawned_bot_relics(&mut baby, self.has_relic(PlanetTheme::FrozenAlpine));
         // Bio-Engineering extends bot operational lifespan by +35%.
         if self.tech.researched.contains(&Tech::BioEngineering) {
             baby.max_age = (baby.max_age * 135) / 100;
@@ -2191,6 +2328,10 @@ impl Colony {
                 new_gen,
                 genome,
                 self.sculpt_epoch,
+            );
+            Self::apply_spawned_bot_relics(
+                &mut baby,
+                self.has_relic(PlanetTheme::FrozenAlpine),
             );
             if bio_eng {
                 baby.max_age = (baby.max_age * 135) / 100;
@@ -2459,6 +2600,11 @@ impl Colony {
                     {
                         self.stockpile.add(Resource::IronIngot, 1);
                     }
+                    if self.has_relic(PlanetTheme::VolcanicIron)
+                        && self.smelter_runs.is_multiple_of(4)
+                    {
+                        self.stockpile.add(Resource::IronIngot, 1);
+                    }
                     if net_bonus {
                         self.stockpile.add(Resource::IronIngot, 1);
                     }
@@ -2502,6 +2648,11 @@ impl Colony {
                     self.stockpile.add(Resource::Planks, 2);
                     self.sawmill_runs = self.sawmill_runs.saturating_add(1);
                     if timber_towns > 0 && self.sawmill_runs.is_multiple_of(2) {
+                        self.stockpile.add(Resource::Planks, 1);
+                    }
+                    if self.has_relic(PlanetTheme::Terran)
+                        && self.sawmill_runs.is_multiple_of(4)
+                    {
                         self.stockpile.add(Resource::Planks, 1);
                     }
                     if net_bonus {
@@ -2750,6 +2901,32 @@ mod tests {
         assert!(legacy_loaded.discovered.iter().all(|&v| v == 255));
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&legacy_path);
+    }
+
+    #[test]
+    fn discovering_new_cube_face_awards_exploration_science_once() {
+        let mut c = Colony::new(11);
+        c.bots.clear();
+        c.buildings.clear();
+        c.discovered.fill(0);
+        c.explored_faces_rewarded = 0;
+        c.explored_milestones_rewarded = 0;
+        c.tech.progress = 0;
+        c.tech.researched.clear();
+
+        let tile = crate::voxel::TileCoord::new(crate::voxel::Face::PosX, 32, 32);
+        c.reveal_disc(tile, 0, DISCOVERED_KNOWN_THRESHOLD);
+        c.tick_count = 2;
+        c.fog_tick();
+        assert_eq!(c.tech.progress, 35, "first PosX discovery pays once");
+        assert_eq!(
+            c.explored_faces_rewarded,
+            1 << (crate::voxel::Face::PosX as u8)
+        );
+
+        c.tick_count = 4;
+        c.fog_tick();
+        assert_eq!(c.tech.progress, 35, "repeating fog must not double-award");
     }
 
     #[test]
@@ -4401,6 +4578,96 @@ mod tests {
             runs * 2 + if_bonus + net as u32,
             "network refine bonus wrong"
         );
+    }
+
+    #[test]
+    fn dynasty_deployment_records_history_and_activates_biome_relics() {
+        let mut home = Colony::new(11);
+        home.tick_count = 120;
+        home.max_generation = 6;
+        let home_bots = home.bots.len();
+
+        let mut volcanic = home.deploy_to_new_planet(22, PlanetTheme::VolcanicIron);
+        assert_eq!(volcanic.planet_index, 2);
+        assert_eq!(volcanic.planet_history.len(), 1);
+        assert_eq!(volcanic.planet_history[0].planet_index, 1);
+        assert_eq!(volcanic.planet_history[0].seed, home.seed);
+        assert_eq!(volcanic.planet_history[0].theme, PlanetTheme::Terran);
+        assert_eq!(volcanic.planet_history[0].launch_tick, 120);
+        assert_eq!(volcanic.planet_history[0].champion_gen, 6);
+        assert_eq!(volcanic.planet_history[0].bots_at_launch, home_bots);
+        assert_eq!(volcanic.conquered_biomes, vec![PlanetTheme::Terran]);
+
+        volcanic.tick_count = 240;
+        volcanic.max_generation = 9;
+        let volcanic_bots = volcanic.bots.len();
+        let archipelago = volcanic.deploy_to_new_planet(33, PlanetTheme::Archipelago);
+        assert_eq!(archipelago.planet_index, 3);
+        assert_eq!(archipelago.planet_history.len(), 2);
+        assert_eq!(archipelago.planet_history[1].planet_index, 2);
+        assert_eq!(archipelago.planet_history[1].seed, volcanic.seed);
+        assert_eq!(
+            archipelago.planet_history[1].theme,
+            PlanetTheme::VolcanicIron
+        );
+        assert_eq!(archipelago.planet_history[1].launch_tick, 240);
+        assert_eq!(archipelago.planet_history[1].champion_gen, 9);
+        assert_eq!(
+            archipelago.planet_history[1].bots_at_launch,
+            volcanic_bots
+        );
+        // Each departure adds its biome once, even across later deployments.
+        assert_eq!(
+            archipelago.conquered_biomes,
+            vec![PlanetTheme::Terran, PlanetTheme::VolcanicIron]
+        );
+        assert_eq!(
+            archipelago
+                .conquered_biomes
+                .iter()
+                .filter(|&&theme| theme == PlanetTheme::Terran)
+                .count(),
+            1
+        );
+        assert_eq!(
+            archipelago
+                .conquered_biomes
+                .iter()
+                .filter(|&&theme| theme == PlanetTheme::VolcanicIron)
+                .count(),
+            1
+        );
+
+        // Terran's Verdant Charter: the fourth Sawmill run produces the two
+        // base Planks plus the relic's one bonus Plank.
+        let mut sawmill = archipelago.clone();
+        sawmill.buildings.retain(|b| b.kind == Building::ColonyCore);
+        sawmill.buildings.push(Placed {
+            kind: Building::Sawmill,
+            tile: step_tile(sawmill.core_tile, 2, 0),
+        });
+        sawmill.stockpile.counts.clear();
+        sawmill.stockpile.add(Resource::Wood, 10);
+        sawmill.sawmill_runs = 3;
+        sawmill.refine_tick();
+        assert_eq!(sawmill.sawmill_runs, 4);
+        assert_eq!(sawmill.stockpile.get(Resource::Planks), 3);
+
+        // VolcanicIron's Forge Mastery: the fourth Smelter run produces two
+        // base IronIngots plus the relic's one bonus IronIngot.
+        let mut smelter = archipelago.clone();
+        smelter.buildings.retain(|b| b.kind == Building::ColonyCore);
+        smelter.buildings.push(Placed {
+            kind: Building::Smelter,
+            tile: step_tile(smelter.core_tile, 2, 0),
+        });
+        smelter.stockpile.counts.clear();
+        smelter.stockpile.add(Resource::IronOre, 5);
+        smelter.stockpile.add(Resource::Wood, 5);
+        smelter.smelter_runs = 3;
+        smelter.refine_tick();
+        assert_eq!(smelter.smelter_runs, 4);
+        assert_eq!(smelter.stockpile.get(Resource::IronIngot), 3);
     }
 
     #[test]

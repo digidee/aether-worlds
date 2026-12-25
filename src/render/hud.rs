@@ -11,6 +11,7 @@
 use egui::{Align, Color32, Pos2, RichText, Stroke, Vec2};
 
 use crate::sim::Colony;
+use crate::sim::dynasty_relic_desc;
 use crate::sim::actions::{FeedEntry, FeedKind};
 use crate::sim::bot::BotKind;
 use crate::sim::buildings::{BlueprintKind, Building, rocket_stage_cost, rocket_stage_name};
@@ -135,6 +136,8 @@ pub enum OverviewTab {
     /// loop made legible (per-bot burn multiplier + breed readiness + the
     /// road-hover burn-reduction preview lives in the Highway tool readout).
     Metabolism,
+    /// Pass 3: dynasty relics and departed-planet history.
+    Dynasty,
 }
 
 impl OverviewTab {
@@ -147,6 +150,7 @@ impl OverviewTab {
             OverviewTab::CitiesWorld => "Cities & World",
             OverviewTab::Insights => "Insights",
             OverviewTab::Metabolism => "Metabolism",
+            OverviewTab::Dynasty => "Dynasty",
         }
     }
 }
@@ -552,6 +556,8 @@ pub struct HudState {
     // ---- M10/M11 spectator + strategy visibility ----
     /// Play Mode selector (Manual / Optimal).
     pub play_mode: PlayMode,
+    /// Latest Optimal planner explanation, shown above the action feed.
+    pub optimal_thought: String,
     /// Rolling civ-score history (sampled every 10 ticks by the app).
     pub score_hist: score::ScoreHistory,
     /// [Follow AI] camera toggle (ON by default in spectator modes).
@@ -1533,6 +1539,16 @@ pub fn draw(
             }
             // ---- color-coded action feed (click = fly to tile) ----
             ui.separator();
+            if st.play_mode == PlayMode::SimOptimal && !st.optimal_thought.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("THINKING: {}", st.optimal_thought))
+                            .color(Color32::from_rgb(255, 210, 130))
+                            .size(10.5),
+                    )
+                    .wrap(),
+                );
+            }
             ui.label(RichText::new("Action Feed").color(Color32::from_rgb(160, 175, 195)).size(11.0));
             if st.feed.is_empty() {
                 ui.label(RichText::new("(no actions yet)").color(Color32::from_rgb(120, 132, 150)).size(11.0));
@@ -1589,6 +1605,27 @@ pub fn draw(
                     .size(11.0),
                 )
                 .on_hover_text(format!("{}\n{}", ptheme.name(), ptheme.description()));
+                if !colony.conquered_biomes.is_empty() {
+                    let relic_count = PlanetTheme::ALL
+                        .iter()
+                        .filter(|theme| colony.has_relic(**theme))
+                        .count();
+                    let relic_tooltip = PlanetTheme::ALL
+                        .iter()
+                        .filter(|theme| colony.has_relic(**theme))
+                        .map(|theme| {
+                            let (name, bonus) = dynasty_relic_desc(*theme);
+                            format!("{name}: {bonus}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ui.label(
+                        RichText::new(format!("Relics: {relic_count}/5"))
+                            .color(Color32::from_rgb(255, 210, 130))
+                            .size(10.5),
+                    )
+                    .on_hover_text(relic_tooltip);
+                }
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
@@ -3277,7 +3314,7 @@ fn overview_metabolism_tab(ui: &mut egui::Ui, colony: &Colony, _st: &mut HudStat
 /// Bots & Evolution and Cities & World. ASCII-only glyphs throughout.
 fn colony_overview_window(ctx: &egui::Context, colony: &Colony, st: &mut HudState) {
     let modal_frame = egui::Frame::default()
-        .fill(Color32::from_rgba_unmultiplied(10, 14, 22, 248))
+        .fill(Color32::from_rgba_unmultiplied(10, 14, 22, 255))
         .stroke(Stroke::new(1.5, Color32::from_rgba_unmultiplied(110, 165, 215, 190)))
         .corner_radius(10.0)
         .inner_margin(12.0);
@@ -3331,6 +3368,7 @@ fn colony_overview_window(ctx: &egui::Context, colony: &Colony, st: &mut HudStat
                     OverviewTab::CitiesWorld,
                     OverviewTab::Insights,
                     OverviewTab::Metabolism,
+                    OverviewTab::Dynasty,
                 ] {
                     if toggle_btn(ui, st.overview_tab == tab, &format!("[{}]", tab.label())).clicked() {
                         st.overview_tab = tab;
@@ -3350,6 +3388,7 @@ fn colony_overview_window(ctx: &egui::Context, colony: &Colony, st: &mut HudStat
                     OverviewTab::CitiesWorld => overview_cities_world_tab(ui, colony, st),
                     OverviewTab::Insights => overview_insights_tab(ui, colony, st),
                     OverviewTab::Metabolism => overview_metabolism_tab(ui, colony, st),
+                    OverviewTab::Dynasty => overview_dynasty_tab(ui, colony),
                 });
         });
 }
@@ -3597,6 +3636,86 @@ const OV_AMBER: Color32 = Color32::from_rgb(255, 190, 90);
 const OV_CYAN: Color32 = Color32::from_rgb(90, 220, 255);
 const OV_GRAY: Color32 = Color32::from_rgb(150, 165, 185);
 const OV_TEXT: Color32 = Color32::from_rgb(210, 220, 235);
+
+/// `Dynasty` tab: relic unlocks and the departed-planet expedition log.
+fn overview_dynasty_tab(ui: &mut egui::Ui, colony: &Colony) {
+    ui.group(|ui| {
+        ui.label(RichText::new("Dynasty Relics").strong().color(OV_AMBER));
+        ui.add_space(4.0);
+        for theme in PlanetTheme::ALL {
+            let unlocked = colony.has_relic(theme);
+            let (relic_name, bonus) = dynasty_relic_desc(theme);
+            let state = if unlocked { "[x]" } else { "[ ]" };
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(state)
+                        .monospace()
+                        .color(if unlocked { OV_AMBER } else { OV_GRAY }),
+                );
+                ui.label(
+                    RichText::new(format!("{} | {} | {}", theme.name(), relic_name, bonus))
+                        .color(if unlocked { OV_TEXT } else { OV_GRAY })
+                        .size(10.5),
+                );
+            });
+        }
+    });
+
+    ui.add_space(8.0);
+    ui.group(|ui| {
+        ui.label(RichText::new("Launched Planets").strong().color(OV_AMBER));
+        ui.add_space(4.0);
+        if colony.planet_history.is_empty() {
+            ui.label(
+                RichText::new("(Launch your first Starship to begin your Dynasty!)")
+                    .color(OV_GRAY),
+            );
+        } else {
+            egui::Grid::new("dynasty_launched_planets")
+                .num_columns(5)
+                .spacing([18.0, 4.0])
+                .show(ui, |ui| {
+                    for header in ["Planet #", "Biome", "Launch Tick", "Gen", "Bots"] {
+                        ui.label(
+                            RichText::new(header)
+                                .monospace()
+                                .strong()
+                                .color(OV_GRAY),
+                        );
+                    }
+                    ui.end_row();
+                    for record in &colony.planet_history {
+                        ui.label(
+                            RichText::new(record.planet_index.to_string())
+                                .monospace()
+                                .color(OV_TEXT),
+                        );
+                        ui.label(
+                            RichText::new(record.theme.name())
+                                .monospace()
+                                .color(OV_TEXT),
+                        );
+                        ui.label(
+                            RichText::new(record.launch_tick.to_string())
+                                .monospace()
+                                .color(OV_TEXT),
+                        );
+                        ui.label(
+                            RichText::new(record.champion_gen.to_string())
+                                .monospace()
+                                .color(OV_TEXT),
+                        );
+                        ui.label(
+                            RichText::new(record.bots_at_launch.to_string())
+                                .monospace()
+                                .color(OV_TEXT),
+                        );
+                        ui.end_row();
+                    }
+                });
+        }
+    });
+}
 
 /// `Buildings` tab: complete building map — every one of the 15 buildings
 /// grouped under 4 bold headers with built counts, buildability badges,
@@ -5097,6 +5216,7 @@ impl Default for HudState {
             tick_rate: 4.0,
             home_request: false,
             play_mode: PlayMode::SimOptimal,
+            optimal_thought: String::new(),
             score_hist: score::ScoreHistory::default(),
             follow_ai: true,
             feed: Vec::new(),
@@ -5149,6 +5269,7 @@ mod tests {
         assert!(st.auto_roads);
         assert!(st.auto_recruit);
         assert!(st.follow_ai);
+        assert!(st.optimal_thought.is_empty());
     }
 
     #[test]

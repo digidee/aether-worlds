@@ -21,7 +21,7 @@ use crate::sim::bot::Bot;
 use crate::sim::buildings::{Blueprint, Placed};
 use crate::sim::economy::Stockpile;
 use crate::sim::tools::ToolInventory;
-use crate::sim::{Colony, EvoSample, WorldEra};
+use crate::sim::{Colony, EvoSample, PlanetRecord, WorldEra};
 use crate::sim::tech::TechTree;
 use crate::voxel::{FACE_TILES, PlanetTheme, TileCoord, World, block::Block};
 
@@ -44,6 +44,10 @@ pub struct ColonySnapshot {
     /// Fog-of-war visibility; missing in legacy snapshots means fully revealed.
     #[serde(default)]
     pub discovered: Vec<u8>,
+    #[serde(default)]
+    pub explored_faces_rewarded: u8,
+    #[serde(default)]
+    pub explored_milestones_rewarded: u8,
     /// Player-painted surface overlay (Add tool causeways etc.).
     pub overlay: Vec<(TileCoord, Block)>,
     /// Surface resource nodes (trees / boulders / seams / crystals).
@@ -99,6 +103,10 @@ pub struct ColonySnapshot {
     pub planet_index: u32,
     #[serde(default)]
     pub dynasty: crate::sim::DynastyRecord,
+    #[serde(default)]
+    pub conquered_biomes: Vec<PlanetTheme>,
+    #[serde(default)]
+    pub planet_history: Vec<PlanetRecord>,
 }
 
 /// M22: legacy snapshots (pre-expedition) boot at Planet #1.
@@ -114,6 +122,8 @@ impl ColonySnapshot {
             seed: colony.seed,
             heights: colony.world.heights.clone(),
             discovered: colony.discovered.clone(),
+            explored_faces_rewarded: colony.explored_faces_rewarded,
+            explored_milestones_rewarded: colony.explored_milestones_rewarded,
             overlay: colony.world.overlay.iter().map(|(&t, &b)| (t, b)).collect(),
             nodes: colony.world.nodes.clone(),
             stockpile: colony.stockpile.clone(),
@@ -156,6 +166,8 @@ impl ColonySnapshot {
             theme: colony.world.theme,
             planet_index: colony.planet_index,
             dynasty: colony.dynasty.clone(),
+            conquered_biomes: colony.conquered_biomes.clone(),
+            planet_history: colony.planet_history.clone(),
         }
     }
 }
@@ -219,6 +231,8 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         discovered,
         fog_dirty: true,
         fog_epoch,
+        explored_faces_rewarded: snap.explored_faces_rewarded,
+        explored_milestones_rewarded: snap.explored_milestones_rewarded,
         seed: snap.seed,
         stockpile: snap.stockpile,
         tools: snap.tools,
@@ -273,6 +287,8 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         launch_civ_score: snap.launch_civ_score,
         planet_index: snap.planet_index,
         dynasty: snap.dynasty,
+        conquered_biomes: snap.conquered_biomes,
+        planet_history: snap.planet_history,
     };
     // Version 1 stores heights and tunnel floors, not occupancy bits. Rebuild
     // the same deterministic 3D cavities without changing the save schema.
@@ -463,6 +479,74 @@ mod tests {
         let loaded = load_colony(&path).expect("load legacy snapshot");
         let _ = std::fs::remove_file(&path);
         assert_eq!(loaded.last_stone_mine_tick, 0);
+    }
+
+    #[test]
+    fn exploration_reward_cursors_roundtrip_and_legacy_defaults() {
+        let mut c = Colony::new(42);
+        c.explored_faces_rewarded = 0b101;
+        c.explored_milestones_rewarded = 4;
+
+        let path = temp_path("exploration_rewards");
+        save_colony(&c, &path).expect("save exploration rewards");
+        let loaded = load_colony(&path).expect("load exploration rewards");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.explored_faces_rewarded, c.explored_faces_rewarded);
+        assert_eq!(
+            loaded.explored_milestones_rewarded,
+            c.explored_milestones_rewarded
+        );
+
+        // Pre-exploration snapshots have neither cursor. Missing keys must
+        // deserialize as zero rather than failing or inventing rewards.
+        let mut legacy_json =
+            serde_json::to_value(ColonySnapshot::capture(&c)).expect("snapshot JSON");
+        let object = legacy_json.as_object_mut().expect("snapshot object");
+        object.remove("explored_faces_rewarded");
+        object.remove("explored_milestones_rewarded");
+        let legacy_path = temp_path("exploration_legacy");
+        std::fs::write(&legacy_path, serde_json::to_vec(&legacy_json).expect("legacy JSON"))
+            .expect("write legacy snapshot");
+        let legacy = load_colony(&legacy_path).expect("load legacy snapshot");
+        let _ = std::fs::remove_file(&legacy_path);
+        assert_eq!(legacy.explored_faces_rewarded, 0);
+        assert_eq!(legacy.explored_milestones_rewarded, 0);
+    }
+
+    #[test]
+    fn dynasty_history_roundtrips_and_legacy_snapshot_defaults() {
+        let mut c = Colony::new(42);
+        c.conquered_biomes = vec![PlanetTheme::Terran, PlanetTheme::VolcanicIron];
+        c.planet_history = vec![PlanetRecord {
+            planet_index: 1,
+            seed: 42,
+            theme: PlanetTheme::Terran,
+            launch_tick: 123,
+            champion_gen: 4,
+            bots_at_launch: 6,
+        }];
+
+        let path = temp_path("dynasty_history");
+        save_colony(&c, &path).expect("save dynasty history");
+        let loaded = load_colony(&path).expect("load dynasty history");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.conquered_biomes, c.conquered_biomes);
+        assert_eq!(loaded.planet_history, c.planet_history);
+
+        // A pre-dynasty JSON snapshot has neither field. It must still load,
+        // with empty vectors rather than a deserialization failure.
+        let mut legacy_json =
+            serde_json::to_value(ColonySnapshot::capture(&c)).expect("snapshot JSON");
+        let object = legacy_json.as_object_mut().expect("snapshot object");
+        object.remove("conquered_biomes");
+        object.remove("planet_history");
+        let legacy_path = temp_path("dynasty_legacy");
+        std::fs::write(&legacy_path, serde_json::to_vec(&legacy_json).expect("legacy JSON"))
+            .expect("write legacy snapshot");
+        let legacy = load_colony(&legacy_path).expect("load legacy snapshot");
+        let _ = std::fs::remove_file(&legacy_path);
+        assert!(legacy.conquered_biomes.is_empty());
+        assert!(legacy.planet_history.is_empty());
     }
 
     #[test]

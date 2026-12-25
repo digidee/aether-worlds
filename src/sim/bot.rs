@@ -739,6 +739,83 @@ fn in_reach(a: TileCoord, b: TileCoord) -> bool {
     crate::sim::pathfinding::heuristic(a, b) <= 1
 }
 
+/// A discovered tile on the knowledge boundary: at least one cardinal
+/// neighbour is still unknown to the colony.
+fn is_fog_frontier(colony: &crate::sim::Colony, tile: TileCoord) -> bool {
+    colony.is_tile_discovered(tile)
+        && [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)]
+            .iter()
+            .any(|&(du, dv)| !colony.is_tile_discovered(crate::voxel::step_tile(tile, du, dv)))
+}
+
+/// Choose a reachable discovered tile whose arrival reveals unknown terrain.
+/// Candidates are scored locally, then routed through the discovery-only nav
+/// graph; the final step onto the frontier is included so scouting does not
+/// stop one tile short like mineral work-reach routing.
+pub fn pick_fog_frontier_target(
+    colony: &crate::sim::Colony,
+    knowledge: &PlanningKnowledge,
+    bot_tile: TileCoord,
+    bot_idx: usize,
+) -> Option<(TileCoord, Vec<TileCoord>)> {
+    let mut scored = Vec::new();
+    for face in crate::voxel::Face::ALL {
+        for u in 0..crate::voxel::FACE_N {
+            for v in 0..crate::voxel::FACE_N {
+                let tile = TileCoord::new(face, u, v);
+                if !colony.is_tile_discovered(tile)
+                    || !knowledge.same_component(bot_tile, tile)
+                    || ![(1i32, 0i32), (-1, 0), (0, 1), (0, -1)]
+                        .iter()
+                        .any(|&(du, dv)| {
+                            !colony.is_tile_discovered(crate::voxel::step_tile(tile, du, dv))
+                        })
+                {
+                    continue;
+                }
+                let distance = crate::sim::pathfinding::heuristic(bot_tile, tile) as i64;
+                let new_face_bonus =
+                    if tile.face == colony.core_tile.face { 0 } else { 12 };
+                let outward_bonus = if crate::sim::pathfinding::heuristic(
+                    colony.core_tile,
+                    tile,
+                ) > crate::sim::pathfinding::heuristic(colony.core_tile, bot_tile)
+                {
+                    4
+                } else {
+                    0
+                };
+                let jitter = ((tile.index().wrapping_add(bot_idx * 17)) % 7) as i64;
+                scored.push((
+                    distance - new_face_bonus - outward_bonus + jitter,
+                    tile.index(),
+                    tile,
+                ));
+            }
+        }
+    }
+    scored.sort_by_key(|&(score, index, _)| (score, index));
+    for &(_, _, tile) in scored.iter().take(8) {
+        let Some(mut path) = knowledge.path_to_reach(
+            bot_tile,
+            tile,
+            neutral_genome().road_affinity,
+            2_000,
+        ) else {
+            continue;
+        };
+        if path.last() != Some(&tile) {
+            let last = path.last().copied().unwrap_or(bot_tile);
+            if !can_step(&knowledge.world, last, tile, &knowledge.nav) {
+                continue;
+            }
+            path.push(tile);
+        }
+        return Some((tile, path.into_iter().skip(1).collect()));
+    }
+    None
+}
+
 /// Demand adjustment for harvester target scoring. Negative values prioritize
 /// raw resources whose refined products are still needed; positive values
 /// deprioritize already-abundant supply.
@@ -1296,6 +1373,9 @@ fn complete_blueprint(
 struct EngineeringCrewEntry {
     harvests: bool,
     target: Option<TileCoord>,
+    scout_eligible: bool,
+    roam_range: f32,
+    id: u32,
 }
 
 /// A compact workforce snapshot used while `Colony::tick` has temporarily
@@ -1316,6 +1396,11 @@ impl EngineeringCrew {
                     Some(EngineeringCrewEntry {
                         harvests: bot.kind.harvests(),
                         target: bot.target,
+                        scout_eligible: bot.kind.harvests()
+                            && bot.carrying.is_none()
+                            && bot.energy >= 80.0,
+                        roam_range: bot.genome.roam_range,
+                        id: bot.id,
                     })
                 })
                 .collect(),
@@ -1331,6 +1416,11 @@ impl EngineeringCrew {
         self.entries[index] = Some(EngineeringCrewEntry {
             harvests: bot.kind.harvests(),
             target: bot.target,
+            scout_eligible: bot.kind.harvests()
+                && bot.carrying.is_none()
+                && bot.energy >= 80.0,
+            roam_range: bot.genome.roam_range,
+            id: bot.id,
         });
     }
 
@@ -1340,6 +1430,66 @@ impl EngineeringCrew {
             .flatten()
             .filter(|entry| entry.harvests)
             .count()
+    }
+
+    /// The workforce snapshot remains available while `Colony::tick` has
+    /// temporarily taken its bots vector out of the colony.
+    fn workforce_len(&self) -> usize {
+        self.entries.iter().flatten().count()
+    }
+
+    fn scout_cap(&self) -> usize {
+        match self.workforce_len() {
+            0..=9 => 0,
+            10..=23 => 2,
+            _ => 3,
+        }
+    }
+
+    fn active_fog_frontiers(&self, current_idx: usize, colony: &crate::sim::Colony) -> usize {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| *idx != current_idx)
+            .filter_map(|(_, entry)| entry.as_ref())
+            .filter(|entry| {
+                entry.harvests
+                    && entry.target.is_some_and(|target| is_fog_frontier(colony, target))
+            })
+            .count()
+    }
+
+    /// Reserve scout slots for the most exploration-minded idle harvesters.
+    /// Existing frontier assignments keep their slots; new assignments are
+    /// ranked globally so low-roam bots processed early cannot take them all.
+    fn should_scout(&self, current_idx: usize, colony: &crate::sim::Colony) -> bool {
+        let cap = self.scout_cap();
+        if cap == 0 {
+            return false;
+        }
+        let slots = cap.saturating_sub(self.active_fog_frontiers(current_idx, colony));
+        if slots == 0 {
+            return false;
+        }
+        let mut candidates = Vec::new();
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let Some(entry) = entry else { continue };
+            if entry.scout_eligible && entry.target.is_none() {
+                candidates.push((idx, entry));
+            }
+        }
+        candidates.sort_by(|(a_idx, a), (b_idx, b)| {
+            (b.roam_range >= 1.05)
+                .cmp(&(a.roam_range >= 1.05))
+                .then_with(|| b.roam_range.total_cmp(&a.roam_range))
+                .then_with(|| (b.id % 7 == 0).cmp(&(a.id % 7 == 0)))
+                .then_with(|| a.id.cmp(&b.id))
+                .then_with(|| a_idx.cmp(b_idx))
+        });
+        candidates
+            .iter()
+            .take(slots)
+            .any(|(idx, _)| *idx == current_idx)
     }
 
     fn assigned_to(&self, tile: TileCoord, current_idx: usize) -> usize {
@@ -1474,12 +1624,16 @@ fn engineering_tick_with_crew(
             // so later bots in this tick see the crew slot is occupied.
             bot.target = Some(bp_tile);
             bot.path.clear();
+            let bridgewrights = colony.has_relic(crate::voxel::PlanetTheme::Archipelago);
             let bp = &mut colony.blueprints[bp_idx];
             let mut power = bot.genome.mining_power;
             if bot.genome.niche() == EvoNiche::TunnelDriller
                 && matches!(bp.kind, BlueprintKind::Cut { .. } | BlueprintKind::Tunnel { .. })
             {
                 power *= 1.35;
+            }
+            if bridgewrights {
+                power *= 1.15;
             }
             bp.progress += power;
             colony.hammer_taps_total = colony.hammer_taps_total.saturating_add(1);
@@ -1864,6 +2018,16 @@ pub fn harvest_tick_with_roads_and_crew(
     }
 
     // ---- Phase 2: pick a target node (tier + storage gated) ----
+    // Idle, high-energy harvesters may scout only after engineering and cargo
+    // handling have had priority. Existing targets are never replaced here.
+    if bot.target.is_none()
+        && crew.should_scout(bot_idx, colony)
+        && let Some((t, path)) = pick_fog_frontier_target(colony, &knowledge, bot.tile, bot_idx)
+    {
+        bot.target = Some(t);
+        bot.path = path;
+        bot.mining_accum = 0.0;
+    }
     // M19: a CityHub target is a VALID migration destination (pioneer
     // walks reinforce empty satellite cities) — keep it, don't re-pick.
     let need_new_target = bot.target.is_none_or(|t| {
@@ -1875,12 +2039,13 @@ pub fn harvest_tick_with_roads_and_crew(
                 && b.kind == crate::sim::buildings::Building::CityHub
                 && b.tile == t
         });
-        !cityhub && colony.world.node_at(t).is_none_or(|n| {
-            !ToolInventory::can_mine(bot.tier, n.kind)
-                || n.kind.yields().is_none_or(|r| {
-                    !knowledge.has_storage_for(colony, bot.tile, r)
+        let harvestable = colony.world.node_at(t).is_some_and(|n| {
+            ToolInventory::can_mine(bot.tier, n.kind)
+                && n.kind.yields().is_some_and(|r| {
+                    knowledge.has_storage_for(colony, bot.tile, r)
                 })
-        })
+        });
+        !cityhub && !harvestable && !is_fog_frontier(colony, t)
     });
     if need_new_target {
         // Backoff ONLY after a failed search (encoded as negative move_accum)
@@ -1910,6 +2075,38 @@ pub fn harvest_tick_with_roads_and_crew(
         }
     }
     let Some(target) = bot.target else { return false };
+
+    // A frontier assignment is a walk-to-reveal order, not a mining order.
+    // Valid resource and paid construction targets keep their normal priority.
+    let paid_construction = colony.blueprints.iter().any(|bp| {
+        bp.tile == target
+            && matches!(
+                bp.kind,
+                BlueprintKind::Build { .. } | BlueprintKind::RocketStage { .. }
+            )
+    });
+    let cityhub = colony.buildings.iter().any(|b| {
+        knowledge.is_known(b.tile)
+            && b.kind == crate::sim::buildings::Building::CityHub
+            && b.tile == target
+    });
+    let harvestable = colony.world.node_at(target).is_some_and(|n| {
+        ToolInventory::can_mine(bot.tier, n.kind)
+            && n.kind.yields().is_some_and(|r| {
+                knowledge.has_storage_for(colony, bot.tile, r)
+            })
+    });
+    if is_fog_frontier(colony, target) && !paid_construction && !cityhub && !harvestable {
+        bot.mining_accum = 0.0;
+        if bot.tile == target {
+            bot.target = None;
+            bot.path.clear();
+            return false;
+        }
+        let genome = bot.genome;
+        walk_toward_with_knowledge(colony, &knowledge, bot, target, genome);
+        return false;
+    }
 
     // ---- Phase 3: walk & multi-tick mining ----
     if !knowledge.is_known(bot.tile) || !in_reach(bot.tile, target) {
@@ -3206,6 +3403,76 @@ mod tests {
             max_nodes: 8_000,
         };
         assert!(find_path(&pf, start, goal).is_some());
+    }
+
+    #[test]
+    fn frontier_scout_pushes_into_fog_edge_when_workforce_ready() {
+        let mut col = crate::sim::Colony::new(5);
+        let core = col.core_tile;
+        let h = col.world.height(core);
+
+        // Make a flat, paved local corridor so the selected scout can reach
+        // the fog edge before the first fog pulse. Keep the rest of the world
+        // as mist: values below the known threshold are still undiscovered.
+        for du in -8..=8 {
+            for dv in -8..=8 {
+                let tile = step_tile(core, du, dv);
+                col.world.set_height(tile, h);
+                col.road_decks.insert(tile, h);
+            }
+        }
+        col.world.sync_solid_from_heights();
+        col.world.overlay.clear();
+        col.world.nodes.clear();
+        col.blueprints.clear();
+        col.discovered.fill(100);
+        col.reveal_disc(core, 2, 255);
+
+        // Ten eligible harvesters unlock the scout slots. The first tick has
+        // no fog pulse, so it isolates target selection and movement.
+        col.bots = (0..10)
+            .map(|i| {
+                let mut bot = mk_bot(&col, core, 0, None);
+                bot.id = i;
+                bot.genome.roam_range = 0.5;
+                bot
+            })
+            .collect();
+        col.next_bot_id = 10;
+        col.sync_reachable();
+        let known_count = |colony: &crate::sim::Colony| {
+            colony
+                .discovered
+                .iter()
+                .filter(|&&value| value >= crate::sim::DISCOVERED_KNOWN_THRESHOLD)
+                .count()
+        };
+        let before = known_count(&col);
+
+        col.tick();
+        let (scout_idx, scout_tile) = col
+            .bots
+            .iter()
+            .enumerate()
+            .find(|(_, bot)| {
+                bot.tile != core
+                    && bot.target.is_some_and(|target| is_fog_frontier(&col, target))
+            })
+            .map(|(idx, bot)| (idx, bot.tile))
+            .expect("a workforce-ready scout must leave the core for a fog frontier");
+        let target = col.bots[scout_idx]
+            .target
+            .expect("scout retains its frontier assignment");
+        assert!(is_fog_frontier(&col, target));
+
+        // The next tick runs fog discovery. The scout is now at the frontier,
+        // and the discovered (known) tile count grows as the fog is revealed.
+        col.tick();
+        assert!(known_count(&col) > before, "fog did not expand discovery");
+        assert!(
+            col.discovered[scout_tile.index()] >= crate::sim::DISCOVERED_KNOWN_THRESHOLD,
+            "the scout's frontier tile must remain discovered"
+        );
     }
 
     /// A single civil blueprint must not pull the whole workforce away from
