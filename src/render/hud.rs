@@ -1206,27 +1206,48 @@ pub fn draw(
     });
 
     // ---- Civ Score & AI Strategy card (floating top-right) ----
-    let civ_resp = egui::Area::new(egui::Id::unique("civ_score_card"))
-        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 74.0))
+    let hud_rect = ctx.content_rect();
+    let civ_default_pos = egui::pos2(hud_rect.right() - 8.0, hud_rect.top() + 74.0);
+    let civ_resp = egui::Window::new("CIV SCORE")
+        .id(egui::Id::unique("civ_score_card"))
+        .resizable(true)
+        .movable(true)
+        .collapsible(true)
+        .frame(panel())
+        .pivot(egui::Align2::RIGHT_TOP)
+        .default_pos(civ_default_pos)
+        .default_size(egui::vec2(290.0, 430.0))
+        .min_size(egui::vec2(240.0, 220.0))
         .order(egui::Order::Foreground)
         .fade_in(false)
         .show(ctx, |ui| {
-            panel().show(ui, |ui| {
-                ui.set_width(230.0);
-                let max_h = (ctx.content_rect().height() - 28.0).max(220.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("civ_score_scroll")
-                    .max_height(max_h)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
+            ui.take_available_width();
             let s = score::CivScore::compute(colony);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("CIV SCORE").color(Color32::from_rgb(255, 200, 90)));
-                ui.with_layout(egui::Layout::right_to_left(Align::RIGHT), |ui| {
-                    ui.label(RichText::new(format!("Total {}", score::commas(s.total))).color(Color32::WHITE));
-                });
-            });
+            ui.label(
+                RichText::new(format!("Total {}", score::commas(s.total))).color(Color32::WHITE),
+            );
             ui.separator();
+            // Keep the planner explanation pinned above the scrollable details.
+            if st.play_mode == PlayMode::SimOptimal {
+                let goal = crate::ai::strategy::OptimalAgent::current_goal(colony);
+                ui.label(
+                    RichText::new(format!("Goal: {goal}")).color(Color32::from_rgb(140, 230, 160)),
+                );
+                if !st.optimal_thought.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("THINKING: {}", st.optimal_thought))
+                                .color(Color32::from_rgb(255, 210, 130))
+                                .size(10.5),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("civ_score_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
             // 4-category breakdown.
             let cats = [
                 ("Structures", s.structures),
@@ -1389,11 +1410,7 @@ pub fn draw(
                 }
             }
             ui.separator();
-            // ---- AI strategy: Goal + Colony counts + milestones ----
-            if st.play_mode == PlayMode::SimOptimal {
-                let goal = crate::ai::strategy::OptimalAgent::current_goal(colony);
-                ui.label(RichText::new(format!("Goal: {goal}")).color(Color32::from_rgb(140, 230, 160)));
-            }
+            // ---- Colony counts + milestones ----
             let count = |k: Building| colony.buildings.iter().filter(|b| b.kind == k).count();
             ui.label(
                 RichText::new(format!(
@@ -1539,16 +1556,6 @@ pub fn draw(
             }
             // ---- color-coded action feed (click = fly to tile) ----
             ui.separator();
-            if st.play_mode == PlayMode::SimOptimal && !st.optimal_thought.is_empty() {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("THINKING: {}", st.optimal_thought))
-                            .color(Color32::from_rgb(255, 210, 130))
-                            .size(10.5),
-                    )
-                    .wrap(),
-                );
-            }
             ui.label(RichText::new("Action Feed").color(Color32::from_rgb(160, 175, 195)).size(11.0));
             if st.feed.is_empty() {
                 ui.label(RichText::new("(no actions yet)").color(Color32::from_rgb(120, 132, 150)).size(11.0));
@@ -1565,26 +1572,45 @@ pub fn draw(
                 }
             }
                 });
-            });
+        });
+
+    let civ_rect = civ_resp
+        .as_ref()
+        .map(|response| response.response.rect)
+        .unwrap_or_else(|| {
+            egui::Rect::from_min_size(
+                egui::pos2(hud_rect.right() - 298.0, hud_rect.top() + 74.0),
+                egui::vec2(290.0, 430.0),
+            )
         });
 
     // ---- Right-hand Bot Roster overview (all bots with score + attributes) ----
-    bot_roster_card(ctx, colony, st, civ_resp.response.rect);
+    bot_roster_card(ctx, colony, st, civ_rect);
 
     // ---- Bottom-right clickable 360-degree Globe Minimap (shows all bots,
     // cities & roads; click or drag to rotate the globe straight to them) ----
-    globe_minimap_card(ctx, colony, st, cam_focus_dir, civ_resp.response.rect);
+    globe_minimap_card(ctx, colony, st, cam_focus_dir, civ_rect);
 
     // ---- M16 P2 CITIES card (floating top-left under bars): clean,
     // dedicated city list — each row glides the camera to that city and
     // shows its local bot count so the player sees WHERE the bots are. ----
-    egui::Area::new(egui::Id::unique("cities_card_float"))
-        .anchor(egui::Align2::LEFT_TOP, egui::vec2(8.0, 74.0))
+    egui::Window::new("CITIES")
+        .id(egui::Id::unique("cities_card_float"))
+        .resizable(true)
+        .movable(true)
+        .collapsible(true)
+        .frame(panel())
+        .default_pos(egui::pos2(hud_rect.left() + 8.0, hud_rect.top() + 74.0))
+        .default_size(egui::vec2(220.0, 220.0))
+        .min_size(egui::vec2(180.0, 140.0))
         .order(egui::Order::Foreground)
         .fade_in(false)
         .show(ctx, |ui| {
-            panel().show(ui, |ui| {
-                ui.set_width(155.0);
+            ui.take_available_width();
+            egui::ScrollArea::vertical()
+                .id_salt("cities_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
                 let cities = colony.cities();
                 // ---- M22 expedition badge: Planet #N | <class> ----
                 let ptheme = colony.world.theme;
@@ -1813,7 +1839,8 @@ fn evo_lab_window(ctx: &egui::Context, colony: &Colony, st: &mut HudState) {
         .corner_radius(10.0)
         .inner_margin(10.0);
     egui::Window::new("Evolution Lab")
-        .resizable(false)
+        .resizable(true)
+        .movable(true)
         .collapsible(false)
         .fade_in(false)
         .order(egui::Order::Tooltip)
@@ -2084,18 +2111,30 @@ fn bot_inspector(ctx: &egui::Context, colony: &Colony, st: &mut HudState) -> boo
     } else {
         ("Idle".to_string(), ok_col)
     };
-    egui::Area::new(egui::Id::unique("bot_inspector"))
-        .anchor(egui::Align2::LEFT_TOP, egui::vec2(164.0, 74.0))
-        .order(egui::Order::Foreground)
-        .fade_in(false)
-        .show(ctx, |ui| {
+    let screen_rect = ctx.content_rect();
+    egui::Window::new("BOT INSPECTOR")
+        .id(egui::Id::unique("bot_inspector"))
+        .resizable(true)
+        .movable(true)
+        .collapsible(true)
+        .frame(
             egui::Frame::default()
                 .fill(Color32::from_rgba_unmultiplied(10, 14, 22, 240))
                 .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 235, 190, 130)))
                 .corner_radius(8.0)
-                .inner_margin(8.0)
+                .inner_margin(8.0),
+        )
+        .default_pos(egui::pos2(screen_rect.left() + 236.0, screen_rect.top() + 74.0))
+        .default_size(egui::vec2(260.0, 360.0))
+        .min_size(egui::vec2(220.0, 180.0))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            ui.take_available_width();
+            egui::ScrollArea::vertical()
+                .id_salt("bot_inspector_scroll")
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.set_width(225.0);
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!(
@@ -2336,18 +2375,30 @@ fn building_inspector(ctx: &egui::Context, colony: &Colony, st: &mut HudState) {
         .buildings
         .iter()
         .find(|b| b.tile == sel && st.selected_building.is_some());
-    egui::Area::new(egui::Id::unique("building_inspector"))
-        .anchor(egui::Align2::LEFT_TOP, egui::vec2(164.0, 74.0))
-        .order(egui::Order::Foreground)
-        .fade_in(false)
-        .show(ctx, |ui| {
+    let screen_rect = ctx.content_rect();
+    egui::Window::new("INSPECTOR")
+        .id(egui::Id::unique("building_inspector"))
+        .resizable(true)
+        .movable(true)
+        .collapsible(true)
+        .frame(
             egui::Frame::default()
                 .fill(Color32::from_rgba_unmultiplied(10, 14, 22, 240))
                 .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 200, 90, 120)))
                 .corner_radius(8.0)
-                .inner_margin(8.0)
+                .inner_margin(8.0),
+        )
+        .default_pos(egui::pos2(screen_rect.left() + 236.0, screen_rect.top() + 74.0))
+        .default_size(egui::vec2(260.0, 360.0))
+        .min_size(egui::vec2(220.0, 180.0))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            ui.take_available_width();
+            egui::ScrollArea::vertical()
+                .id_salt("building_inspector_scroll")
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.set_width(225.0);
                     if !colony.is_tile_discovered(sel) {
                         ui.label(format!(
                             "Tile {} ({},{})",
@@ -2792,7 +2843,7 @@ fn bot_roster_card(ctx: &egui::Context, colony: &Colony, st: &mut HudState, civ_
     if !st.roster_open {
         return;
     }
-    let screen_rect = ctx.viewport_rect();
+    let screen_rect = ctx.content_rect();
     let dock_top = screen_rect.bottom() - 74.0;
     // M19 Pass B: the globe minimap card grew +24px (overlay toggle row).
     let minimap_reserve = if st.minimap_open { 198.0 } else { 40.0 };
@@ -2803,10 +2854,12 @@ fn bot_roster_card(ctx: &egui::Context, colony: &Colony, st: &mut HudState, civ_
     // minimap), dock neatly between them on the right edge; on compact windows
     // (720p-800p), dock beside CIV SCORE using its exact rendered width so
     // CIV SCORE, BOT ROSTER, and GLOBE MAP never overlap at any resolution!
-    let (anchor_offset, list_max_h) = if avail_below >= 150.0 {
-        (egui::vec2(-8.0, below_y), (avail_below - 74.0).clamp(110.0, 560.0))
+    let (default_pos, list_max_h) = if avail_below >= 150.0 {
+        (
+            egui::pos2(screen_rect.right() - 8.0, below_y),
+            (avail_below - 74.0).clamp(110.0, 560.0),
+        )
     } else {
-        let side_x = -(civ_rect.width() + 16.0);
         // On compact 720p windows, leave room below the side-docked Bot Roster
         // for the Globe Minimap when it also docks beside CIV SCORE.
         let side_limit = if civ_rect.bottom() + minimap_reserve > dock_top {
@@ -2814,7 +2867,10 @@ fn bot_roster_card(ctx: &egui::Context, colony: &Colony, st: &mut HudState, civ_
         } else {
             dock_top
         };
-        (egui::vec2(side_x, 74.0), (side_limit - 74.0 - 80.0).clamp(120.0, 420.0))
+        (
+            egui::pos2(civ_rect.left() - 8.0, screen_rect.top() + 74.0),
+            (side_limit - screen_rect.top() - 74.0 - 80.0).clamp(120.0, 420.0),
+        )
     };
 
     let mut order: Vec<usize> = (0..colony.bots.len()).collect();
@@ -2840,14 +2896,24 @@ fn bot_roster_card(ctx: &egui::Context, colony: &Colony, st: &mut HudState, civ_
         ord.then_with(|| ba.id.cmp(&bb.id))
     });
 
-    egui::Area::new(egui::Id::unique("bot_roster_card"))
-        .anchor(egui::Align2::RIGHT_TOP, anchor_offset)
+    egui::Window::new("BOT ROSTER")
+        .id(egui::Id::unique("bot_roster_card"))
+        .resizable(true)
+        .movable(true)
+        .collapsible(true)
+        .frame(panel())
+        .pivot(egui::Align2::RIGHT_TOP)
+        .default_pos(default_pos)
+        .default_size(egui::vec2(
+            290.0,
+            (list_max_h + 110.0).clamp(240.0, 430.0),
+        ))
+        .min_size(egui::vec2(240.0, 180.0))
         .order(egui::Order::Foreground)
         .fade_in(false)
         .show(ctx, |ui| {
-            panel().show(ui, |ui| {
-                ui.set_width(230.0);
-                ui.horizontal(|ui| {
+            ui.take_available_width();
+            ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
                             "BOT ROSTER ({}/{})",
@@ -2901,9 +2967,7 @@ fn bot_roster_card(ctx: &egui::Context, colony: &Colony, st: &mut HudState, civ_
                 ui.separator();
                 egui::ScrollArea::vertical()
                     .id_salt("bot_roster_scroll")
-                    .min_scrolled_height(list_max_h.min(340.0))
-                    .max_height(list_max_h)
-                    .auto_shrink([false, true])
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for idx in order {
                             let b = &colony.bots[idx];
@@ -3031,7 +3095,6 @@ fn bot_roster_card(ctx: &egui::Context, colony: &Colony, st: &mut HudState, civ_
                             }
                         }
                     });
-            });
         });
 }
 
@@ -3321,7 +3384,8 @@ fn colony_overview_window(ctx: &egui::Context, colony: &Colony, st: &mut HudStat
     egui::Window::new("Colony Overview")
         .title_bar(false)
         .collapsible(false)
-        .resizable(false)
+        .resizable(true)
+        .movable(true)
         .fade_in(false)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .order(egui::Order::Tooltip)
@@ -4796,7 +4860,7 @@ fn globe_minimap_card(
     cam_focus_dir: glam::Vec3,
     civ_rect: egui::Rect,
 ) {
-    let screen_rect = ctx.viewport_rect();
+    let screen_rect = ctx.content_rect();
     let map_w = if st.minimap_fullscreen {
         (screen_rect.width() * 0.82).clamp(160.0, 1100.0)
     } else {
@@ -4804,34 +4868,45 @@ fn globe_minimap_card(
     };
     let map_h = map_w * 0.5;
     let dock_top = screen_rect.bottom() - 74.0;
-    // M19 Pass B: +24px for the compact overlay toggle row below the map.
-    let card_h = if st.minimap_fullscreen {
-        map_h + 78.0
-    } else if st.minimap_open {
-        190.0
+    let default_size = if st.minimap_fullscreen || st.minimap_open {
+        egui::vec2(map_w + 56.0, map_h + 138.0)
     } else {
-        36.0
+        egui::vec2(280.0, 100.0)
     };
     // Bottom-right corner when CIV SCORE clears it (1080p/1440p+); on compact
     // 720p windows where CIV SCORE reaches the bottom dock, shift neatly left
     // of CIV SCORE so there is ZERO overlap at any resolution!
-    let anchor_x = if civ_rect.bottom() + card_h + 8.0 <= dock_top {
+    let anchor_x = if civ_rect.bottom() + default_size.y + 8.0 <= dock_top {
         -8.0
     } else {
         -(civ_rect.width() + 16.0)
     };
-    let (anchor, offset) = if st.minimap_fullscreen {
-        (egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+    let (default_pos, pivot) = if st.minimap_fullscreen {
+        (screen_rect.center(), egui::Align2::CENTER_CENTER)
     } else {
-        (egui::Align2::RIGHT_BOTTOM, egui::vec2(anchor_x, -76.0))
+        (
+            egui::pos2(screen_rect.right() + anchor_x, screen_rect.bottom() - 76.0),
+            egui::Align2::RIGHT_BOTTOM,
+        )
     };
-    egui::Area::new(egui::Id::unique("globe_minimap_card"))
-        .anchor(anchor, offset)
+    egui::Window::new("GLOBE MAP")
+        .id(egui::Id::unique("globe_minimap_card"))
+        .resizable(true)
+        .movable(true)
+        .collapsible(true)
+        .frame(panel())
+        .pivot(pivot)
+        .default_pos(default_pos)
+        .default_size(default_size)
+        .min_size(egui::vec2(220.0, 160.0))
         .order(egui::Order::Foreground)
         .fade_in(false)
         .show(ctx, |ui| {
-            panel().show(ui, |ui| {
-                ui.set_width(map_w + 6.0);
+            ui.take_available_width();
+            egui::ScrollArea::vertical()
+                .id_salt("globe_minimap_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
                 let depleted = colony.bots.iter().filter(|b| b.is_depleted()).count();
                 ui.horizontal(|ui| {
                     ui.label(
@@ -4872,6 +4947,14 @@ fn globe_minimap_card(
                     return;
                 }
                 let tex_id = st.minimap_cache.ensure(ctx, colony, st.fog_of_war).id();
+                // Fit a 2:1 globe into the space left by the window chrome,
+                // header and overlay controls. Resizing the window therefore
+                // resizes the canvas instead of leaving a fixed-size map.
+                let available = ui.available_size();
+                let max_map_w = available.x.max(160.0);
+                let max_map_h = (available.y - 64.0).max(80.0);
+                let map_w = max_map_w.min(max_map_h * 2.0).max(160.0);
+                let map_h = map_w * 0.5;
                 let (rect, resp) =
                     ui.allocate_exact_size(Vec2::new(map_w, map_h), egui::Sense::click_and_drag());
                 let painter = ui.painter_at(rect);
