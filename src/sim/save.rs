@@ -56,6 +56,8 @@ pub struct ColonySnapshot {
     pub sculpt_epoch: u64,
     pub mined_total: u32,
     #[serde(default)]
+    pub last_stone_mine_tick: u64,
+    #[serde(default)]
     pub quest_step: usize,
     pub tick_count: u64,
     pub sim_seconds: f64,
@@ -121,6 +123,7 @@ impl ColonySnapshot {
             bots: colony.bots.clone(),
             sculpt_epoch: colony.sculpt_epoch,
             mined_total: colony.mined_total,
+            last_stone_mine_tick: colony.last_stone_mine_tick,
             quest_step: colony.quest_step,
             tick_count: colony.tick_count,
             sim_seconds: colony.sim_seconds,
@@ -225,6 +228,7 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         sculpt_epoch: snap.sculpt_epoch,
         mined_total: snap.mined_total,
         last_mine_tick: snap.tick_count,
+        last_stone_mine_tick: snap.last_stone_mine_tick,
         wood_chopped_total: 0,
         mineral_mined_total: 0,
         hammer_taps_total: 0,
@@ -316,6 +320,7 @@ mod tests {
         for _ in 0..200 {
             c.tick();
         }
+        c.last_stone_mine_tick = 123;
         // Stockpile + buildings + roads + tunnels + blueprints.
         c.stockpile.add(Resource::Planks, 30);
         c.stockpile.add(Resource::StoneBrick, 30);
@@ -366,6 +371,7 @@ mod tests {
         assert_eq!(loaded.sim_seconds, c.sim_seconds);
         assert_eq!(loaded.sculpt_epoch, c.sculpt_epoch);
         assert_eq!(loaded.mined_total, c.mined_total);
+        assert_eq!(loaded.last_stone_mine_tick, c.last_stone_mine_tick);
         assert_eq!(loaded.quest_step, c.quest_step);
         assert_eq!(loaded.core_tile, c.core_tile);
         assert_eq!(loaded.next_bot_id, c.next_bot_id);
@@ -441,6 +447,22 @@ mod tests {
         assert_eq!(default_save_path(), PathBuf::from("saves/colony_save.json"));
         let _ = Face::PosY;
         let _ = BotGenome::random_starter(1, 0);
+    }
+
+    #[test]
+    fn legacy_snapshot_without_stone_mine_tick_defaults_to_zero() {
+        let c = Colony::new(42);
+        let mut json =
+            serde_json::to_value(ColonySnapshot::capture(&c)).expect("snapshot JSON");
+        json.as_object_mut()
+            .expect("snapshot object")
+            .remove("last_stone_mine_tick");
+        let path = temp_path("legacy_stone_mine_tick");
+        std::fs::write(&path, serde_json::to_vec(&json).expect("legacy JSON"))
+            .expect("write legacy snapshot");
+        let loaded = load_colony(&path).expect("load legacy snapshot");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.last_stone_mine_tick, 0);
     }
 
     #[test]

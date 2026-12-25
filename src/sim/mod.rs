@@ -441,6 +441,8 @@ pub struct Colony {
     pub mined_total: u32,
     /// Tick of the most recent mining deposit, used to detect stalled mining.
     pub last_mine_tick: u64,
+    /// Tick of the most recent Stone deposit, independent of other resources.
+    pub last_stone_mine_tick: u64,
     /// Tactile audio counters (runtime only; snapshots intentionally omit them).
     pub wood_chopped_total: u32,
     pub mineral_mined_total: u32,
@@ -593,6 +595,7 @@ impl Colony {
             sculpt_epoch: 0,
             mined_total: 0,
             last_mine_tick: 0,
+            last_stone_mine_tick: 0,
             wood_chopped_total: 0,
             mineral_mined_total: 0,
             hammer_taps_total: 0,
@@ -1680,6 +1683,7 @@ impl Colony {
         // M19: pioneer migration every 80 ticks (crowded -> empty cities).
         self.migration_tick();
         let mut bots = std::mem::take(&mut self.bots);
+        let mut crew = bot::EngineeringCrew::new(&bots);
         // M15 P3: snapshot the stranded (depleted) teammates for the rescue
         // detour — depleted bots never move, so the snapshot stays valid.
         let stranded: Vec<TileCoord> = bots
@@ -1691,7 +1695,8 @@ impl Colony {
             if bot.kind.harvests() {
                 // M17: harvesters double as civil engineers — awake, empty-
                 // handed harvesters work the colony's queued blueprints.
-                bot::harvest_tick_with_roads(self, bot, i, &stranded);
+                bot::harvest_tick_with_roads_and_crew(self, bot, i, &stranded, &crew);
+                crew.update(i, bot);
             } else {
                 bot::patrol_tick(self, bot, i);
             }
@@ -1703,6 +1708,8 @@ impl Colony {
         self.evolution_tick();
         self.ecology_tick();
         self.tick_count += 1;
+        self.forest_regrowth_tick();
+        self.quarry_outcrop_tick();
         self.fog_tick();
         // M18 self-heal after bot work: fast specialists can exhaust the
         // local frontier during this tick. Remove only dead unpaid earthwork
@@ -1723,6 +1730,156 @@ impl Colony {
         }
         self.sim_seconds += Self::GAME_SECONDS_PER_TICK;
         quests::advance(self);
+    }
+
+    /// Deterministically choose an open, discovered tile on the hub's flat
+    /// reachable component. The caller adds the surface node after the
+    /// navigation borrows end, so adding a mineral voxel cannot alias `self`.
+    fn open_surface_candidate(
+        &self,
+        hub: TileCoord,
+        min_distance: i64,
+        rng: &mut SmallRng,
+    ) -> Option<TileCoord> {
+        let ramps = self.ramp_tiles();
+        let nav = self.nav_layers_with(&ramps);
+        let hub_elevation = pathfinding::walk_elevation(&self.world, hub, &nav)?;
+        let mut candidates = Vec::new();
+        for u in 0..crate::voxel::FACE_N {
+            for v in 0..crate::voxel::FACE_N {
+                let tile = TileCoord::new(hub.face, u, v);
+                let distance = tile.face_dist(hub);
+                if !(min_distance..=20).contains(&distance)
+                    || !self.is_tile_discovered(tile)
+                    || !self.is_reachable(tile)
+                    || !self.same_component(hub, tile)
+                    || pathfinding::walk_elevation(&self.world, tile, &nav)
+                        != Some(hub_elevation)
+                    || self.world.is_water(tile)
+                    || matches!(
+                        self.world.surface_block(tile),
+                        crate::voxel::block::Block::Water
+                            | crate::voxel::block::Block::Lava
+                    )
+                    || self.world.node_at(tile).is_some()
+                    || self.buildings.iter().any(|b| b.tile == tile)
+                    || self.road_decks.contains_key(&tile)
+                    || self.tunnels.contains_key(&tile)
+                    || self.blueprints.iter().any(|bp| bp.tile == tile)
+                    || self.filled_tiles.contains(&tile)
+                {
+                    continue;
+                }
+                candidates.push(tile);
+            }
+        }
+        if candidates.is_empty() {
+            None
+        } else {
+            Some(candidates[rng.random_range(0..candidates.len())])
+        }
+    }
+
+    /// Replenish a heavily logged local forest without touching infrastructure
+    /// or hidden terrain. Mineral nodes remain permanently removed; only Wood
+    /// surface nodes are allowed to regrow here.
+    fn forest_regrowth_tick(&mut self) {
+        if self.tick_count < 240 || !self.tick_count.is_multiple_of(24) {
+            return;
+        }
+        if self.stockpile.get(Resource::Planks) >= 24
+            && !(self.stockpile.get(Resource::IronOre) > 0
+                && self.stockpile.get(Resource::IronIngot) < 16)
+        {
+            return;
+        }
+        self.sync_reachable();
+        let hubs: Vec<TileCoord> = self
+            .city_hubs()
+            .into_iter()
+            .filter(|&hub| self.is_tile_discovered(hub))
+            .collect();
+        let mut rng = SmallRng::seed_from_u64(self.seed ^ self.tick_count);
+
+        for hub in hubs {
+            // Use the same knowledge boundary as the planner: hidden trees and
+            // hidden city hubs cannot influence an automatic world change.
+            let local_wood = self
+                .world
+                .nodes
+                .iter()
+                .filter(|node| {
+                    node.kind == crate::voxel::block::Block::Wood
+                        && node.tile.face_dist(hub) <= 20
+                        && self.is_tile_discovered(node.tile)
+                        && self.can_work_from(hub, node.tile)
+                })
+                .count();
+            if local_wood >= 8 {
+                continue;
+            }
+
+            let Some(tile) = self.open_surface_candidate(hub, 4, &mut rng) else {
+                continue;
+            };
+            self.world.add_node(crate::voxel::SurfaceNode {
+                tile,
+                kind: crate::voxel::block::Block::Wood,
+            });
+        }
+    }
+
+    /// Expose a physical Stone outcrop when a Stonecutter needs StoneBricks but
+    /// fewer than four discovered, workable local Stone nodes remain. Bots still
+    /// mine the raised voxel from an adjacent tile and haul/refine it normally.
+    fn quarry_outcrop_tick(&mut self) {
+        if self.tick_count < 300 || !self.tick_count.is_multiple_of(32) {
+            return;
+        }
+        if !self
+            .buildings
+            .iter()
+            .any(|b| b.kind == Building::Stonecutter)
+            || self.stockpile.get(Resource::StoneBrick) >= 20
+        {
+            return;
+        }
+        self.sync_reachable();
+        let hubs: Vec<TileCoord> = self
+            .city_hubs()
+            .into_iter()
+            .filter(|&hub| self.is_tile_discovered(hub))
+            .collect();
+        let mut rng = SmallRng::seed_from_u64(self.seed ^ self.tick_count ^ 0x570A_E001);
+
+        for hub in hubs {
+            let local_stone = self
+                .world
+                .nodes
+                .iter()
+                .filter(|node| {
+                    node.kind == crate::voxel::block::Block::Stone
+                        && node.tile.face_dist(hub) <= 20
+                        && self.is_tile_discovered(node.tile)
+                        && self.can_work_from(hub, node.tile)
+                })
+                .count();
+            if local_stone >= 4 {
+                continue;
+            }
+
+            let Some(tile) = self.open_surface_candidate(hub, 5, &mut rng) else {
+                continue;
+            };
+            self.world.add_node(crate::voxel::SurfaceNode {
+                tile,
+                kind: crate::voxel::block::Block::Stone,
+            });
+            // add_node raises mineral voxels by one layer, so invalidate the
+            // flat-component cache before planning work for another hub.
+            self.sculpt_epoch += 1;
+            self.sync_reachable();
+        }
     }
 
     /// Living biosphere ecology: every 20 ticks, if planetary forests drop
@@ -2233,8 +2390,13 @@ impl Colony {
         let connected = self.connected_satellite_cities().min(5);
         let net_bonus = connected >= 1 && (self.tick_count % 5) < connected as u64;
         // AetherRefinery: AetherCrystal + IronIngot -> AetherCell.
+        // Re-check before every job so multiple refineries cannot overshoot
+        // the surplus-cell guard and drain the ingots needed for the starship.
         for _ in 0..count(Building::AetherRefinery) {
-            if self.stockpile.has(Resource::AetherCrystal, 1)
+            let ingot_starved = self.stockpile.get(Resource::AetherCell) >= 8
+                && self.stockpile.get(Resource::IronIngot) < 16;
+            if !ingot_starved
+                && self.stockpile.has(Resource::AetherCrystal, 1)
                 && self.stockpile.has(Resource::IronIngot, 1)
             {
                 self.stockpile.remove(Resource::AetherCrystal, 1);
@@ -2252,12 +2414,15 @@ impl Colony {
             }
         }
         // Smelter: IronOre + Wood -> 2 IronIngot.
-        // Protect Planks only when iron is abundant, or at Starship Stage 3+;
-        // earlier stages and Launchpad/CityHub expansion need full smelting.
+        // Protect Planks whenever the active starship stage still needs them;
+        // Stage 1+ must reserve ingots as well as the Stage 3+ plank buffer.
         let sawmills = count(Building::Sawmill);
         let plank_starved = sawmills > 0
             && ((self.stockpile.get(Resource::Planks) < 12
                 && self.stockpile.get(Resource::IronIngot) >= 16)
+                || (self.starship_stage >= 1
+                    && self.stockpile.get(Resource::Planks) < 8
+                    && self.stockpile.get(Resource::IronIngot) >= 8)
                 || (self.starship_stage >= 3 && self.stockpile.get(Resource::Planks) < 8));
         if !plank_starved {
             for _ in 0..count(Building::Smelter) {
@@ -2599,6 +2764,34 @@ mod tests {
     }
 
     #[test]
+    fn refine_tick_stage_one_preserves_planks() {
+        let mut c = Colony::new(11);
+        c.buildings.extend([
+            Placed {
+                kind: Building::Sawmill,
+                tile: c.core_tile,
+            },
+            Placed {
+                kind: Building::Smelter,
+                tile: c.core_tile,
+            },
+        ]);
+        c.starship_stage = 1;
+        c.stockpile.counts.clear();
+        c.stockpile.add(Resource::Wood, 1);
+        c.stockpile.add(Resource::IronOre, 1);
+        c.stockpile.add(Resource::IronIngot, 12);
+
+        c.refine_tick();
+
+        assert_eq!(c.smelter_runs, 0, "Stage 1 must not burn the last Wood");
+        assert_eq!(c.stockpile.get(Resource::IronOre), 1);
+        assert_eq!(c.stockpile.get(Resource::IronIngot), 12);
+        assert_eq!(c.stockpile.get(Resource::Planks), 2);
+        assert_eq!(c.sawmill_runs, 1);
+    }
+
+    #[test]
     fn stonecutter_and_refinery_jobs() {
         let mut c = Colony::new(11);
         c.stockpile.add(Resource::Stone, 7);
@@ -2618,6 +2811,40 @@ mod tests {
         assert_eq!(c.stockpile.get(Resource::AetherCell), 1);
         assert_eq!(c.stockpile.get(Resource::AetherCrystal), 0);
         assert_eq!(c.stockpile.get(Resource::IronIngot), 5, "refinery fuel");
+    }
+
+    #[test]
+    fn aether_refinery_protects_ingots_at_surplus_cells() {
+        let mut c = Colony::new(11);
+        c.buildings.push(Placed {
+            kind: Building::AetherRefinery,
+            tile: c.core_tile,
+        });
+        c.stockpile.add(Resource::AetherCrystal, 4);
+        c.stockpile.add(Resource::AetherCell, 8);
+        c.stockpile.add(Resource::IronIngot, 16);
+
+        // A full ingot reserve still permits refining with surplus cells.
+        c.refine_tick();
+        assert_eq!(c.stockpile.get(Resource::AetherCell), 9);
+        assert_eq!(c.stockpile.get(Resource::IronIngot), 15);
+        assert_eq!(c.stockpile.get(Resource::AetherCrystal), 3);
+
+        // Once cells are surplus and ingots are below 16, preserve the ingots.
+        c.refine_tick();
+        assert_eq!(c.stockpile.get(Resource::AetherCell), 9);
+        assert_eq!(c.stockpile.get(Resource::IronIngot), 15);
+        assert_eq!(c.stockpile.get(Resource::AetherCrystal), 3);
+
+        // Below eight cells, refining continues to rebuild the cell buffer.
+        c.stockpile.counts.clear();
+        c.stockpile.add(Resource::AetherCrystal, 1);
+        c.stockpile.add(Resource::AetherCell, 7);
+        c.stockpile.add(Resource::IronIngot, 1);
+        c.refine_tick();
+        assert_eq!(c.stockpile.get(Resource::AetherCell), 8);
+        assert_eq!(c.stockpile.get(Resource::IronIngot), 0);
+        assert_eq!(c.stockpile.get(Resource::AetherCrystal), 0);
     }
 
     #[test]
@@ -2658,6 +2885,316 @@ mod tests {
         assert_eq!(p.kind, Building::CrystalStorage);
         assert_eq!(c.stockpile.get(Resource::StoneBrick), 0);
         assert_eq!(c.stockpile.get(Resource::IronIngot), 0);
+    }
+
+    #[test]
+    fn forest_regrowth_replenishes_depleted_local_wood_after_tick_240() {
+        let make_colony = || {
+            let mut c = Colony::new(11);
+            let core = c.core_tile;
+            let deck = c.world.height(core);
+            c.world.heights.fill(deck);
+            c.world.sync_solid_from_heights();
+            c.world.overlay.clear();
+            c.world.nodes.clear();
+            c.buildings.retain(|b| b.kind == Building::ColonyCore);
+            c.buildings.push(Placed {
+                kind: Building::StoneStorage,
+                tile: step_tile(core, 4, 0),
+            });
+            let road = step_tile(core, 5, 0);
+            c.buildings.push(Placed {
+                kind: Building::Road,
+                tile: road,
+            });
+            c.road_decks.insert(road, deck);
+            c.blueprints.clear();
+            c.tunnels.clear();
+            c.filled_tiles.clear();
+            c.discovered.fill(255);
+            c.bots.clear();
+            c.sculpt_epoch += 1;
+            c.sync_reachable();
+            c
+        };
+
+        // A short/bootstrap tick is completely unaffected by regrowth.
+        let mut early = make_colony();
+        early.tick_count = 23;
+        early.tick();
+        assert_eq!(early.tick_count, 24);
+        assert!(early.world.nodes.is_empty(), "regrowth ran before tick 240");
+
+        let mut c = make_colony();
+        c.tick_count = 239;
+        c.tick();
+        assert_eq!(c.tick_count, 240);
+        assert_eq!(c.world.nodes.len(), 1, "one local sapling expected");
+        let node = c.world.nodes[0];
+        let core = c.core_tile;
+        let distance = node.tile.face_dist(core);
+        assert_eq!(node.kind, Block::Wood);
+        assert!((4..=20).contains(&distance), "sapling too far: {distance}");
+        assert!(c.is_tile_discovered(node.tile));
+        assert!(!c.world.is_water(node.tile));
+        assert_eq!(c.walk_elevation(node.tile), c.walk_elevation(core));
+        assert!(c.same_component(core, node.tile));
+
+        // Existing construction and pavement are never candidates, even when
+        // they are inside the local regrowth radius.
+        let building = step_tile(core, 4, 0);
+        let road = step_tile(core, 5, 0);
+        assert!(c.world.node_at(building).is_none());
+        assert!(c.world.node_at(road).is_none());
+        assert!(c.buildings.iter().any(|b| b.tile == building));
+        assert!(c.buildings.iter().any(|b| b.tile == road && b.kind == Building::Road));
+        assert!(c.road_decks.contains_key(&road));
+
+        // The same seed and tick choose the same tile on a fresh colony.
+        let mut deterministic = make_colony();
+        deterministic.tick_count = 239;
+        deterministic.tick();
+        assert_eq!(deterministic.world.nodes.len(), 1);
+        assert_eq!(deterministic.world.nodes[0].tile, node.tile);
+
+        // A disconnected cliff must not hide the hub's depleted forest.
+        // Trees are kept in the interior of a raised 9x5 plateau, so none is
+        // workable from a flat tile adjacent to the cliff.
+        let mut cliff = make_colony();
+        let core = cliff.core_tile;
+        let deck = cliff.world.height(core);
+        for du in -4..=4 {
+            for dv in 10..=14 {
+                cliff.world.set_height(step_tile(core, du, dv), deck + 1);
+            }
+        }
+        cliff.world.sync_solid_from_heights();
+        let cliff_tiles: Vec<TileCoord> = (-3..=3)
+            .flat_map(|du| (11..=13).map(move |dv| step_tile(core, du, dv)))
+            .take(12)
+            .collect();
+        cliff.world.nodes.extend(cliff_tiles.into_iter().map(|tile| {
+            crate::voxel::SurfaceNode {
+                tile,
+                kind: Block::Wood,
+            }
+        }));
+        cliff.sculpt_epoch += 1;
+        cliff.sync_reachable();
+        assert_eq!(cliff.world.nodes.len(), 12);
+        assert!(cliff.world.nodes.iter().all(|node| {
+            node.tile.face_dist(core) <= 20 && !cliff.can_work_from(core, node.tile)
+        }));
+        cliff.tick_count = 240;
+        cliff.forest_regrowth_tick();
+        assert_eq!(cliff.world.nodes.len(), 13, "cliff trees blocked regrowth");
+        let sapling = cliff.world.nodes.last().unwrap();
+        assert!(sapling.tile.face_dist(core) <= 20);
+        assert!(cliff.can_work_from(core, sapling.tile));
+        assert!(cliff.same_component(core, sapling.tile));
+
+        // Eight reachable trees are at the new regrowth threshold.
+        let mut eight = make_colony();
+        let core = eight.core_tile;
+        for i in 0..8 {
+            let tile = step_tile(core, i - 3, -8);
+            eight.world.nodes.push(crate::voxel::SurfaceNode {
+                tile,
+                kind: Block::Wood,
+            });
+        }
+        eight.sculpt_epoch += 1;
+        eight.sync_reachable();
+        eight.tick_count = 240;
+        eight.forest_regrowth_tick();
+        assert_eq!(eight.world.nodes.len(), 8, "regrowth ran at local_wood == 8");
+
+        // Abundant Planks suppress regrowth unless iron smelting still needs fuel.
+        let mut abundant = make_colony();
+        abundant.stockpile.counts.clear();
+        abundant.stockpile.add(Resource::Planks, 24);
+        abundant.tick_count = 240;
+        abundant.forest_regrowth_tick();
+        assert!(abundant.world.nodes.is_empty());
+
+        abundant.stockpile.add(Resource::IronOre, 1);
+        abundant.forest_regrowth_tick();
+        assert_eq!(abundant.world.nodes.len(), 1, "Smelter fuel must keep Wood renewable");
+    }
+
+    #[test]
+    fn quarry_outcrop_exposes_stone_when_local_stone_depleted_and_stonecutter_exists() {
+        let make_colony = || {
+            let mut c = Colony::new(11);
+            let core = c.core_tile;
+            let deck = c.world.height(core);
+            c.world.heights.fill(deck);
+            c.world.sync_solid_from_heights();
+            c.world.overlay.clear();
+            c.world.nodes.clear();
+            c.buildings.retain(|b| b.kind == Building::ColonyCore);
+            c.buildings.push(Placed {
+                kind: Building::Stonecutter,
+                tile: step_tile(core, 4, 0),
+            });
+            c.road_decks.clear();
+            c.tunnels.clear();
+            c.blueprints.clear();
+            c.filled_tiles.clear();
+            c.discovered.fill(255);
+            c.bots.clear();
+            c.stockpile.counts.clear();
+            c.sculpt_epoch += 1;
+            c.sync_reachable();
+            c
+        };
+
+        // Both the minimum tick and the 32-tick cadence are mandatory.
+        let mut early = make_colony();
+        early.tick_count = 288;
+        early.quarry_outcrop_tick();
+        assert!(early.world.nodes.is_empty(), "quarry ran before tick 300");
+        early.tick_count = 319;
+        early.quarry_outcrop_tick();
+        assert!(early.world.nodes.is_empty(), "quarry ignored its cadence");
+
+        let mut without_cutter = make_colony();
+        without_cutter
+            .buildings
+            .retain(|b| b.kind != Building::Stonecutter);
+        without_cutter.tick_count = 320;
+        without_cutter.quarry_outcrop_tick();
+        assert!(
+            without_cutter.world.nodes.is_empty(),
+            "quarry ran without a Stonecutter"
+        );
+
+        let mut abundant = make_colony();
+        abundant.stockpile.add(Resource::StoneBrick, 20);
+        abundant.tick_count = 320;
+        abundant.quarry_outcrop_tick();
+        assert!(
+            abundant.world.nodes.is_empty(),
+            "quarry flooded the map with a full StoneBrick stockpile"
+        );
+
+        let mut c = make_colony();
+        let core = c.core_tile;
+        let deck = c.world.height(core);
+        c.tick_count = 320;
+        c.quarry_outcrop_tick();
+        assert_eq!(c.world.nodes.len(), 1);
+        let node = c.world.nodes[0];
+        assert_eq!(node.kind, Block::Stone);
+        assert!((5..=20).contains(&node.tile.face_dist(core)));
+        assert!(c.is_tile_discovered(node.tile));
+        assert!(!c.world.is_water(node.tile));
+        assert_eq!(c.world.surface_block(node.tile), Block::Stone);
+        assert_eq!(c.world.height(node.tile), deck + 1);
+        assert!(
+            c.can_work_from(core, node.tile),
+            "the raised outcrop must be mineable from its flat component"
+        );
+        assert!(c.stockpile.get(Resource::Stone) == 0);
+        assert!(c.stockpile.get(Resource::StoneBrick) == 0);
+
+        // The same seed and tick choose the same physical outcrop.
+        let mut deterministic = make_colony();
+        deterministic.tick_count = 320;
+        deterministic.quarry_outcrop_tick();
+        assert_eq!(deterministic.world.nodes.len(), 1);
+        assert_eq!(deterministic.world.nodes[0].tile, node.tile);
+        assert_eq!(deterministic.world.nodes[0].kind, Block::Stone);
+
+        // Put infrastructure exactly on the otherwise-selected tile. Each kind
+        // must reroute selection rather than merely happening to avoid it.
+        let assert_reroutes = |mutate: &mut dyn FnMut(&mut Colony)| {
+            let mut blocked = make_colony();
+            mutate(&mut blocked);
+            blocked.tick_count = 320;
+            blocked.quarry_outcrop_tick();
+            assert_eq!(blocked.world.nodes.len(), 1);
+            assert_ne!(
+                blocked.world.nodes[0].tile, node.tile,
+                "infrastructure did not exclude the selected tile"
+            );
+        };
+        assert_reroutes(&mut |blocked| {
+            blocked.buildings.push(Placed {
+                kind: Building::StoneStorage,
+                tile: node.tile,
+            });
+            blocked.sculpt_epoch += 1;
+        });
+        assert_reroutes(&mut |blocked| {
+            let deck = blocked.world.height(blocked.core_tile);
+            blocked.buildings.push(Placed {
+                kind: Building::Road,
+                tile: node.tile,
+            });
+            blocked.road_decks.insert(node.tile, deck);
+            blocked.sculpt_epoch += 1;
+        });
+        assert_reroutes(&mut |blocked| {
+            blocked.blueprints.push(Blueprint {
+                tile: node.tile,
+                kind: BlueprintKind::Build {
+                    kind: Building::StoneStorage,
+                },
+                progress: 0.0,
+            });
+            blocked.sculpt_epoch += 1;
+        });
+        assert_reroutes(&mut |blocked| {
+            blocked.tunnels.insert(node.tile, deck);
+            blocked.sculpt_epoch += 1;
+        });
+
+        // Four reachable Stone nodes satisfy the local threshold.
+        let mut four = make_colony();
+        let core = four.core_tile;
+        for i in 0..4 {
+            four.world.nodes.push(crate::voxel::SurfaceNode {
+                tile: step_tile(core, i - 2, -8),
+                kind: Block::Stone,
+            });
+        }
+        four.tick_count = 320;
+        four.quarry_outcrop_tick();
+        assert_eq!(four.world.nodes.len(), 4, "quarry ran at local_stone == 4");
+
+        // Hidden or disconnected Stone does not count as a workable local
+        // supply. These nodes sit inside a raised plateau beyond flat reach.
+        let mut cliff = make_colony();
+        let core = cliff.core_tile;
+        let deck = cliff.world.height(core);
+        for du in -4..=4 {
+            for dv in 10..=14 {
+                cliff.world.set_height(step_tile(core, du, dv), deck + 1);
+            }
+        }
+        cliff.world.sync_solid_from_heights();
+        let cliff_tiles: Vec<TileCoord> = (-3..=3)
+            .flat_map(|du| (11..=13).map(move |dv| step_tile(core, du, dv)))
+            .take(12)
+            .collect();
+        cliff.world.nodes.extend(cliff_tiles.into_iter().map(|tile| {
+            crate::voxel::SurfaceNode {
+                tile,
+                kind: Block::Stone,
+            }
+        }));
+        cliff.sculpt_epoch += 1;
+        cliff.sync_reachable();
+        assert!(cliff.world.nodes.iter().all(|node| {
+            node.tile.face_dist(core) <= 20 && !cliff.can_work_from(core, node.tile)
+        }));
+        cliff.tick_count = 320;
+        cliff.quarry_outcrop_tick();
+        assert_eq!(cliff.world.nodes.len(), 13, "cliff Stone blocked quarry");
+        let outcrop = cliff.world.nodes.last().unwrap();
+        assert_eq!(outcrop.kind, Block::Stone);
+        assert!(cliff.can_work_from(core, outcrop.tile));
     }
 
     /// 500-tick soak: bots mine real surface nodes, carry them to

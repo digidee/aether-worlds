@@ -19,10 +19,13 @@
 //! drives the guided 10-step quest ladder block.
 
 use crate::sim::actions::{
-    GameAction, has_paved_near_node, pavement_tiles, recruit_cost,
+    GameAction, has_paved_near_node, pavement_tiles_with_knowledge, recruit_cost,
+    space_cost_amount, space_program_cost,
 };
 use crate::sim::actions::BOT_CAP;
-use crate::sim::bot::{BotKind, PlanningKnowledge, blueprint_workable_with_knowledge};
+use crate::sim::bot::{
+    BotKind, PlanningKnowledge, blueprint_workable_with_knowledge, harvest_node_ready,
+};
 use crate::sim::buildings::Building;
 use crate::sim::economy::Resource;
 use crate::sim::tech::Tech;
@@ -68,20 +71,24 @@ fn has_tech(colony: &Colony, t: Tech) -> bool {
     colony.tech.researched.contains(&t)
 }
 
-/// Resources that must remain in the stockpile for the next space-program
-/// purchase. A paid construction site has already consumed its cost, so there
-/// is nothing to bank while that site is being built.
-fn space_program_cost(colony: &Colony) -> Vec<(Resource, u32)> {
-    if !(colony.has_orbital_rocketry() && colony.starship_stage < 4) {
-        return Vec::new();
-    }
-    if colony.can_queue_launchpad() {
-        Building::Launchpad.cost()
-    } else if let Some(stage) = colony.next_rocket_stage() {
-        crate::sim::buildings::rocket_stage_cost(stage).to_vec()
-    } else {
-        Vec::new()
-    }
+/// Whether any known node of `block` can be mined and deposited by at least
+/// one living, known harvester. This is the brick-saving alternative to
+/// pavement proximity: an already-workable off-road node must not trigger a
+/// paid convenience road while refined materials are being reserved.
+fn has_harvestable_node(
+    colony: &Colony,
+    knowledge: &PlanningKnowledge,
+    tier: u8,
+    block: crate::voxel::block::Block,
+) -> bool {
+    colony.known_nodes().any(|node| {
+        node.kind == block
+            && knowledge.known_bots(&colony.bots).any(|bot| {
+                bot.kind.harvests()
+                    && !bot.is_depleted()
+                    && harvest_node_ready(colony, knowledge, bot.tile, tier, node)
+            })
+    })
 }
 
 /// The zero-to-hero building progression (strict order, affordability
@@ -89,7 +96,11 @@ fn space_program_cost(colony: &Colony) -> Vec<(Resource, u32)> {
 /// early-harvester recruiting starts eating Planks. M15: the district caps
 /// SCALE with the founded city count (see `district_targets`) — same order,
 /// dynamic caps. Once research is complete, labs and researchers are retired.
-fn district_targets(cities: usize, research_complete: bool) -> [(Building, usize); 12] {
+fn district_targets(
+    cities: usize,
+    research_complete: bool,
+    known_bot_count: usize,
+) -> [(Building, usize); 12] {
     let lab_cap = if research_complete { 0 } else { 1 };
     let extra_lab_cap = if research_complete || cities < 2 {
         0
@@ -103,7 +114,10 @@ fn district_targets(cities: usize, research_complete: bool) -> [(Building, usize
         (Building::Stonecutter, (cities + 1).min(6)),
         // M15 P3: build a Charger per city EARLY so off-road energy drain
         // never stalls the workforce before highways reach every ridge.
-        (Building::ChargingStation, cities.min(5)),
+        (
+            Building::ChargingStation,
+            cities.max(usize::from(known_bot_count >= 12) * 2).min(5),
+        ),
         // 1st ResearchLab starts tech early without draining 42 Bricks before
         // OreStorage & Smelter come online!
         (Building::ResearchLab, lab_cap),
@@ -264,14 +278,22 @@ impl OptimalAgent {
             && count(colony, Building::ResearchLab) >= 1
             && cities < desired_cities(colony)
             && colony.stockpile.get(Resource::IronIngot) >= 2;
-        // Staff the research network early without delaying the second
-        // CityHub: the saving_city_hub guard keeps its materials reserved.
+        // The second lab is an immediate science-throughput investment once
+        // core industry is ready. Only the third lab waits for a second city
+        // or a larger brick buffer; in particular, do not block lab #2 behind
+        // a CityHub reserve.
+        let research_lab_count = colony.count_or_planned(Building::ResearchLab);
+        let research_lab_ready = match research_lab_count {
+            0 | 1 => true,
+            2 => {
+                cities >= 2 || colony.stockpile.get(Resource::StoneBrick) >= 12
+            }
+            _ => false,
+        };
         if auto_build
             && core_industry_ready
             && !research_complete
-            && !saving_city_hub
-            && colony.count_or_planned(Building::ResearchLab) < 3
-            && (cities >= 2 || colony.stockpile.get(Resource::StoneBrick) >= 12)
+            && research_lab_ready
             && afford(colony, Building::ResearchLab)
         {
             return GameAction::PlaceBuilding(Building::ResearchLab);
@@ -302,6 +324,49 @@ impl OptimalAgent {
                         && count(colony, Building::Stonecutter) >= 1)
             });
 
+        let work_cap = (BOT_CAP
+            + known_city_count.saturating_sub(1) * BOT_CAP_PER_CITY)
+            .min(MAX_BOT_CAP)
+            .min(72);
+        let lab_count = count(colony, Building::ResearchLab);
+        let res_count = knowledge
+            .known_bots(&colony.bots)
+            .filter(|b| b.kind == BotKind::Researcher)
+            .count();
+        let researcher_needed = auto_recruit
+            && known_bot_count < work_cap
+            && recruit_gate
+            && core_industry_ready
+            && known_bot_count >= 6
+            && lab_count >= 1
+            && !research_complete
+            && res_count < lab_count * 2;
+        if researcher_needed
+            && recruit_afford(colony, BotKind::Researcher, known_bot_count, work_cap)
+        {
+            return GameAction::RecruitBot(BotKind::Researcher);
+        }
+        // When a Researcher is nearly affordable, do not let a generic recruit
+        // consume the last Planks/Bricks needed for that hire. The six-bot and
+        // core-industry gates above keep the early workforce growing normally.
+        let researcher_cost = recruit_cost(BotKind::Researcher);
+        let researcher_nearly_affordable = researcher_needed
+            && researcher_cost.iter().all(|&(r, needed)| {
+                colony.stockpile.get(r) >= needed.saturating_sub(2)
+            });
+        let generic_preserves_researcher = |kind: BotKind| {
+            if !researcher_nearly_affordable {
+                return true;
+            }
+            recruit_cost(kind).iter().all(|&(r, amount)| {
+                let after = colony.stockpile.get(r).saturating_sub(amount);
+                researcher_cost
+                    .iter()
+                    .find(|(resource, _)| *resource == r)
+                    .is_none_or(|(_, needed)| after >= *needed)
+            })
+        };
+
         // ---- 2. Early harvesters (up to 12) once Sawmill + Workshop +
         //      StoneStorage are online (don't starve Stonecutter if Stone is
         //      ready). ----
@@ -317,7 +382,9 @@ impl OptimalAgent {
                 .min(MAX_BOT_CAP)
                 .min(72);
             for kind in [BotKind::Miner, BotKind::Hauler] {
-                if recruit_afford(colony, kind, known_bot_count, early_work_cap) {
+                if generic_preserves_researcher(kind)
+                    && recruit_afford(colony, kind, known_bot_count, early_work_cap)
+                {
                     return GameAction::RecruitBot(kind);
                 }
             }
@@ -329,10 +396,17 @@ impl OptimalAgent {
         //      earthworks — PlaceRoad lays Cut/Fill (0 StoneBricks) or
         //      Road/Ramp/Tunnel blueprints toward the targets. ----
         let tier = colony.tools.effective();
+        let smelter_bootstrap = count(colony, Building::Stonecutter) >= 1
+            && colony.count_or_planned(Building::Smelter) == 0;
+        let stone_harvestable =
+            has_harvestable_node(colony, &knowledge, tier, crate::voxel::block::Block::Stone);
+        let bank_smelter_stone = smelter_bootstrap && stone_harvestable;
         let reachable_need = colony.known_nodes().any(|n| {
             crate::sim::tools::ToolInventory::can_mine(tier, n.kind)
-                && n.kind.yields().is_some_and(|r| colony.has_storage_for(r))
                 && knowledge.is_work_reachable(n.tile)
+                && n.kind.yields().is_some_and(|r| {
+                    knowledge.has_storage_for(colony, n.tile, r)
+                })
         });
         // Multi-city fairness: if the Capital's own component has harvesters
         // sitting idle with ZERO reachable nodes AND ZERO workable blueprints
@@ -355,9 +429,7 @@ impl OptimalAgent {
                         && knowledge.can_work_from(core, bp.tile)
                 })
             && !colony.known_nodes().any(|n| {
-                crate::sim::tools::ToolInventory::can_mine(tier, n.kind)
-                    && n.kind.yields().is_some_and(|r| colony.has_storage_for(r))
-                    && knowledge.can_work_from(core, n.tile)
+                harvest_node_ready(colony, &knowledge, core, tier, n)
             });
         // M18 DEADLOCK DETECTOR: when every queued blueprint is a dead ghost
         // (unreachable / unaffordable), `PlaceRoad` must be allowed to fire
@@ -373,13 +445,14 @@ impl OptimalAgent {
             .filter(|bp| knowledge.is_known(bp.tile))
             .count();
         let bp_room = known_blueprint_count < 18 || !any_workable_bp;
-        let bricks_needed = if colony.can_queue_launchpad() {
-            16
-        } else {
-            8
-        };
-        let ingots_needed = if colony.has_orbital_rocketry() { 12 } else { 4 };
-        let cells_needed = if colony.has_orbital_rocketry() { 8 } else { 2 };
+        let space_brick_cost = space_cost_amount(&space_cost, Resource::StoneBrick);
+        let bricks_needed = (if colony.can_queue_launchpad() { 16 } else { 8 })
+            .max(space_brick_cost);
+        let ingots_needed = (if colony.has_orbital_rocketry() { 12 } else { 4 })
+            .max(space_cost_amount(&space_cost, Resource::IronIngot));
+        let cells_needed = (if colony.has_orbital_rocketry() { 8 } else { 2 })
+            .max(space_cost_amount(&space_cost, Resource::AetherCell));
+        let planks_needed = 8.max(space_cost_amount(&space_cost, Resource::Planks));
         let stone_bricks = colony.stockpile.get(Resource::StoneBrick);
         let launchpad_reserve = colony.can_queue_launchpad() && stone_bricks < 20;
         let surplus_dirt = colony.stockpile.get(Resource::Dirt) >= 2 && known_bot_count >= 6;
@@ -387,51 +460,61 @@ impl OptimalAgent {
             && (colony.count_or_planned(Building::OreStorage) == 0
                 || colony.count_or_planned(Building::Smelter) == 0
                 || colony.count_or_planned(Building::ResearchLab) == 0);
-        // A node can be technically work-reachable yet still be too far from
-        // pavement: bots then burn their battery walking off-road and return
-        // to a charger forever.  Treat those nodes as starved as well.
-        let pavement = pavement_tiles(colony);
+        let brick_saving_mode = (space_program_active
+            && space_brick_cost > 0
+            && stone_bricks < space_brick_cost)
+            || (!research_complete
+                && colony.count_or_planned(Building::ResearchLab) < 2)
+            || prerequisite_bricks_needed;
+        // While bricks are reserved, only Stone gets the harvestable-node and
+        // Stone-specific off-road-stall guards. Wood, ore, and crystal starvation
+        // must not be suppressed by mining activity for another resource.
+        let pavement = pavement_tiles_with_knowledge(colony, &knowledge);
+        let resource_needs_road = |block: crate::voxel::block::Block| {
+            let paved_near =
+                has_paved_near_node(colony, &knowledge, block, 6, &pavement);
+            if brick_saving_mode && block == crate::voxel::block::Block::Stone {
+                let stone_offroad_stall =
+                    colony.tick_count.saturating_sub(colony.last_stone_mine_tick) >= 48;
+                !has_harvestable_node(colony, &knowledge, tier, block)
+                    || (!paved_near && stone_offroad_stall)
+            } else {
+                !paved_near
+            }
+        };
+        let smelter_needs_wood = count(colony, Building::Smelter) >= 1
+            && colony.stockpile.get(Resource::IronOre) > 0
+            && colony.stockpile.get(Resource::IronIngot) < ingots_needed;
         let wood_starved = colony.stockpile.get(Resource::Wood) == 0
-            && colony.stockpile.get(Resource::Planks) < 8
-            && !has_paved_near_node(
-                colony,
-                crate::voxel::block::Block::Wood,
-                3,
-                &pavement,
-            );
+            && (colony.stockpile.get(Resource::Planks) < planks_needed
+                || smelter_needs_wood)
+            && resource_needs_road(crate::voxel::block::Block::Wood);
         let stone_starved = count(colony, Building::StoneStorage) >= 1
             && colony.stockpile.get(Resource::Stone) == 0
             && colony.stockpile.get(Resource::StoneBrick) < bricks_needed
-            && !has_paved_near_node(
-                colony,
-                crate::voxel::block::Block::Stone,
-                3,
-                &pavement,
-            );
+            && resource_needs_road(crate::voxel::block::Block::Stone);
         let iron_starved = count(colony, Building::OreStorage) >= 1
             && colony.stockpile.get(Resource::IronOre) == 0
             && colony.stockpile.get(Resource::IronIngot) < ingots_needed
-            && !has_paved_near_node(
-                colony,
-                crate::voxel::block::Block::IronOre,
-                3,
-                &pavement,
-            );
+            && resource_needs_road(crate::voxel::block::Block::IronOre);
         let crystal_starved = count(colony, Building::CrystalStorage) >= 1
             && colony.stockpile.get(Resource::AetherCrystal) == 0
             && colony.stockpile.get(Resource::AetherCell) < cells_needed
-            && !has_paved_near_node(
-                colony,
-                crate::voxel::block::Block::AetherCore,
-                3,
-                &pavement,
-            );
+            && resource_needs_road(crate::voxel::block::Block::AetherCore);
+        // In the pre-Smelter bootstrap window, reachable Stone is more
+        // valuable than a convenience corridor to Wood or IronOre. Remove
+        // those two flags (and their mining-stall road rescue) so the colony
+        // can bank Stone for Smelter instead of spending its reserve on roads.
+        let bootstrap_wood_or_iron_starved =
+            bank_smelter_stone && (wood_starved || iron_starved);
+        let wood_starved = wood_starved && !bootstrap_wood_or_iron_starved;
+        let iron_starved = iron_starved && !bootstrap_wood_or_iron_starved;
         // While saving for a Launchpad, even a partial brick stock must go
         // toward reaching the quarry: 1-2 bricks can be the only way to get
         // from 1..=15 bricks to the 16-brick Launchpad requirement.
         let launchpad_stone_rescue = stone_starved
             && colony.can_queue_launchpad()
-            && colony.stockpile.get(Resource::StoneBrick) < 16;
+            && stone_bricks < bricks_needed;
         let mining_stalled =
             colony.tick_count.saturating_sub(colony.last_mine_tick) >= 120;
         let resource_rescue = core_starved
@@ -440,7 +523,9 @@ impl OptimalAgent {
             || stone_starved
             || iron_starved
             || crystal_starved;
-        let starvation_rescue = !reachable_need || resource_rescue || mining_stalled;
+        let starvation_rescue = !reachable_need
+            || resource_rescue
+            || (mining_stalled && !bootstrap_wood_or_iron_starved);
         if auto_build && count(colony, Building::Stonecutter) >= 1 {
             for kind in [
                 Building::ChargingStation,
@@ -461,6 +546,7 @@ impl OptimalAgent {
             && starvation_rescue
             && (!space_program_active
                 || !mining_stalled
+                || !space_cost.is_empty()
                 || resource_rescue
                 || !reachable_need)
         {
@@ -541,19 +627,25 @@ impl OptimalAgent {
         //      burns Wood for ingots and would otherwise starve the Sawmill
         //      (and with it the plank supply) exactly when the local resource
         //      ring depletes and hauling ranges grow. ----
-        for &(kind, cap) in &district_targets(cities, research_complete) {
+        for &(kind, cap) in &district_targets(
+            cities,
+            research_complete,
+            known_bot_count,
+        ) {
             // Keep the district targets stable for the city ladder while
             // preventing optional duplicates from consuming launch materials.
             let cap = match kind {
                 Building::WoodStorage => cap.min(2),
-                Building::StoneStorage
-                | Building::OreStorage
-                | Building::CrystalStorage => cap.min(1),
+                Building::StoneStorage => cap.min(cities.min(3)),
+                Building::OreStorage => cap.min(cities.min(2)),
+                Building::CrystalStorage => cap.min(1),
                 Building::Sawmill
                 | Building::Stonecutter
                 | Building::AetherRefinery => cap.min(1),
                 Building::Smelter => cap.min(2),
-                Building::ChargingStation => cities.max(1 + roads / 60).min(6),
+                Building::ChargingStation => {
+                    cap.max(cities.max(1 + roads / 60).min(6))
+                }
                 _ => cap,
             };
             // The first-supply pass above has priority over every optional
@@ -667,50 +759,17 @@ impl OptimalAgent {
             return GameAction::PlaceRoad;
         }
 
-        // ---- 5. Workforce scaling up to the dynamic city cap (<= 72)
-        //      Staff the research network up to the SIM's capacity — two
-        //      Researchers per ResearchLab (`science_breakdown` counts
-        //      `min(researchers, labs*2)`) — once the core industry is
-        //      ready; researchers also recharge depleted teammates. ----
-        let work_cap = (BOT_CAP
-            + known_city_count.saturating_sub(1) * BOT_CAP_PER_CITY)
-            .min(MAX_BOT_CAP)
-            .min(72);
-        let lab_count = count(colony, Building::ResearchLab);
-        let res_count = knowledge
-            .known_bots(&colony.bots)
-            .filter(|b| b.kind == BotKind::Researcher)
-            .count();
-        if auto_recruit
-            && known_bot_count < work_cap
-            && recruit_gate
-            && core_industry_ready
-            && known_bot_count >= 6
-            && lab_count >= 1
-            && !research_complete
-            && res_count < lab_count * 2
-            && recruit_afford(colony, BotKind::Researcher, known_bot_count, work_cap)
-        {
-            return GameAction::RecruitBot(BotKind::Researcher);
-        }
+        // ---- 5. Workforce scaling up to the dynamic city cap (<= 72).
+        //      Researcher staffing was prioritized above; generic recruits
+        //      must not consume its nearly-affordable material reserve. ----
         if auto_recruit && known_bot_count < work_cap && recruit_gate {
             for kind in [BotKind::Miner, BotKind::Hauler] {
-                if recruit_afford(colony, kind, known_bot_count, work_cap) {
+                if generic_preserves_researcher(kind)
+                    && recruit_afford(colony, kind, known_bot_count, work_cap)
+                {
                     return GameAction::RecruitBot(kind);
                 }
             }
-        }
-        if auto_recruit
-            && known_bot_count < work_cap
-            && recruit_gate
-            && core_industry_ready
-            && known_bot_count >= 6
-            && lab_count >= 1
-            && !research_complete
-            && res_count < lab_count * 2
-            && recruit_afford(colony, BotKind::Researcher, known_bot_count, work_cap)
-        {
-            return GameAction::RecruitBot(BotKind::Researcher);
         }
 
         // ---- 6. Keep extending planetary highways whenever bricks allow
@@ -795,13 +854,21 @@ impl OptimalAgent {
             return "Founding satellite CityHub!".to_string();
         }
         // Next affordable building in the chain.
-        for &(kind, cap) in &district_targets(cities, research_complete) {
+        for &(kind, cap) in &district_targets(
+            cities,
+            research_complete,
+            known_bot_count,
+        ) {
             if count(colony, kind) < cap && afford(colony, kind) {
                 return format!("Building {}!", kind.name());
             }
         }
         // Saving progress toward the next chain building.
-        for &(kind, cap) in &district_targets(cities, research_complete) {
+        for &(kind, cap) in &district_targets(
+            cities,
+            research_complete,
+            known_bot_count,
+        ) {
             if count(colony, kind) >= cap {
                 continue;
             }
@@ -891,6 +958,7 @@ impl OptimalAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::voxel::block::Block;
     use crate::voxel::TileCoord;
 
     fn boot() -> Colony {
@@ -1135,17 +1203,20 @@ mod tests {
         }
         assert_eq!(desired_cities(&c2), 2);
         // District caps scale with cities.
-        let d1 = district_targets(1, false);
-        let d3 = district_targets(3, false);
+        let d1 = district_targets(1, false, 4);
+        let d3 = district_targets(3, false, 4);
         assert!(d1.iter().all(|&(kind, cap)| kind != Building::ResearchLab || cap <= 1));
         assert!(d3.contains(&(Building::ResearchLab, 9)));
         assert!(d3.contains(&(Building::WoodStorage, 4)));
         assert!(d1.contains(&(Building::WoodStorage, 2)));
         assert!(d1.contains(&(Building::Workshop, 1)));
         assert!(d3.contains(&(Building::Workshop, 1)));
-        // M15 P3: Chargers scale with the founded city count.
+        // M15 P3: Chargers scale with the founded city count. A large
+        // one-city workforce also gets a second charger before expansion.
         assert!(d1.contains(&(Building::ChargingStation, 1)));
         assert!(d3.contains(&(Building::ChargingStation, 3)));
+        let d1_large = district_targets(1, false, 12);
+        assert!(d1_large.contains(&(Building::ChargingStation, 2)));
     }
 
     #[test]
@@ -1339,7 +1410,7 @@ mod tests {
     }
 
     #[test]
-    fn space_program_suppresses_unneeded_late_game_roads() {
+    fn space_program_mining_stall_rescues_only_with_pending_purchase() {
         let mut c = boot();
         for tech in Tech::ORDER {
             c.tech.researched.push(tech);
@@ -1372,9 +1443,19 @@ mod tests {
             c.stockpile.add(resource, amount);
         }
         let action = OptimalAgent::decide_filtered(&c, false, true, false);
+        assert_eq!(
+            action,
+            GameAction::PlaceRoad,
+            "a pending purchase must allow mining-stall road rescue: {action:?}"
+        );
+
+        // Once the final stage is paid, there is no pending purchase cost;
+        // optional roads stay suppressed during the same mining stall.
+        c.starship_stage = 4;
+        let action = OptimalAgent::decide_filtered(&c, false, true, false);
         assert!(
             !matches!(action, GameAction::PlaceRoad),
-            "a stocked space-program colony should not build optional roads: {action:?}"
+            "a colony with no pending purchase should not build optional roads: {action:?}"
         );
     }
 
@@ -1553,6 +1634,458 @@ mod tests {
             OptimalAgent::decide_filtered(&c, true, true, false),
             GameAction::PlaceRoad,
             "a known node behind fog must not be treated as reachable"
+        );
+    }
+
+    #[test]
+    fn disconnected_storage_does_not_make_node_harvestable() {
+        let mut c = boot();
+        let core = c.core_tile;
+        let island = crate::voxel::step_tile(core, 20, 20);
+        c.world.heights.fill(1);
+        c.world.sync_solid_from_heights();
+        c.world.overlay.clear();
+        c.world.nodes.clear();
+        c.buildings.clear();
+        c.blueprints.clear();
+        c.road_decks.clear();
+        c.tunnels.clear();
+        c.filled_tiles.clear();
+        c.discovered.fill(255);
+        for du in -2..=2 {
+            for dv in -2..=2 {
+                c.world
+                    .set_height(crate::voxel::step_tile(core, du, dv), 7);
+                c.world
+                    .set_height(crate::voxel::step_tile(island, du, dv), 7);
+            }
+        }
+        c.buildings.push(Placed {
+            kind: Building::ColonyCore,
+            tile: core,
+        });
+        c.buildings.push(Placed {
+            kind: Building::WoodStorage,
+            tile: island,
+        });
+        let node_tile = crate::voxel::step_tile(core, 1, 0);
+        c.world.nodes.push(crate::voxel::SurfaceNode {
+            tile: node_tile,
+            kind: Block::Wood,
+        });
+        c.bots.truncate(1);
+        c.bots[0].tile = core;
+        c.bots[0].energy = c.bots[0].max_energy;
+        c.stockpile.counts.clear();
+        c.sculpt_epoch += 1;
+        c.sync_reachable();
+
+        let knowledge = PlanningKnowledge::new(&c);
+        assert!(c.has_storage_for(Resource::Wood));
+        assert!(!knowledge.same_component(core, island));
+        assert!(knowledge.can_work_from(core, node_tile));
+        let node = c.world.node_at(node_tile).unwrap();
+        assert!(!harvest_node_ready(
+            &c,
+            &knowledge,
+            core,
+            c.tools.effective(),
+            node
+        ));
+        let pavement = pavement_tiles_with_knowledge(&c, &knowledge);
+        assert!(!has_paved_near_node(
+            &c, &knowledge, Block::Wood, 3, &pavement
+        ));
+        assert_eq!(
+            OptimalAgent::decide_filtered(&c, false, true, false),
+            GameAction::PlaceRoad,
+            "disconnected storage must trigger recovery, not harvest eligibility"
+        );
+    }
+
+    #[test]
+    fn space_program_starvation_targets_starved_raw_resource() {
+        for (stage, node_kind, storage, raw) in [
+            (0, Block::Stone, Building::StoneStorage, Resource::Stone),
+            (1, Block::Wood, Building::WoodStorage, Resource::Wood),
+        ] {
+            let mut c = boot();
+            let core = c.core_tile;
+            let deck = c.world.height(core);
+            let node_tile = crate::voxel::step_tile(core, 6, 0);
+            c.world.nodes.clear();
+            c.world.overlay.clear();
+            c.buildings.retain(|b| b.kind == Building::ColonyCore);
+            c.buildings.push(Placed {
+                kind: storage,
+                tile: core,
+            });
+            c.blueprints.clear();
+            c.road_decks.clear();
+            c.tunnels.clear();
+            c.filled_tiles.clear();
+            c.discovered.fill(255);
+            for du in -10..=10 {
+                for dv in -10..=10 {
+                    let tile = crate::voxel::step_tile(core, du, dv);
+                    c.world.set_height(tile, deck);
+                    c.world.overlay.remove(&tile);
+                }
+            }
+            // Make the resource genuinely cut off: the node and its four
+            // cardinal work positions form a raised island. A flat off-road
+            // node would be harvestable already and must not trigger this
+            // rescue while bricks are being saved.
+            for (du, dv) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+                c.world.set_height(
+                    crate::voxel::step_tile(node_tile, du, dv),
+                    deck + 2,
+                );
+            }
+            c.world.nodes.push(crate::voxel::SurfaceNode {
+                tile: node_tile,
+                kind: node_kind,
+            });
+            c.tools.crafted = 3;
+            c.bots.truncate(1);
+            c.bots[0].tile = core;
+            c.bots[0].energy = c.bots[0].max_energy;
+            c.stockpile.counts.clear();
+            c.stockpile.add(
+                Resource::Wood,
+                if raw == Resource::Wood { 0 } else { 1 },
+            );
+            c.stockpile.add(
+                Resource::Stone,
+                if raw == Resource::Stone { 0 } else { 1 },
+            );
+            c.stockpile.add(
+                Resource::Planks,
+                if raw == Resource::Wood { 0 } else { 8 },
+            );
+            c.stockpile.add(Resource::StoneBrick, 0);
+            c.stockpile.add(Resource::IronIngot, 99);
+            // Flat roads may use Dirt on dry ground, allowing this fixture to
+            // exercise target selection without a terrain barrier.
+            c.stockpile.add(Resource::Dirt, 3);
+            c.tech.researched.push(Tech::OrbitalRocketry);
+            c.starship_stage = stage;
+            if stage == 1 {
+                c.buildings.push(Placed {
+                    kind: Building::Launchpad,
+                    tile: core,
+                });
+            }
+            c.sculpt_epoch += 1;
+            c.sync_reachable();
+
+            let knowledge = PlanningKnowledge::new(&c);
+            assert!(
+                !knowledge.can_work_from(core, node_tile),
+                "stage {stage}: rescue fixture must be genuinely cut off"
+            );
+            assert!(knowledge.has_storage_for(&c, core, raw));
+            let node = c.world.node_at(node_tile).unwrap();
+            assert!(!harvest_node_ready(
+                &c,
+                &knowledge,
+                core,
+                c.tools.effective(),
+                node
+            ));
+            let pavement = pavement_tiles_with_knowledge(&c, &knowledge);
+            assert!(!has_paved_near_node(
+                &c, &knowledge, node_kind, 3, &pavement
+            ));
+            let action = OptimalAgent::decide_filtered(&c, false, true, false);
+            assert_eq!(action, GameAction::PlaceRoad, "stage {stage}: {action:?}");
+            let result = crate::sim::actions::apply_action(&mut c, &action);
+            assert!(result.executed, "stage {stage}: {}", result.label);
+            assert_eq!(
+                result.tile,
+                Some(node_tile),
+                "stage {stage} rescue did not target the starved raw node"
+            );
+        }
+    }
+
+    #[test]
+    fn brick_saving_offroad_rescue_waits_for_stall_and_restores_flat_roads() {
+        let mut c = boot();
+        let core = c.core_tile;
+        let deck = c.world.height(core);
+        let node_tile = crate::voxel::step_tile(core, 6, 0);
+        // Keep the whole fixture flat and dry. The Stone node is therefore
+        // already harvestable off-road, with no disconnect that could justify
+        // engineering while Stage 3 is saving for twelve StoneBricks.
+        c.world.heights.fill(deck);
+        c.world.sync_solid_from_heights();
+        c.world.overlay.clear();
+        c.world.nodes.clear();
+        c.buildings.retain(|b| b.kind == Building::ColonyCore);
+        c.buildings.push(Placed {
+            kind: Building::StoneStorage,
+            tile: core,
+        });
+        c.buildings.push(Placed {
+            kind: Building::Launchpad,
+            tile: core,
+        });
+        c.blueprints.clear();
+        c.road_decks.clear();
+        c.tunnels.clear();
+        c.filled_tiles.clear();
+        c.discovered.fill(255);
+        c.world.nodes.push(crate::voxel::SurfaceNode {
+            tile: node_tile,
+            kind: Block::Stone,
+        });
+        c.tools.crafted = 3;
+        c.bots.truncate(1);
+        c.bots[0].tile = core;
+        c.bots[0].energy = c.bots[0].max_energy;
+        c.stockpile.counts.clear();
+        for (resource, amount) in [
+            (Resource::Wood, 1),
+            (Resource::Planks, 8),
+            (Resource::StoneBrick, 4),
+            (Resource::IronIngot, 99),
+            (Resource::Dirt, 3),
+        ] {
+            c.stockpile.add(resource, amount);
+        }
+        c.tech.researched.push(Tech::OrbitalRocketry);
+        c.starship_stage = 2; // next_rocket_stage() is Stage 3
+        c.tick_count = 0;
+        c.last_mine_tick = 0;
+        c.last_stone_mine_tick = 0;
+        c.sculpt_epoch += 1;
+        c.sync_reachable();
+
+        let knowledge = PlanningKnowledge::new(&c);
+        assert!(has_harvestable_node(
+            &c,
+            &knowledge,
+            c.tools.effective(),
+            Block::Stone
+        ));
+        let pavement = pavement_tiles_with_knowledge(&c, &knowledge);
+        assert!(has_paved_near_node(
+            &c, &knowledge, Block::Stone, 6, &pavement
+        ));
+        assert!(!has_paved_near_node(
+            &c, &knowledge, Block::Stone, 3, &pavement
+        ));
+        assert_eq!(
+            space_cost_amount(&space_program_cost(&c), Resource::StoneBrick),
+            12
+        );
+        // A direct road request still paves flat ground during the space
+        // program; the strategy's starvation gate prevents unnecessary spam.
+        let result = crate::sim::actions::apply_action(&mut c, &GameAction::PlaceRoad);
+        assert!(result.executed, "flat road was locked out: {}", result.label);
+        assert!(
+            c.blueprints.iter().any(|bp| matches!(
+                bp.kind,
+                crate::sim::buildings::BlueprintKind::Road { .. }
+            )),
+            "expected a flat Road blueprint: {:?}",
+            c.blueprints
+        );
+        assert_eq!(c.stockpile.get(Resource::StoneBrick), 4);
+
+        // Move beyond the six-tile radius while Stone mining is still recent:
+        // active Stone delivery must not trigger a brick-burning rescue.
+        c.blueprints.clear();
+        c.world.nodes[0].tile = crate::voxel::step_tile(core, 8, 0);
+        c.tick_count = 48;
+        c.last_mine_tick = 47;
+        c.last_stone_mine_tick = 47;
+        c.sculpt_epoch += 1;
+        c.sync_reachable();
+        let knowledge = PlanningKnowledge::new(&c);
+        let pavement = pavement_tiles_with_knowledge(&c, &knowledge);
+        assert!(!has_paved_near_node(
+            &c, &knowledge, Block::Stone, 6, &pavement
+        ));
+        assert_eq!(
+            OptimalAgent::decide_filtered(&c, false, true, false),
+            GameAction::Wait,
+            "recent Stone mining must not trigger an off-road rescue"
+        );
+
+        // A recent Wood deposit refreshes only the global timestamp. Once 48
+        // ticks have passed without Stone, the same node is a rescue target
+        // again even though last_mine_tick is still recent.
+        c.last_stone_mine_tick = 0;
+        assert_eq!(
+            OptimalAgent::decide_filtered(&c, false, true, false),
+            GameAction::PlaceRoad,
+            "a 48-tick Stone off-road stall must trigger road rescue despite recent Wood mining"
+        );
+    }
+
+    #[test]
+    fn pre_smelter_bootstrap_banks_harvestable_stone_instead_of_roads() {
+        let mut c = boot();
+        let core = c.core_tile;
+        let deck = c.world.height(core);
+        c.world.heights.fill(deck);
+        c.world.sync_solid_from_heights();
+        c.world.overlay.clear();
+        c.world.nodes.clear();
+        c.buildings.retain(|b| b.kind == Building::ColonyCore);
+        for (idx, kind) in [
+            Building::WoodStorage,
+            Building::StoneStorage,
+            Building::OreStorage,
+            Building::Stonecutter,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            c.buildings.push(Placed {
+                kind,
+                tile: crate::voxel::step_tile(core, idx as i32, 0),
+            });
+        }
+        let stone = crate::voxel::step_tile(core, 6, 0);
+        c.world.nodes.push(crate::voxel::SurfaceNode {
+            tile: stone,
+            kind: Block::Stone,
+        });
+        c.blueprints.clear();
+        c.road_decks.clear();
+        c.tunnels.clear();
+        c.filled_tiles.clear();
+        c.discovered.fill(255);
+        c.tools.crafted = 3;
+        c.bots.truncate(1);
+        c.bots[0].tile = core;
+        c.bots[0].energy = c.bots[0].max_energy;
+        c.stockpile.counts.clear();
+        c.stockpile.add(Resource::Stone, 1);
+        c.stockpile.add(Resource::StoneBrick, 4);
+        c.tick_count = 1_000;
+        c.last_mine_tick = 0;
+        c.sculpt_epoch += 1;
+        c.sync_reachable();
+
+        let knowledge = PlanningKnowledge::new(&c);
+        assert!(has_harvestable_node(
+            &c,
+            &knowledge,
+            c.tools.effective(),
+            Block::Stone
+        ));
+        assert_eq!(
+            OptimalAgent::decide_filtered(&c, false, true, false),
+            GameAction::Wait,
+            "Wood/Iron starvation must not pave roads while Stone can fund Smelter"
+        );
+    }
+
+    #[test]
+    fn smelter_wood_starvation_bypasses_global_offroad_stall() {
+        let mut c = boot();
+        let core = c.core_tile;
+        let deck = c.world.height(core);
+        c.world.heights.fill(deck);
+        c.world.sync_solid_from_heights();
+        c.world.overlay.clear();
+        c.world.nodes.clear();
+        c.buildings.retain(|b| b.kind == Building::ColonyCore);
+        for kind in [
+            Building::WoodStorage,
+            Building::StoneStorage,
+            Building::OreStorage,
+            Building::Smelter,
+        ] {
+            c.buildings.push(Placed { kind, tile: core });
+        }
+        c.blueprints.clear();
+        c.road_decks.clear();
+        c.tunnels.clear();
+        c.filled_tiles.clear();
+        c.discovered.fill(255);
+        let wood = crate::voxel::step_tile(core, 8, 0);
+        let stone = crate::voxel::step_tile(core, 1, 0);
+        c.world.nodes.push(crate::voxel::SurfaceNode {
+            tile: wood,
+            kind: Block::Wood,
+        });
+        c.world.nodes.push(crate::voxel::SurfaceNode {
+            tile: stone,
+            kind: Block::Stone,
+        });
+        c.tools.crafted = 3;
+        c.bots.truncate(1);
+        c.bots[0].tile = core;
+        c.bots[0].energy = c.bots[0].max_energy;
+        c.stockpile.counts.clear();
+        for (resource, amount) in [
+            (Resource::Planks, 8),
+            (Resource::IronOre, 10),
+            (Resource::Stone, 1),
+            (Resource::StoneBrick, 20),
+            (Resource::Dirt, 3),
+        ] {
+            c.stockpile.add(resource, amount);
+        }
+        // Recent Stone mining must not hide the Smelter's Wood starvation.
+        c.tick_count = 100;
+        c.last_mine_tick = 99;
+        c.sculpt_epoch += 1;
+        c.sync_reachable();
+
+        let action = OptimalAgent::decide_filtered(&c, false, true, false);
+        assert_eq!(
+            action,
+            GameAction::PlaceRoad,
+            "smelter fuel rescue must ignore another resource's recent mining: {action:?}"
+        );
+        let result = crate::sim::actions::apply_action(&mut c, &action);
+        assert!(result.executed, "{}", result.label);
+        assert_eq!(result.tile, Some(wood), "road must reach Wood fuel");
+    }
+
+    #[test]
+    fn second_research_lab_is_immediate_after_core_industry() {
+        let mut c = boot();
+        let core = c.core_tile;
+        let near = |du: i32, dv: i32| crate::voxel::step_tile(core, du, dv);
+        c.buildings.retain(|b| b.kind == Building::ColonyCore);
+        c.blueprints.clear();
+        c.discovered.fill(255);
+        for (kind, du, dv) in [
+            (Building::Sawmill, 1, 2),
+            (Building::Workshop, -1, 2),
+            (Building::StoneStorage, 1, -2),
+            (Building::Stonecutter, 2, 0),
+            (Building::ChargingStation, -2, 0),
+            (Building::ResearchLab, 0, 2),
+            (Building::OreStorage, 3, 0),
+            (Building::Smelter, -3, 0),
+        ] {
+            c.buildings.push(Placed {
+                kind,
+                tile: near(du, dv),
+            });
+        }
+        c.stockpile.counts.clear();
+        // Lab #2 costs exactly 6 Planks + 6 Bricks. CityHub is deliberately
+        // unaffordable (it needs 8 Bricks), while IronIngot keeps the
+        // saving_city_hub reserve active with one city.
+        c.stockpile.add(Resource::Planks, 6);
+        c.stockpile.add(Resource::StoneBrick, 6);
+        c.stockpile.add(Resource::IronIngot, 2);
+        c.sync_reachable();
+
+        assert_eq!(c.city_hubs().len(), 1);
+        assert_eq!(
+            OptimalAgent::decide_filtered(&c, true, false, false),
+            GameAction::PlaceBuilding(Building::ResearchLab),
+            "lab #2 must not wait for a second city, 12 bricks, or the CityHub reserve"
         );
     }
 }

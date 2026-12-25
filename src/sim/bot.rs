@@ -19,7 +19,7 @@ use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
 use std::collections::VecDeque;
 
-use crate::sim::buildings::BlueprintKind;
+use crate::sim::buildings::{BlueprintKind, Building};
 use crate::sim::economy::Resource;
 use crate::sim::pathfinding::{
     KnowledgeNav, KnowledgeWorld, Navigation, Surface, can_step, find_path_to_reach_nav,
@@ -649,9 +649,11 @@ impl PlanningKnowledge {
         }
     }
 
-    /// True when a discovered storage for `res` is reachable from `from`.
-    /// Deposit execution uses the same component rule, so mining eligibility
-    /// must not accept storage on an unreachable island.
+    /// True when a discovered storage for `res` is work-reachable from `from`.
+    /// Deposit execution can work from a storage tile or any cardinal neighbour,
+    /// so an adjacent lower storage tile is valid even when it is in a different
+    /// flat-walk component.  Mining eligibility must use that same rule rather
+    /// than requiring the storage tile itself to share the bot's component.
     pub fn has_storage_for(
         &self,
         colony: &crate::sim::Colony,
@@ -661,7 +663,7 @@ impl PlanningKnowledge {
         colony.buildings.iter().any(|b| {
             b.kind.storage_resource() == Some(res)
                 && self.is_known(b.tile)
-                && self.same_component(from, b.tile)
+                && self.can_work_from(from, b.tile)
         })
     }
 
@@ -714,17 +716,122 @@ impl PlanningKnowledge {
     }
 }
 
+/// Whether one harvesting bot at `from` can mine `node` and deposit its yield
+/// in reachable matching storage. All reachability is discovery-aware and
+/// component-local; a storage building elsewhere on the planet is insufficient.
+pub(crate) fn harvest_node_ready(
+    colony: &crate::sim::Colony,
+    knowledge: &PlanningKnowledge,
+    from: TileCoord,
+    tier: u8,
+    node: &crate::voxel::SurfaceNode,
+) -> bool {
+    ToolInventory::can_mine(tier, node.kind)
+        && knowledge.can_work_from(from, node.tile)
+        && node.kind.yields().is_some_and(|res| {
+            knowledge.has_storage_for(colony, from, res)
+        })
+}
+
 /// Harvest reach: standing on the node tile or a 4-connected neighbor
 /// (uses cross-face `heuristic` so deposits right across cube seams work).
 fn in_reach(a: TileCoord, b: TileCoord) -> bool {
     crate::sim::pathfinding::heuristic(a, b) <= 1
 }
 
+/// Demand adjustment for harvester target scoring. Negative values prioritize
+/// raw resources whose refined products are still needed; positive values
+/// deprioritize already-abundant supply.
+fn harvest_demand_adjustment(
+    colony: &crate::sim::Colony,
+    resource: Resource,
+    raw_stock: u32,
+) -> i64 {
+    let (refined, needed) = match resource {
+        Resource::Wood => (Resource::Planks, 12),
+        Resource::Stone => (Resource::StoneBrick, 16),
+        Resource::IronOre => (Resource::IronIngot, 12),
+        Resource::AetherCrystal => (Resource::AetherCell, 8),
+        _ => return 0,
+    };
+    let refined_stock = colony.stockpile.get(refined);
+    let space_cost = crate::sim::actions::space_program_cost(colony);
+    if !space_cost.is_empty() {
+        let space_planks = crate::sim::actions::space_cost_amount(
+            &space_cost,
+            Resource::Planks,
+        );
+        let space_bricks = crate::sim::actions::space_cost_amount(
+            &space_cost,
+            Resource::StoneBrick,
+        );
+        let space_ingots = crate::sim::actions::space_cost_amount(
+            &space_cost,
+            Resource::IronIngot,
+        );
+        let space_cells = crate::sim::actions::space_cost_amount(
+            &space_cost,
+            Resource::AetherCell,
+        );
+        let planks = colony.stockpile.get(Resource::Planks);
+        let bricks = colony.stockpile.get(Resource::StoneBrick);
+        let ingots = colony.stockpile.get(Resource::IronIngot);
+        let cells = colony.stockpile.get(Resource::AetherCell);
+        let ore = colony.stockpile.get(Resource::IronOre);
+        let need_wood = planks < space_planks || (ingots < space_ingots && ore > 0);
+        let need_stone = bricks < space_bricks;
+        let need_ore = ingots < space_ingots && ore < 8;
+        let need_crystal = cells < space_cells;
+        let blocking = match resource {
+            Resource::Wood => need_wood,
+            Resource::Stone => need_stone,
+            Resource::IronOre => need_ore,
+            Resource::AetherCrystal => need_crystal,
+            _ => return 0,
+        };
+        if blocking && raw_stock < 8 {
+            return -80;
+        }
+        let space_needed = crate::sim::actions::space_cost_amount(&space_cost, refined);
+        if space_needed == 0 || refined_stock >= space_needed {
+            return 24;
+        }
+    }
+    if resource == Resource::Stone
+        && colony.count_or_planned(Building::Stonecutter) >= 1
+        && colony.count_or_planned(Building::Smelter) == 0
+        && refined_stock < 8
+        && raw_stock < 4
+    {
+        return -60;
+    }
+    let wood_fuel_starved = resource == Resource::Wood
+        && raw_stock == 0
+        && (refined_stock < 12
+            || (colony.stockpile.get(Resource::IronOre) > 0
+                && colony.stockpile.get(Resource::IronIngot) < 12));
+    let excess_ore = resource == Resource::IronOre
+        && raw_stock >= 8
+        && refined_stock < 12;
+    if wood_fuel_starved {
+        -16
+    } else if excess_ore {
+        8
+    } else if raw_stock == 0 && refined_stock < needed {
+        -16
+    } else if refined_stock >= 24 {
+        24
+    } else {
+        0
+    }
+}
+
 /// Need-weighted target selection + cached A* path: eligible nodes must be
 /// minable by the bot's tier AND have a built storage unit. Uses cross-face
 /// spherical `heuristic` (never `face_dist`'s i64::MAX sentinel!) and checks
-/// up to TOP 16 candidates with a 4_000-node budget so bots roam across ALL
-/// 6 cube-sphere faces once local resources are mined out.
+/// up to 24 candidates with a 3_000-node budget so bots roam across ALL
+/// 6 cube-sphere faces once local resources are mined out. If the highest-scoring
+/// candidates fail, the remaining attempts are sampled across resource kinds.
 ///
 /// M15 behavior genes shape the search: `roam_range` scales the distance
 /// penalty (low = stay near the home city, high = pioneer distant veins),
@@ -749,17 +856,12 @@ fn pick_target_and_path_with_knowledge(
     bot_idx: usize,
     genome: BotGenome,
 ) -> Option<(TileCoord, Vec<TileCoord>)> {
-    let mut scored: Vec<(i64, usize, TileCoord)> = Vec::new();
+    let mut scored: Vec<(i64, usize, TileCoord, Resource)> = Vec::new();
     for n in colony.known_nodes() {
-        // Only the discovered planning graph may establish work reachability.
-        if !knowledge.can_work_from(bot_tile, n.tile) {
-            continue;
-        }
-        if !ToolInventory::can_mine(tier, n.kind) {
-            continue;
-        }
         let Some(res) = n.kind.yields() else { continue };
-        if !knowledge.has_storage_for(colony, bot_tile, res) {
+        // Only the discovered planning graph may establish work reachability
+        // and a component-local deposit target.
+        if !harvest_node_ready(colony, knowledge, bot_tile, tier, n) {
             continue;
         }
         let stock = colony.stockpile.get(res) as i64;
@@ -772,27 +874,77 @@ fn pick_target_and_path_with_knowledge(
         let tier_bonus = ((n.kind.min_tool_tier() as f32) * (1.5 + genome.ore_bias * 5.5)).round()
             as i64;
         let need_penalty = stock * 2;
+        let demand_adjustment =
+            harvest_demand_adjustment(colony, res, colony.stockpile.get(res));
         let jitter = ((n.tile.index()).wrapping_add(bot_idx * 17) % 7) as i64;
-        scored.push((dist_score + need_penalty - tier_bonus + jitter, n.tile.index(), n.tile));
+        scored.push((
+            dist_score + need_penalty - tier_bonus + demand_adjustment + jitter,
+            n.tile.index(),
+            n.tile,
+            res,
+        ));
     }
     if scored.is_empty() {
         return None;
     }
     const TOP_K: usize = 24;
-    let k = scored.len().min(TOP_K);
-    if scored.len() > k {
-        scored.select_nth_unstable_by_key(k - 1, |&(s, idx, _)| (s, idx));
-        scored.truncate(k);
+    const PRIMARY_K: usize = TOP_K / 2;
+    let primary_k = scored.len().min(PRIMARY_K);
+    if scored.len() > primary_k {
+        scored.select_nth_unstable_by_key(primary_k, |&(s, idx, _, _)| (s, idx));
     }
-    scored.sort_by_key(|&(s, idx, _)| (s, idx));
+    scored[..primary_k].sort_by_key(|&(s, idx, _, _)| (s, idx));
     // M15: route with the bot's own ROAD AFFINITY gene (high = hug paved
     // roads & bridges, low = cut straight cross-country). M17: strictly
     // flat-only reach routing (decks/ramps/tunnels), using discovered tiles only.
-    for &(_, _, tile) in &scored {
+    for &(_, _, tile, _) in &scored[..primary_k] {
         if knowledge.is_known(bot_tile) && in_reach(bot_tile, tile) {
             return Some((tile, Vec::new()));
         }
-        if let Some(p) = knowledge.path_to_reach(bot_tile, tile, genome.road_affinity, 4_000) {
+        if let Some(p) = knowledge.path_to_reach(bot_tile, tile, genome.road_affinity, 3_000) {
+            return Some((tile, p.into_iter().skip(1).collect()));
+        }
+    }
+    if primary_k == scored.len() {
+        return None;
+    }
+
+    // If the highest-scoring candidates all fail, spend the remaining half of
+    // the 24-attempt budget on resource-diverse alternatives. This prevents a
+    // dense vein or unreachable ledge from hiding a reachable resource elsewhere.
+    let fallback_k = TOP_K - primary_k;
+    let mut remaining = scored[primary_k..].to_vec();
+    remaining.sort_by_key(|&(s, idx, _, _)| (s, idx));
+    let mut seen_resources = scored[..primary_k]
+        .iter()
+        .map(|&(_, _, _, resource)| resource)
+        .collect::<std::collections::HashSet<_>>();
+    let mut diverse = Vec::with_capacity(fallback_k);
+    for &entry @ (_, _, _, resource) in &remaining {
+        if seen_resources.insert(resource) {
+            diverse.push(entry);
+            if diverse.len() == fallback_k {
+                break;
+            }
+        }
+    }
+    for &entry @ (_, idx, _, _) in &remaining {
+        if diverse.len() == fallback_k {
+            break;
+        }
+        if diverse
+            .iter()
+            .any(|(_, other_idx, _, _)| *other_idx == idx)
+        {
+            continue;
+        }
+        diverse.push(entry);
+    }
+    for &(_, _, tile, _) in &diverse {
+        if knowledge.is_known(bot_tile) && in_reach(bot_tile, tile) {
+            return Some((tile, Vec::new()));
+        }
+        if let Some(p) = knowledge.path_to_reach(bot_tile, tile, genome.road_affinity, 3_000) {
             return Some((tile, p.into_iter().skip(1).collect()));
         }
     }
@@ -1140,12 +1292,100 @@ fn complete_blueprint(
     bot.energy = (bot.energy + 42.0).min(bot.max_energy);
 }
 
+#[derive(Clone, Copy, Debug)]
+struct EngineeringCrewEntry {
+    harvests: bool,
+    target: Option<TileCoord>,
+}
+
+/// A compact workforce snapshot used while `Colony::tick` has temporarily
+/// taken `colony.bots` out of the colony.  The current bot is excluded by
+/// index, so duplicate ids in tests or externally driven ticks cannot hide
+/// another bot's blueprint assignment.
+#[derive(Clone, Debug)]
+pub struct EngineeringCrew {
+    entries: Vec<Option<EngineeringCrewEntry>>,
+}
+
+impl EngineeringCrew {
+    pub fn new(bots: &[Bot]) -> Self {
+        Self {
+            entries: bots
+                .iter()
+                .map(|bot| {
+                    Some(EngineeringCrewEntry {
+                        harvests: bot.kind.harvests(),
+                        target: bot.target,
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    /// Refresh one bot after its tick, making its new target visible to the
+    /// remaining bots in this same deterministic pass.
+    pub fn update(&mut self, index: usize, bot: &Bot) {
+        if self.entries.len() <= index {
+            self.entries.resize(index + 1, None);
+        }
+        self.entries[index] = Some(EngineeringCrewEntry {
+            harvests: bot.kind.harvests(),
+            target: bot.target,
+        });
+    }
+
+    fn living_harvesters(&self) -> usize {
+        self.entries
+            .iter()
+            .flatten()
+            .filter(|entry| entry.harvests)
+            .count()
+    }
+
+    fn assigned_to(&self, tile: TileCoord, current_idx: usize) -> usize {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| *idx != current_idx)
+            .filter_map(|(_, entry)| entry.as_ref())
+            .filter(|entry| entry.harvests && entry.target == Some(tile))
+            .count()
+    }
+
+    fn engineering_count(&self, current_idx: usize, blueprint_tiles: &[TileCoord]) -> usize {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| *idx != current_idx)
+            .filter_map(|(_, entry)| entry.as_ref())
+            .filter(|entry| {
+                entry.harvests
+                    && entry
+                        .target
+                        .is_some_and(|target| blueprint_tiles.contains(&target))
+            })
+            .count()
+    }
+}
+
 /// M17: civil-engineer tick — an awake, empty-handed harvester walks to the
 /// nearest workable blueprint and accumulates construction progress until
-/// it completes. Even-index bots engineer (half the crew); ANY harvester
-/// engineers when no harvestable node is nearby. Returns true when the bot
-/// walked/worked this tick.
+/// it completes.  When resources are harvestable, blueprint crews are capped
+/// deterministically; a bot with no harvestable node in its component remains
+/// free to engineer for recovery. Returns true when the bot walked/worked.
+#[cfg_attr(not(test), allow(dead_code))]
 fn engineering_tick(colony: &mut crate::sim::Colony, bot: &mut Bot, bot_idx: usize) -> bool {
+    let mut crew = EngineeringCrew::new(&colony.bots);
+    crew.update(bot_idx, bot);
+    engineering_tick_with_crew(colony, bot, bot_idx, &crew)
+}
+
+fn engineering_tick_with_crew(
+    colony: &mut crate::sim::Colony,
+    bot: &mut Bot,
+    bot_idx: usize,
+    crew: &EngineeringCrew,
+) -> bool {
     if colony.blueprints.is_empty() {
         return false;
     }
@@ -1154,42 +1394,16 @@ fn engineering_tick(colony: &mut crate::sim::Colony, bot: &mut Bot, bot_idx: usi
     }
     let tier = colony.tools.effective();
     let knowledge = PlanningKnowledge::new(colony);
-    let nodes_nearby = colony.known_nodes().any(|n| {
-        ToolInventory::can_mine(tier, n.kind)
-            && n.kind.yields().is_some_and(|r| colony.has_storage_for(r))
-            && crate::sim::pathfinding::heuristic(bot.tile, n.tile) <= 12
-            && knowledge.can_work_from(bot.tile, n.tile)
+    let has_harvestable_node = colony.known_nodes().any(|n| {
+        harvest_node_ready(colony, &knowledge, bot.tile, tier, n)
     });
-    // M20/M21: a PAID building site or starship stage outranks everything
-    // — ANY awake, empty-handed harvester (even odd-indexed bots!) works
-    // it so new buildings / rocket stages rise within seconds.
+    // M20/M21: a PAID building site or starship stage outranks civil work.
     let build_site = |bp: &crate::sim::buildings::Blueprint| {
         matches!(
             bp.kind,
             BlueprintKind::Build { .. } | BlueprintKind::RocketStage { .. }
         )
     };
-    // Even-indexed bots engineer normally; a SMALL colony (<= 6 bots) on a
-    // WOOD-SCARCE island (fewer than 4 Wood nodes) lets EVERY harvester
-    // engineer so the early crew never halves its building capacity
-    // (overnight-log: wood-scarce islands contracting to the 4-bot floor).
-    // Wood-rich early colonies keep the odd-indexed split so half the crew
-    // keeps mining while building sites sit unbuildable (seed-1 stall:
-    // all-bot engineering of an unbuildable Sawmill site starved mining
-    // for 700 ticks).
-    let small_wood_scarce = colony.bots.len() <= 6
-        && colony
-            .known_nodes()
-            .filter(|n| n.kind == crate::voxel::block::Block::Wood)
-            .count()
-            < 4;
-    if !bot_idx.is_multiple_of(2)
-        && !small_wood_scarce
-        && nodes_nearby
-        && !colony.blueprints.iter().any(build_site)
-    {
-        return false;
-    }
     // Try the nearest/high-priority workable blueprints instead of wedging
     // a bot on one blueprint whose route is temporarily unavailable.
     let mut candidates: Vec<(usize, TileCoord)> = colony
@@ -1202,18 +1416,64 @@ fn engineering_tick(colony: &mut crate::sim::Colony, bot: &mut Bot, bot_idx: usi
         })
         .map(|(idx, bp)| (idx, bp.tile))
         .collect();
+    if candidates.is_empty() {
+        return false;
+    }
+
+    let site_bps = candidates
+        .iter()
+        .filter(|(bp_idx, _)| build_site(&colony.blueprints[*bp_idx]))
+        .count();
+    let civil_bps = candidates.len() - site_bps;
+    let living_harvesters = crew.living_harvesters().max(1);
+    let civil_only = site_bps == 0;
+    // Civil-only work may divert at most half of a six-or-larger workforce
+    // when harvesting is possible. Paid sites retain their per-site crews.
+    let max_eng_fraction = if has_harvestable_node && living_harvesters >= 6 && civil_only {
+        (living_harvesters / 2).max(2)
+    } else {
+        living_harvesters
+    };
+    let eng_cap = site_bps
+        .saturating_mul(6)
+        .saturating_add(civil_bps.saturating_mul(2))
+        .min(max_eng_fraction);
+    let blueprint_tiles: Vec<TileCoord> = colony.blueprints.iter().map(|bp| bp.tile).collect();
+    let engineers_already = crew.engineering_count(bot_idx, &blueprint_tiles);
+
+    // Keep an existing valid assignment ahead of new candidates, then use
+    // build priority and distance for deterministic tie-breaking.
     candidates.sort_by_key(|&(bp_idx, bp_tile)| {
         let bp = &colony.blueprints[bp_idx];
         (
+            bot.target != Some(bp_tile),
             if build_site(bp) { 0 } else { 1 },
             crate::sim::pathfinding::heuristic(bot.tile, bp_tile),
         )
     });
+    let mut available = Vec::new();
+    for (bp_idx, bp_tile) in candidates {
+        if has_harvestable_node {
+            let crew_limit = if build_site(&colony.blueprints[bp_idx]) { 6 } else { 2 };
+            if crew.assigned_to(bp_tile, bot_idx) >= crew_limit
+                || engineers_already >= eng_cap
+            {
+                continue;
+            }
+        }
+        available.push((bp_idx, bp_tile));
+        if available.len() == 6 {
+            break;
+        }
+    }
 
     let genome = bot.genome;
-    for (bp_idx, bp_tile) in candidates.into_iter().take(6) {
+    for (bp_idx, bp_tile) in available {
         if knowledge.is_known(bot.tile) && in_reach(bot.tile, bp_tile) {
-            // In reach: accumulate construction work (live sparks via last_harvest).
+            // In reach: claim the assignment even when no path was needed,
+            // so later bots in this tick see the crew slot is occupied.
+            bot.target = Some(bp_tile);
+            bot.path.clear();
             let bp = &mut colony.blueprints[bp_idx];
             let mut power = bot.genome.mining_power;
             if bot.genome.niche() == EvoNiche::TunnelDriller
@@ -1406,6 +1666,20 @@ pub fn harvest_tick_with_roads(
     bot_idx: usize,
     stranded: &[TileCoord],
 ) -> bool {
+    let mut crew = EngineeringCrew::new(&colony.bots);
+    crew.update(bot_idx, bot);
+    harvest_tick_with_roads_and_crew(colony, bot, bot_idx, stranded, &crew)
+}
+
+/// Variant used by `Colony::tick`, which owns a workforce snapshot while the
+/// bots vector is temporarily taken out of the colony.
+pub fn harvest_tick_with_roads_and_crew(
+    colony: &mut crate::sim::Colony,
+    bot: &mut Bot,
+    bot_idx: usize,
+    stranded: &[TileCoord],
+    crew: &EngineeringCrew,
+) -> bool {
     // Auto-equip best available tool every tick.
     bot.tier = colony.tools.effective();
 
@@ -1514,7 +1788,7 @@ pub fn harvest_tick_with_roads(
     // ---- M17 2A: civil-engineer blueprint construction ----
     // Awake, empty-handed harvesters physically walk to queued blueprints
     // and dig/fill/pave them tile-by-tile (real Dirt/Stone/StoneBrick).
-    if engineering_tick(colony, bot, bot_idx) {
+    if engineering_tick_with_crew(colony, bot, bot_idx, crew) {
         return true;
     }
 
@@ -1541,7 +1815,7 @@ pub fn harvest_tick_with_roads(
                 .filter(|b| {
                     b.kind.storage_resource() == Some(res)
                         && knowledge.is_known(b.tile)
-                        && knowledge.same_component(bot.tile, b.tile)
+                        && knowledge.can_work_from(bot.tile, b.tile)
                 })
                 .min_by_key(|b| crate::sim::pathfinding::heuristic(bot.tile, b.tile))
                 .map(|b| b.tile)
@@ -1553,6 +1827,9 @@ pub fn harvest_tick_with_roads(
                 colony.stockpile.add(res, amt);
                 colony.mined_total += amt;
                 colony.last_mine_tick = colony.tick_count;
+                if res == Resource::Stone {
+                    colony.last_stone_mine_tick = colony.tick_count;
+                }
                 bot.gathered_count += amt;
                 bot.gathered_value += amt * resource_gather_value(res);
                 // M15: refuel on delivery — richer loot & multi-carry surge energy
@@ -1600,7 +1877,9 @@ pub fn harvest_tick_with_roads(
         });
         !cityhub && colony.world.node_at(t).is_none_or(|n| {
             !ToolInventory::can_mine(bot.tier, n.kind)
-                || n.kind.yields().is_none_or(|r| !colony.has_storage_for(r))
+                || n.kind.yields().is_none_or(|r| {
+                    !knowledge.has_storage_for(colony, bot.tile, r)
+                })
         })
     });
     if need_new_target {
@@ -1903,6 +2182,186 @@ mod tests {
     }
 
     #[test]
+    fn target_selection_demand_priority_is_bounded() {
+        for (kind, storage) in [
+            (Block::Stone, Building::StoneStorage),
+            (Block::Wood, Building::WoodStorage),
+        ] {
+            let mut col = crate::sim::Colony::new(3);
+            let core = col.core_tile;
+            let needed_tile = step_tile(core, 8, 0);
+            let iron_tile = step_tile(core, 1, 0);
+            let deck = col.world.height(core);
+            col.world.heights.fill(deck);
+            col.world.sync_solid_from_heights();
+            col.world.overlay.clear();
+            col.world.nodes.clear();
+            col.world.nodes.push(crate::voxel::SurfaceNode {
+                tile: needed_tile,
+                kind,
+            });
+            col.world.nodes.push(crate::voxel::SurfaceNode {
+                tile: iron_tile,
+                kind: Block::IronOre,
+            });
+            col.buildings.retain(|b| b.kind == Building::ColonyCore);
+            col.buildings.push(crate::sim::buildings::Placed {
+                kind: storage,
+                tile: core,
+            });
+            col.buildings.push(crate::sim::buildings::Placed {
+                kind: Building::OreStorage,
+                tile: core,
+            });
+            col.discovered.fill(255);
+            col.tools.crafted = 3;
+            col.stockpile.counts.clear();
+            // Iron is nearby and already abundant; the other raw resource is
+            // empty while its refined product is still needed.
+            col.stockpile.add(Resource::IronOre, 4);
+            col.stockpile.add(Resource::IronIngot, 20);
+            col.sync_reachable();
+
+            let picked = pick_target(&col, core, 3, 0).expect("eligible nodes");
+            assert_eq!(
+                col.world.node_at(picked).map(|n| n.kind),
+                Some(kind),
+                "needed {:?} must beat abundant nearby IronOre",
+                kind
+            );
+
+            // The demand bonus is worth only about sixteen tiles: a remote
+            // needed node must not pull miners across the planet.
+            col.world.nodes[0].tile = step_tile(core, 24, 0);
+            let picked = pick_target(&col, core, 3, 0).expect("eligible nodes");
+            assert_eq!(
+                col.world.node_at(picked).map(|n| n.kind),
+                Some(Block::IronOre),
+                "distant {:?} must remain bounded by distance",
+                kind
+            );
+        }
+    }
+
+    #[test]
+    fn smelter_fuel_demand_adjusts_wood_and_excess_ore() {
+        let mut col = crate::sim::Colony::new(3);
+        col.stockpile.counts.clear();
+        col.stockpile.add(Resource::IronOre, 8);
+        col.stockpile.add(Resource::Planks, 12);
+
+        // With ore waiting for fuel, Wood is prioritized even when Planks are
+        // adequate, while the piled-up ore is deprioritized.
+        assert_eq!(
+            harvest_demand_adjustment(&col, Resource::Wood, 0),
+            -16
+        );
+        assert_eq!(
+            harvest_demand_adjustment(&col, Resource::IronOre, 8),
+            8
+        );
+
+        // Once enough ingots exist, the fuel-specific adjustments end.
+        col.stockpile.add(Resource::IronIngot, 12);
+        assert_eq!(harvest_demand_adjustment(&col, Resource::Wood, 0), 0);
+        assert_eq!(harvest_demand_adjustment(&col, Resource::IronOre, 8), 0);
+
+        // Refiners can drain raw stock to zero, so refined surplus alone must
+        // still suppress harvesting.
+        col.stockpile.add(Resource::Planks, 12);
+        assert_eq!(harvest_demand_adjustment(&col, Resource::Wood, 0), 24);
+        col.stockpile.add(Resource::IronIngot, 12);
+        assert_eq!(harvest_demand_adjustment(&col, Resource::IronOre, 8), 24);
+    }
+
+    #[test]
+    fn pre_smelter_stone_demand_prioritizes_smelter_bootstrap() {
+        let mut col = crate::sim::Colony::new(3);
+        col.discovered.fill(255);
+        col.stockpile.counts.clear();
+        col.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::Stonecutter,
+            tile: col.core_tile,
+        });
+
+        assert_eq!(
+            harvest_demand_adjustment(&col, Resource::Stone, 0),
+            -60
+        );
+
+        col.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::Smelter,
+            tile: col.core_tile,
+        });
+        assert_eq!(
+            harvest_demand_adjustment(&col, Resource::Stone, 0),
+            -16
+        );
+    }
+
+    #[test]
+    fn space_stage_demand_prioritizes_blocking_wood_over_closer_stone() {
+        let mut col = crate::sim::Colony::new(3);
+        let core = col.core_tile;
+        let wood_tile = step_tile(core, 27, 0);
+        let stone_tile = step_tile(core, 24, 0);
+        let deck = col.world.height(core);
+        col.world.heights.fill(deck);
+        col.world.sync_solid_from_heights();
+        col.world.overlay.clear();
+        col.world.nodes.clear();
+        col.world.nodes.push(crate::voxel::SurfaceNode {
+            tile: wood_tile,
+            kind: Block::Wood,
+        });
+        col.world.nodes.push(crate::voxel::SurfaceNode {
+            tile: stone_tile,
+            kind: Block::Stone,
+        });
+        col.buildings.retain(|b| b.kind == Building::ColonyCore);
+        col.buildings.extend([
+            crate::sim::buildings::Placed {
+                kind: Building::WoodStorage,
+                tile: core,
+            },
+            crate::sim::buildings::Placed {
+                kind: Building::StoneStorage,
+                tile: core,
+            },
+            crate::sim::buildings::Placed {
+                kind: Building::Launchpad,
+                tile: core,
+            },
+        ]);
+        col.tech
+            .researched
+            .push(crate::sim::tech::Tech::OrbitalRocketry);
+        col.starship_stage = 1;
+        col.discovered.fill(255);
+        col.tools.crafted = 3;
+        col.stockpile.counts.clear();
+        col.stockpile.add(Resource::Planks, 3);
+        col.stockpile.add(Resource::IronIngot, 16);
+        col.stockpile.add(Resource::StoneBrick, 9);
+        col.sync_reachable();
+
+        assert_eq!(
+            harvest_demand_adjustment(&col, Resource::Wood, 0),
+            -80
+        );
+        assert_eq!(
+            harvest_demand_adjustment(&col, Resource::Stone, 0),
+            24
+        );
+        let picked = pick_target(&col, core, 3, 0).expect("eligible space-stage resources");
+        assert_eq!(
+            col.world.node_at(picked).map(|n| n.kind),
+            Some(Block::Wood),
+            "the Stage 2 Planks shortfall must outrank closer Stone"
+        );
+    }
+
+    #[test]
     fn target_selection_requires_discovered_tiles() {
         let mut col = crate::sim::Colony::new(3);
         let bot_tile = col.core_tile;
@@ -2071,6 +2530,9 @@ mod tests {
             .expect("boot WoodStorage");
         let mined0 = col.mined_total;
         let wood0 = col.stockpile.get(Resource::Wood);
+        col.tick_count = 12;
+        col.last_mine_tick = 11;
+        col.last_stone_mine_tick = 7;
         // Stand adjacent to the storage with 3 Wood in hand.
         let mut bot = mk_bot(&col, step_tile(storage, 1, 0), 0, None);
         bot.carrying = Some((Resource::Wood, 3));
@@ -2078,6 +2540,8 @@ mod tests {
         assert_eq!(bot.carrying, None);
         assert_eq!(col.stockpile.get(Resource::Wood), wood0 + 3);
         assert_eq!(col.mined_total, mined0 + 3);
+        assert_eq!(col.last_mine_tick, 12);
+        assert_eq!(col.last_stone_mine_tick, 7, "Wood must not refresh Stone");
         // M14: the deposit is also booked to the bot's own ledger.
         assert_eq!(bot.gathered_count, 3);
         assert_eq!(bot.gathered_value, 3 * resource_gather_value(Resource::Wood));
@@ -2086,6 +2550,104 @@ mod tests {
         bot2.carrying = Some((Resource::IronOre, 2));
         assert!(!harvest_tick(&mut col, &mut bot2, 0), "no OreStorage: wait");
         assert_eq!(bot2.carrying, Some((Resource::IronOre, 2)));
+    }
+
+    #[test]
+    fn stone_deposit_refreshes_stone_mine_tick() {
+        let mut col = crate::sim::Colony::new(3);
+        let core = col.core_tile;
+        col.buildings
+            .retain(|b| b.kind != Building::WoodStorage);
+        col.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::StoneStorage,
+            tile: core,
+        });
+        col.discovered.fill(255);
+        col.sync_reachable();
+        let mut bot = mk_bot(&col, core, 0, None);
+        bot.carrying = Some((Resource::Stone, 2));
+        col.tick_count = 30;
+        col.last_mine_tick = 29;
+        col.last_stone_mine_tick = 10;
+
+        assert!(harvest_tick(&mut col, &mut bot, 0), "Stone deposited");
+        assert_eq!(col.last_mine_tick, 30);
+        assert_eq!(col.last_stone_mine_tick, 30);
+    }
+
+    #[test]
+    fn bot_deposits_to_adjacent_lower_storage() {
+        let mut col = crate::sim::Colony::new(3);
+        let core = col.core_tile;
+        let stand = step_tile(core, 1, 0);
+        let storage = step_tile(core, 2, 0);
+        let h = col.world.height(core);
+        for tile in [core, stand] {
+            col.world.set_height(tile, h);
+        }
+        col.world.set_height(storage, h - 1);
+        col.world.sync_solid_from_heights();
+        col.buildings.retain(|b| b.kind != Building::WoodStorage);
+        col.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::WoodStorage,
+            tile: storage,
+        });
+        col.discovered.fill(255);
+        col.sync_reachable();
+
+        let knowledge = PlanningKnowledge::new(&col);
+        assert!(!knowledge.same_component(core, storage));
+        assert!(knowledge.can_work_from(core, storage));
+
+        let mut bot = mk_bot(&col, core, 0, None);
+        bot.carrying = Some((Resource::Wood, 1));
+        let wood0 = col.stockpile.get(Resource::Wood);
+        let mined0 = col.mined_total;
+        let mut deposited = false;
+        for _ in 0..32 {
+            if harvest_tick(&mut col, &mut bot, 0) && bot.carrying.is_none() {
+                deposited = true;
+                break;
+            }
+        }
+        assert!(deposited, "bot did not reach the adjacent lower storage");
+        assert!(in_reach(bot.tile, storage));
+        assert_eq!(col.stockpile.get(Resource::Wood), wood0 + 1);
+        assert_eq!(col.mined_total, mined0 + 1);
+    }
+
+    #[test]
+    fn storage_work_reachability_allows_adjacent_lower_tile() {
+        let mut col = crate::sim::Colony::new(3);
+        let core = col.core_tile;
+        let stand = step_tile(core, 1, 0);
+        let storage = step_tile(core, 2, 0);
+        let node_tile = step_tile(stand, 0, 1);
+        let h = col.world.height(core);
+        for tile in [core, stand, node_tile] {
+            col.world.set_height(tile, h);
+        }
+        col.world.set_height(storage, h - 1);
+        col.buildings.retain(|b| b.kind != Building::WoodStorage);
+        col.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::WoodStorage,
+            tile: storage,
+        });
+        col.world.add_node(crate::voxel::SurfaceNode {
+            tile: node_tile,
+            kind: Block::Wood,
+        });
+        col.reveal_disc(core, 10, 255);
+        col.sync_reachable();
+        let knowledge = PlanningKnowledge::new(&col);
+        assert!(!knowledge.same_component(stand, storage));
+        assert!(knowledge.can_work_from(stand, storage));
+        assert!(knowledge.can_work_from(stand, node_tile));
+        let node = col.world.node_at(node_tile).expect("test wood node");
+        assert!(
+            harvest_node_ready(&col, &knowledge, stand, 0, node),
+            "a bot may mine and deposit at work-reachable adjacent storage"
+        );
     }
 
     #[test]
@@ -2644,6 +3206,65 @@ mod tests {
             max_nodes: 8_000,
         };
         assert!(find_path(&pf, start, goal).is_some());
+    }
+
+    /// A single civil blueprint must not pull the whole workforce away from
+    /// harvesting while resources are available.
+    #[test]
+    fn civil_blueprint_does_not_hijack_entire_workforce() {
+        use crate::sim::buildings::{Blueprint, BlueprintKind};
+
+        let mut col = crate::sim::Colony::new(5);
+        let core = col.core_tile;
+        let bp_tile = step_tile(core, 1, 0);
+        let wood_tile = step_tile(core, 0, 1);
+        let storage_tile = step_tile(core, 2, 0);
+        let h = col.world.height(core);
+        for tile in [core, bp_tile, wood_tile, storage_tile] {
+            col.world.set_height(tile, h);
+        }
+        col.world.sync_solid_from_heights();
+        col.world.overlay.clear();
+        col.world.nodes.clear();
+        col.world.add_node(crate::voxel::SurfaceNode {
+            tile: wood_tile,
+            kind: Block::Wood,
+        });
+        col.discovered.fill(255);
+        col.blueprints.push(Blueprint {
+            tile: bp_tile,
+            kind: BlueprintKind::Cut { target_h: h - 1 },
+            progress: 0.0,
+        });
+
+        let bots = (0..10)
+            .map(|i| {
+                let mut bot = mk_bot(&col, core, 0, None);
+                bot.id = i;
+                // Two engineers cannot finish the two-tick Cut in this pass,
+                // keeping the assignment observable after the full tick.
+                bot.genome.mining_power = 0.65;
+                bot
+            })
+            .collect();
+        col.bots = bots;
+        col.next_bot_id = 10;
+        col.sync_reachable();
+        col.tick();
+
+        let engineers = col
+            .bots
+            .iter()
+            .filter(|bot| bot.target == Some(bp_tile))
+            .count();
+        let woodcutters = col
+            .bots
+            .iter()
+            .filter(|bot| bot.target == Some(wood_tile))
+            .count();
+        assert_eq!(engineers, 2, "one civil blueprint gets at most two engineers");
+        assert_eq!(woodcutters, 8, "the rest of the workforce keeps harvesting");
+        assert_eq!(col.blueprints.len(), 1, "the test Cut is still queued");
     }
 
     /// M17 2A: awake harvesters physically execute queued blueprints —

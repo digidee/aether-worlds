@@ -198,6 +198,8 @@ pub fn generate_themed(world: &mut World, seed: u64, theme: PlanetTheme) {
     guarantee_starter_nodes(world, seed);
     // ---- M17: flat starter meadow ring (flat-only movement guarantee) ----
     guarantee_starter_meadow(world, seed);
+    // ---- Constructive starter-solvability invariant after all nodes exist ----
+    ensure_starter_solvability(world, seed);
 
     // Mineral helpers edit heights directly during deterministic generation;
     // rebuild every occupancy column once all terrain and nodes are final.
@@ -545,6 +547,236 @@ fn guarantee_starter_meadow(world: &mut World, _seed: u64) {
     }
 }
 
+/// Minimum reachable starter nodes required to bootstrap the first industry
+/// chain without relying on a fortunate scatter.
+const STARTER_SOLVABILITY_NEED: [(Block, usize); 3] = [
+    (Block::Wood, 18),
+    (Block::Stone, 18),
+    (Block::IronOre, 10),
+];
+
+/// Flat, dry tiles connected to the landing center by cardinal steps at the
+/// center's elevation. Non-flat and water tiles are not traversed.
+fn flat_starter_basin(world: &World) -> std::collections::HashSet<TileCoord> {
+    use std::collections::{HashSet, VecDeque};
+
+    let core_h = world.height(LANDING);
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::new();
+    let mut basin = HashSet::new();
+    seen.insert(LANDING);
+    queue.push_back((LANDING, 0i64));
+    while let Some((tile, distance)) = queue.pop_front() {
+        if world.height(tile) != core_h || world.is_water(tile) {
+            continue;
+        }
+        basin.insert(tile);
+        if distance >= NODE_RING_MAX {
+            continue;
+        }
+        for (du, dv) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+            let next = super::step_tile(tile, du, dv);
+            if world.height(next) == core_h
+                && !world.is_water(next)
+                && seen.insert(next)
+            {
+                queue.push_back((next, distance + 1));
+            }
+        }
+    }
+    basin
+}
+
+/// Count each reachable node tile once. A node on a flat basin tile or on a
+/// cardinal neighbor can be worked from that basin.
+fn starter_counts_in_basin(
+    world: &World,
+    basin: &std::collections::HashSet<TileCoord>,
+) -> [usize; 3] {
+    use std::collections::HashSet;
+
+    let mut counts = [0usize; 3];
+    let mut seen: [HashSet<TileCoord>; 3] = std::array::from_fn(|_| HashSet::new());
+    for node in &world.nodes {
+        let Some(index) = STARTER_SOLVABILITY_NEED
+            .iter()
+            .position(|&(kind, _)| kind == node.kind)
+        else {
+            continue;
+        };
+        if world.is_water(node.tile) {
+            continue;
+        }
+        let on_or_adjacent = basin.contains(&node.tile)
+            || [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)]
+                .into_iter()
+                .any(|(du, dv)| basin.contains(&super::step_tile(node.tile, du, dv)));
+        if on_or_adjacent && seen[index].insert(node.tile) {
+            counts[index] += 1;
+        }
+    }
+    counts
+}
+
+#[cfg(test)]
+fn starter_reachable_counts(world: &World) -> [usize; 3] {
+    let basin = flat_starter_basin(world);
+    starter_counts_in_basin(world, &basin)
+}
+
+/// Deterministic empty dry tiles on or beside the flat starter basin. The
+/// flags let the stamper preserve both the basin and the landing pad when a
+/// mineral would otherwise be raised into a navigation barrier.
+fn starter_stamp_candidates(
+    world: &World,
+    basin: &std::collections::HashSet<TileCoord>,
+    seed: u64,
+) -> Vec<(TileCoord, bool, bool)> {
+    use std::collections::HashSet;
+
+    let occupied: HashSet<TileCoord> = world.nodes.iter().map(|node| node.tile).collect();
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
+    for &tile in basin {
+        let neighbours = [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)]
+            .into_iter()
+            .map(|(du, dv)| super::step_tile(tile, du, dv));
+        for candidate in std::iter::once(tile).chain(neighbours) {
+            if !seen.insert(candidate)
+                || candidate.face_dist(LANDING) < 4
+                || world.is_water(candidate)
+                || occupied.contains(&candidate)
+            {
+                continue;
+            }
+            candidates.push((
+                candidate,
+                basin.contains(&candidate),
+                candidate.face_dist(LANDING) <= PLATEAU_R,
+            ));
+        }
+    }
+    candidates.sort_by_key(|&(tile, inside, on_pad)| {
+        (
+            on_pad,
+            inside,
+            cell_hash(seed ^ 0x057A_7E12, tile.index() as u64, 0, 0),
+            tile.index(),
+        )
+    });
+    candidates
+}
+
+/// Constructive world-gen invariant: every landing basin can bootstrap
+/// Sawmill -> Stonecutter -> Smelter without depending on a rich natural
+/// scatter. Existing dry candidates are used first; if they are insufficient,
+/// adjacent rim tiles are raised to the basin elevation before stamping the
+/// shortfall without overwriting existing nodes.
+fn ensure_starter_solvability(world: &mut World, seed: u64) {
+    let basin = flat_starter_basin(world);
+    let candidates = starter_stamp_candidates(world, &basin, seed);
+    let counts = starter_counts_in_basin(world, &basin);
+    let mut remaining: [usize; 3] = std::array::from_fn(|index| {
+        STARTER_SOLVABILITY_NEED[index].1.saturating_sub(counts[index])
+    });
+    let mut candidates = candidates.into_iter();
+
+    // Share scarce empty tiles between resource types instead of letting the
+    // first type consume every candidate before the next type is stamped.
+    loop {
+        let mut placed_any = false;
+        for index in [2, 1, 0] {
+            if remaining[index] == 0 {
+                continue;
+            }
+            let kind = STARTER_SOLVABILITY_NEED[index].0;
+            for (tile, inside, on_pad) in candidates.by_ref() {
+                if world.node_at(tile).is_some()
+                    || world.is_water(tile)
+                    || tile.face_dist(LANDING) < 4
+                {
+                    continue;
+                }
+                if kind == Block::Wood || (!inside && !on_pad) {
+                    place_node(world, tile, kind);
+                } else {
+                    // Ground-level mineral nodes are valid (and mesh with a
+                    // small nodule). Keeping these tiles flat preserves the
+                    // connected basin and the guaranteed landing plateau.
+                    world.nodes.push(super::SurfaceNode { tile, kind });
+                }
+                remaining[index] -= 1;
+                placed_any = true;
+                break;
+            }
+        }
+        if !placed_any {
+            break;
+        }
+    }
+
+    if remaining.iter().any(|&shortfall| shortfall > 0) {
+        use std::collections::HashSet;
+
+        let core_h = world.height(LANDING);
+        let occupied: HashSet<TileCoord> = world.nodes.iter().map(|node| node.tile).collect();
+        let mut seen = HashSet::new();
+        let mut rim = Vec::new();
+        for &tile in &basin {
+            for (du, dv) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+                let candidate = super::step_tile(tile, du, dv);
+                if candidate.face_dist(LANDING) >= 4
+                    && !occupied.contains(&candidate)
+                    && seen.insert(candidate)
+                {
+                    rim.push(candidate);
+                }
+            }
+        }
+        rim.sort_by_key(|&tile| {
+            (
+                cell_hash(seed ^ 0x057A_7E12, tile.index() as u64, 0, 0),
+                tile.index(),
+            )
+        });
+
+        let mut rim = rim.into_iter();
+        let mut heights_changed = false;
+        loop {
+            let mut placed_any = false;
+            for index in [2, 1, 0] {
+                if remaining[index] == 0 {
+                    continue;
+                }
+                let Some(tile) = rim.next() else {
+                    continue;
+                };
+                if world.height(tile) != core_h {
+                    world.heights[tile.index()] = core_h;
+                    heights_changed = true;
+                }
+                // Keep the raised shoreline flat and connected to the basin.
+                world.nodes.push(super::SurfaceNode {
+                    tile,
+                    kind: STARTER_SOLVABILITY_NEED[index].0,
+                });
+                remaining[index] -= 1;
+                placed_any = true;
+            }
+            if !placed_any {
+                break;
+            }
+        }
+        if heights_changed {
+            world.sync_solid_from_heights();
+        }
+    }
+    debug_assert!(
+        remaining.iter().all(|&shortfall| shortfall == 0),
+        "starter solvability shortfall: {remaining:?}"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -727,6 +959,44 @@ mod tests {
         use crate::voxel::{LAYER_H, surface_pos_for};
         let _ = surface_pos_for(TileCoord::new(Face::PosY, 0, 0), 5);
         let _ = LAYER_H;
+    }
+
+    #[test]
+    fn every_biome_and_seed_satisfies_starter_solvability_invariant() {
+        let seeds = [
+            7,
+            11,
+            42,
+            101,
+            202,
+            1337,
+            2026,
+            4096,
+            12221,
+            590_278_744_785_759_813,
+        ];
+        for seed in seeds {
+            for &theme in PlanetTheme::ALL.iter() {
+                let mut world = World::new_themed(seed, theme);
+                generate_themed(&mut world, seed, theme);
+                let counts = starter_reachable_counts(&world);
+                assert!(
+                    counts[0] >= 18,
+                    "seed {seed} {theme:?}: only {} reachable Wood",
+                    counts[0]
+                );
+                assert!(
+                    counts[1] >= 18,
+                    "seed {seed} {theme:?}: only {} reachable Stone",
+                    counts[1]
+                );
+                assert!(
+                    counts[2] >= 10,
+                    "seed {seed} {theme:?}: only {} reachable IronOre",
+                    counts[2]
+                );
+            }
+        }
     }
 
     /// M22: ALL 5 planet classes generate valid playable surfaces — the

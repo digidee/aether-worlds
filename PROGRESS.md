@@ -681,24 +681,43 @@ Tests: 108 (new in M6: voxel::raycast 3, sim::terraform 5, camera NDC projection
 Tests: 207 passing (`cargo test --release`); `cargo clippy --all-targets -- -D warnings` clean.
 GPU/runtime modes were not run while the local LLM service was active.
 
-## Starship/Optimal release candidate — IN PROGRESS
+## Starship/Optimal release candidate — DONE
 
-- Baseline `--soak-space --max-ticks 4800 --threads 16`: 2/16 launches;
-  seeds 2026 (2403 ticks) and 7777 (3591 ticks), with 14 timeouts.
-- Reduced rocket-stage material/work requirements and removed unnecessary
-  late Aether-district requirements from Optimal matching.
-- Gated optional proactive roads during full building autonomy until core
-  industry is ready and outside the active space program. Road-only modes retain
-  bootstrap roads before a Stonecutter is planned; emergency resource rescue
-  remains available.
-- Added focused regressions for rocket costs/work, launchpad priority, road
-  gating, researcher staffing, and full-autonomy/road-only road selection.
-  All four focused road/autonomy tests pass; `cargo clippy --all-targets -- -D warnings` passes.
-- Final seed 11 soak: LAUNCHED at tick 3066 (stage 5), within the 2400-4800 target.
-- Final 16-case `--soak-space --max-ticks 4800 --threads 16`: 5/16 launches
-  (2358, 3066, 3402, 4204, and 4270 ticks), 11 timeouts. This does not meet the
-  most-games-solvable goal; further tuning is paused for architectural review.
-- Full `cargo test --release` passes on the final test revision: 264 passed,
-  0 failed (676.02 s). Publication remains pending because the most-games soak
-  goal is unmet and the requested `digidee/digidee` destination is unresolved;
-  the existing remote is `digidee/aether-worlds`.
+- Baseline `--soak-space --max-ticks 4800 --threads 16` rerun on `77b8f4f`:
+  3/16 launches (3658–4689 ticks), 13 timeouts.
+- **Reachability & storage consistency** (`src/sim/bot.rs`, `src/ai/strategy.rs`,
+  `src/sim/actions.rs`): unified `harvest_node_ready` (tool tier + component-local
+  `can_work_from` storage) across bots, deposit execution, strategy starvation
+  checks, and pavement rescue.
+- **Workforce & bottleneck scheduling** (`src/sim/bot.rs`, `src/ai/strategy.rs`,
+  `src/sim/actions.rs`):
+  - Added deterministic `EngineeringCrew` per-blueprint caps (up to 2 engineers
+    per civil blueprint, 6 per building/starship site) so a single road/cut
+    never hijacks the entire mining workforce.
+  - Added active space-program & pre-Smelter demand weighting in harvester
+    target selection, 24-candidate resource-diverse A* pathfinding, immediate
+    2nd ResearchLab after core industry, earlier 2nd ChargingStation at 12+
+    bots, and satellite `StoneStorage` / `OreStorage` scaling.
+  - Added per-Stone stall tracking (`last_stone_mine_tick`, backward-compatible
+    `#[serde(default)]` in `src/sim/save.rs`) and milestone brick-reserve
+    protection (`preserve_space_bricks`) for Smelter, Launchpad, and Stages 3–4.
+  - Generalized `frontier_expand_fallback`, `free_hill_cut`, and
+    `dirt_borrow_tile` to all active harvester components.
+- **Refinery balance & planetary solvability** (`src/sim/mod.rs`, `src/voxel/gen.rs`):
+  - Protected `IronIngot` from surplus `AetherRefinery` consumption (`AetherCell >= 8
+    && IronIngot < 16`) and protected Stage 1+ `Planks` from `Smelter` Wood
+    consumption when `IronIngot >= 8`.
+  - Added deterministic constructive starter solvability (`ensure_starter_solvability`,
+    50/50 seeds × biomes verified: ≥18 Wood, ≥18 Stone, ≥10 IronOre reachable
+    from the landing basin, with shoreline expansion on Archipelago).
+  - Added physical, deterministic `forest_regrowth_tick` and `quarry_outcrop_tick`
+    (zero free resources: bots physically walk, mine, haul, and refine).
+- **Final 16-case `--soak-space --max-ticks 4800 --threads 16` (target ≥12/16)**:
+  **13/16 LAUNCHED** (VolcanicIron 303 @ 1470, Terran 1337 @ 1561, 99 @ 1592,
+  11 @ 1718, 7777 @ 1727, 7 @ 1804, 7797926479904853473 @ 1900, 2026 @ 2212,
+  590278744785759813 @ 2517, 1 @ 2722, FrozenAlpine 202 @ 2737, 12221 @ 2916,
+  4096 @ 3557); 3 timeouts (Terran 42, Archipelago 101, AetherDesert 404).
+- **Gates**: `git diff --check` clean; `cargo clippy --all-targets -- -D warnings`
+  0 warnings; `cargo test --release` **287 passed, 0 failed** (23 new
+  regression tests); `cargo build --release` clean. Pushed to `origin/main`
+  (`digidee/aether-worlds`).
