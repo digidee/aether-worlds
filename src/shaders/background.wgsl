@@ -124,12 +124,20 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     let up = clamp(dir.y, -1.0, 1.0);
     let sun = normalize(sky.sun_dir.xyz); // live orbital sun direction
 
+    // The sky has no per-fragment surface position or planet-centre uniform.
+    // Use the already-uploaded local night factor to find the terminator;
+    // this preserves the SkyUniforms layout and leaves noon/deep night clean.
+    let terminator = 4.0 * night * (1.0 - night);
+    let golden_hour = smoothstep(0.02, 0.20, terminator)
+        * (1.0 - smoothstep(0.72, 0.96, night)) * (1.0 - space);
+
     // ---- Day atmosphere: rich cerulean -> warm horizon gradient (M9 Bug 5:
     // never washed-out white — deep cerulean zenith through a warm pale
     // horizon, with a gentle warm bloom around the sun's azimuth).
     let zen = vec3<f32>(0.07, 0.24, 0.70); // deep cerulean zenith
     let mid = vec3<f32>(0.16, 0.38, 0.80); // cerulean mid-sky
-    let hor = vec3<f32>(0.30, 0.50, 0.82); // warm-leaning rich horizon blue
+    var hor = vec3<f32>(0.30, 0.50, 0.82); // warm-leaning rich horizon blue
+    hor = mix(hor, vec3<f32>(0.48, 0.40, 0.32), golden_hour * 0.45);
     // Bands start BELOW the horizon line so even low-elevation sky (the
     // Alt-42 view) reads cerulean — never washed-out white. Stops are
     // pre-ACES: Narkowicz + gamma 1/2.2 lifts them back to rich blues.

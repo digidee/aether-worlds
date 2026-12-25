@@ -3,10 +3,10 @@
 //! watertight 6-face equiangular voxel sphere (24,576 tiles, no smooth globe
 //! underneath); everything happens on its surface; pulsing 3D action
 //! beacons plus [Follow AI] and the color-coded strategy feed make the
-//! Optimal / Learned AI effortless to watch. winit 0.30 loop (`run_app`) over ONE continuous
+//! Optimal effortless to watch. winit 0.30 loop (`run_app`) over ONE continuous
 //! wheel-zoom chain (16..260): close surface building -> full 360° voxel
-//! planet in orbit. Headless `--render-test` (zoom-sweep PNGs) /
-//! `--playtest` (PASS) / `--train` / `--benchmark-ai`.
+//! planet in orbit. Headless `--render-test` (zoom-sweep PNGs) and
+//! `--playtest` (PASS).
 
 mod ai;
 mod gpu;
@@ -46,7 +46,6 @@ use voxel::{Face, PlanetTheme, SEA_LEVEL, TileCoord, surface_pos_for, step_tile,
 
 const SEED: u64 = 1337;
 const PLAYTEST_SEED: u64 = 2026_1221;
-const TRAIN_SEED: u64 = 9021_0314;
 const LOGICAL: (f64, f64) = (1280.0, 720.0);
 
 fn now_secs() -> f64 {
@@ -89,126 +88,10 @@ fn main() {
         playtest();
         return;
     }
-    if let Some(i) = args.iter().position(|a| a == "--train") {
-        let generations = args
-            .get(i + 1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(20);
-        train_cli(generations);
-        return;
-    }
-    if args.iter().any(|a| a == "--benchmark-ai") {
-        benchmark_cli();
-        return;
-    }
     let seed = random_seed();
     println!("[boot] interactive universe seed {seed}");
     let event_loop = EventLoop::new().expect("event loop");
     event_loop.run_app(&mut App::new(seed)).expect("run_app");
-}
-
-// ------------------------------------------------------- M11 train + bench
-
-/// `--train [generations]`: CEM training across all cores; prints
-/// generation-by-generation mean/best, asserts strict improvement
-/// (final_best > initial_mean * 1.25) and saves the best policy.
-fn train_cli(generations: usize) {
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(8);
-    println!(
-        "[train] {generations} generations x 48 candidates x 2800-tick CRN greedy episodes on {threads} threads"
-    );
-    let report = ai::learner::train(TRAIN_SEED, generations, 48, 10, threads, 2800);
-    for g in &report.gens {
-        println!(
-            "[train] Gen {:02}: mean={} best={}",
-            g.generation,
-            score::commas(g.mean),
-            score::commas(g.best)
-        );
-    }
-    let initial = report.initial_mean;
-    let final_best = report.best_score;
-    assert!(
-        final_best > initial * 125 / 100,
-        "no clear learning: final best {final_best} <= initial mean {initial} * 1.25"
-    );
-    report
-        .best
-        .save(ai::learner::MODEL_PATH)
-        .expect("save model");
-    println!(
-        "[train] OK: initial_mean={} -> final_best={} (x{:.2}) · saved {}",
-        score::commas(initial),
-        score::commas(final_best),
-        final_best as f64 / initial.max(1) as f64,
-        ai::learner::MODEL_PATH
-    );
-}
-
-/// `--benchmark-ai`: 5 seeds x 1,200 ticks, Random Legal vs Optimal Strategy
-/// vs Learned AI (models/aether_ai.json); comparison table + asserts.
-fn benchmark_cli() {
-    let seeds = [11u64, 42, 1337, 2026, 12_221];
-    let learned = match ai::learner::Policy::load_checked(ai::learner::MODEL_PATH) {
-        Some(p) => {
-            println!("[bench] loaded learned policy from {}", ai::learner::MODEL_PATH);
-            p
-        }
-        None => {
-            println!("[bench] no current model found — training inline (20 gens)");
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(8);
-            ai::learner::train(TRAIN_SEED, 20, 48, 10, threads, 1800)
-                .best
-        }
-    };
-    let rows = ai::learner::benchmark(&seeds, 3000, &learned);
-    println!(
-        "\n{:<16} {:<38} {:>9}  {:>7} {:>7} {:>6} {:>6}",
-        "Policy", "Per-seed scores (5 x 3000t)", "Avg", "Struct", "Res", "Bots", "Tech"
-    );
-    for row in &rows {
-        println!(
-            "{:<16} {:<38} {:>9}  {:>7} {:>7} {:>6} {:>6}",
-            row.policy,
-            row.scores
-                .iter()
-                .map(|s| score::commas(*s))
-                .collect::<Vec<_>>()
-                .join(" "),
-            score::commas(row.avg()),
-            score::commas(row.breakdown.structures),
-            score::commas(row.breakdown.resources),
-            score::commas(row.breakdown.population),
-            score::commas(row.breakdown.technology),
-        );
-    }
-    let rand = rows[0].avg();
-    let opt = rows[1].avg();
-    let ai_avg = rows[2].avg();
-    assert!(opt >= rand * 16 / 10, "Optimal {opt} vs Random {rand} (x{:.2})", opt as f64 / rand.max(1) as f64);
-    assert!(ai_avg >= rand * 16 / 10, "Learned {ai_avg} vs Random {rand} (x{:.2})", ai_avg as f64 / rand.max(1) as f64);
-    println!(
-        "[bench] OK: Optimal Strategy {} = x{:.2} over Random Legal {}; Learned AI {} = x{:.2} over Random",
-        score::commas(opt),
-        opt as f64 / rand.max(1) as f64,
-        score::commas(rand),
-        score::commas(ai_avg),
-        ai_avg as f64 / rand.max(1) as f64,
-    );
-    // Learned AI should match (or beat, within 2%) the Optimal Strategy.
-    if ai_avg * 100 < opt * 98 {
-        println!(
-            "[bench] NOTE: Learned AI {} is >2% below Optimal {} — retrain more generations",
-            score::commas(ai_avg),
-            score::commas(opt)
-        );
-    }
 }
 
 // ---------------------------------------------------------------- app (windowed)
@@ -245,8 +128,6 @@ struct App {
     prev_buildings: usize,
     prev_tech: usize,
     prev_mastery: bool,
-    // ---- Milestone 10/11: learned policy (auto-loaded; Sim: Learned AI) ----
-    learned: Option<ai::learner::Policy>,
     // ---- Milestone 22 Pass B: live highway hover preview ----
     /// Hovered tile while the Highway tool is active (preview endpoint).
     hovered_tile: Option<TileCoord>,
@@ -287,7 +168,6 @@ impl App {
             prev_buildings: 0,
             prev_tech: 0,
             prev_mastery: false,
-            learned: ai::learner::Policy::load_checked(ai::learner::MODEL_PATH),
             hovered_tile: None,
             highway_preview_key: None,
             highway_preview: Vec::new(),
@@ -1149,7 +1029,6 @@ impl App {
             ..Default::default()
         };
         renderer.egui_ctx.begin_pass(raw);
-        self.hud.learned_available = self.learned.is_some();
         render::hud::draw(
             &renderer.egui_ctx,
             &self.colony,
@@ -1540,14 +1419,6 @@ impl ApplicationHandler for App {
                             self.hud.auto_roads,
                             self.hud.auto_recruit,
                         ),
-                        PlayMode::SimLearned => match &self.learned {
-                            Some(p) => {
-                                let obs = ai::learner::observe(&self.colony);
-                                let mask = ai::learner::legal_mask(&self.colony);
-                                p.greedy(&obs, &mask)
-                            }
-                            None => GameAction::Wait,
-                        },
                         PlayMode::Manual => GameAction::Wait,
                     };
                     let prefix = if self.hud.play_mode == PlayMode::SimOptimal {
@@ -2280,16 +2151,7 @@ fn playtest() {
             st15.score_hist.history.len()
         );
         assert!(!st15.feed.is_empty(), "no AI actions executed");
-        // M11 API surface checks (bin-visible).
         assert!(st15.score_hist.latest() > 0);
-        let names: Vec<&str> = ai::learner::MacroAction::ALL.iter().map(|m| m.name()).collect();
-        assert_eq!(names.len(), ai::learner::ACT_DIM);
-        let mut sorted = names.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(sorted.len(), names.len(), "duplicate macro names");
-        let z = ai::learner::Policy::zeros();
-        assert!(z.forward(&[0.0; ai::learner::OBS_DIM]).iter().all(|v| *v == 0.0));
         // Re-frame the surface camera.
         cam.focus_dir = tile_normal(colony.core_tile);
         renderer.beacons = beacons.clone();

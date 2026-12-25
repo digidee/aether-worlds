@@ -383,7 +383,7 @@ of `uni` (closure borrows vs `uni.tick`'s mutable borrow); naga
 `include_wgsl!` compiles shaders at cargo-build time, so `cargo clippy`
 already validates WGSL syntax.
 
-## Milestone 10 — Civilization Scoring, Playable Action API, Optimal Strategy, Spectator Sims & Self-Learning RL AI — DONE
+## Milestone 10 — Civilization Scoring, Playable Action API, Optimal Strategy & Spectator Sims — DONE
 
 - **Part 1 — Civ Score (`src/sim/score.rs`)**: transparent 5-category
   weighted sum over live `Colony` + `Universe` — structures (Road/Lantern
@@ -407,39 +407,14 @@ already validates WGSL syntax.
   shafts + Miner recruits, climbs Smelter → ResearchLab → ToolFoundry →
   PowerPlant/Pylon → MineLift → Depot, scales the workforce, paves roads,
   then Launchpad + ColonyShips once OrbitalRocketry lands. HUD gains a
-  **Play** selector (`Manual` / `Sim: Optimal` / `Sim: Learned AI`) — in
+  **Play** selector (`Manual` / `Sim: Optimal`) — in
   sim modes the AI plays every 8 sim ticks through the same API while the
   player watches (orbit/zoom/slice/`1×`-`8×` speed, Numpad4 = 8×); a
   top-right **Civilization Score card** shows the big score, category
   breakdown, cyan sparkline and the last 4 executed actions.
-- **Part 4 — Self-Learning RL (`src/ai/learner.rs`)**: genuine pure-Rust
-  MLP policy 24 → 32 tanh → 14 (`OBS_DIM 24` normalized stockpiles /
-  building counts / bots / tier / techs / planets / mined voxels;
-  `ACT_DIM 14` macros mapped 1:1 to `GameAction`; illegal/unaffordable
-  macros masked before softmax, Wait fallback). Training = Cross-Entropy
-  Method over `std::thread::scope` (24 threads): sample 24 candidates
-  around the elite mean, 600-tick headless episodes, top-6 elites,
-  sigma ×0.78/gen. `--train [gens]` prints per-generation mean/best,
-  asserts final_best > initial_mean ×1.25, saves `models/aether_ai.json`
-  (auto-loaded by `[Sim: Learned AI]`); `--benchmark-ai` runs 5 seeds ×
-  800 ticks Random vs Optimal vs Learned (greedy).
-- **Benchmark (5 seeds × 800 t, release)**:
-
-  | Policy | Avg | Struct | Res | Bots | Tech | Empire |
-  |---|---:|---:|---:|---:|---:|---:|
-  | Random Legal | 3,289 | 655 | 189 | 330 | 0 | 500 |
-  | Optimal Strategy | 5,310 | 730 | 180 | 365 | 3,516 | 500 |
-  | Learned AI | 5,162 | 475 | 187 | 295 | 3,644 | 500 |
-
-  Optimal ×1.61 and Learned ×1.57 over Random (asserts at ×1.2).
-- **Training run** (`--train 20`, 24 threads, 2 m 04 s): Gen 00
-  mean 3,573 / best 4,583 → Gen 19 mean 4,331 / best 4,638; final best
-  4,660 = ×1.30 over the initial mean (assert ×1.25); model saved.
 - Gates: clippy `-D warnings` clean; **135 tests** release (new: score
   weights/monotonicity/history, action legality + costs + cap, strategy
-  progression, MLP shapes/roundtrip, mask boot state, mini-CEM
-  convergence, JSON roundtrip); release build; `--train 20` +
-  `--benchmark-ai`; `--render-test` 8/8 PNGs; `--playtest` PASS incl.
+  progression); release build; `--render-test` 8/8 PNGs; `--playtest` PASS incl.
   §15 spectator run (civ score 7,908 → 10,625, bots 4 → 8, zones 4) +
   `screenshots/playtest_sim_mode.png` (score card + sparkline + feed).
 
@@ -559,8 +534,7 @@ filler; the entire codebase is now 100% focused on the ONE 360° voxel planet.
   AetherPower 90 / PlanetaryUnity 130) with `Tech::description()`; `BotKind::Builder`
   removed; `GameAction::LaunchColonyShip` removed; `CivScore` = 4 planetary
   categories; `Colony::new(seed)` is the single clean constructor.
-- AI: `OptimalAgent` + learner take `&Colony` only; OBS 24 / ACT 17
-  (`MacroAction::ALL` ≡ `GameAction::ALL` 1:1); quest 10 = 3 cities +
+- AI: `OptimalAgent` takes `&Colony` only; quest 10 = 3 cities +
   PlanetaryUnity; `all_quests()` helper added for the Colony Overview dialog.
 - HUD: galaxy buttons / Empire score row removed; tech panel now shows each tech's
   description + unlocks; Quests X/10 line added; planet card -> Colony card.
@@ -672,8 +646,7 @@ Tests: 108 (new in M6: voxel::raycast 3, sim::terraform 5, camera NDC projection
   a backward-compatible serde default. Demolition, resource spending, and
   save/load cannot rewind an earned quest.
 - Add exact missing-resource/technology and capacity explanations to disabled
-  build and recruitment buttons. Learned AI is unavailable until a policy is
-  loaded; Manual and Optimal remain the primary controls.
+  build and recruitment buttons. Manual and Optimal remain the primary controls.
 - Add F2 full-screen globe map, preserve F1 cinema mode, and make Escape close
   cinema, full-screen map, overview, evolution lab, and mission-summary windows
   before clearing selection or quitting.
@@ -721,3 +694,30 @@ GPU/runtime modes were not run while the local LLM service was active.
   0 warnings; `cargo test --release` **287 passed, 0 failed** (23 new
   regression tests); `cargo build --release` clean. Pushed to `origin/main`
   (`digidee/aether-worlds`).
+
+## Polish Pass — Fast Tests, Learned AI Retirement, Bridge Reuse & WGSL Shader Upgrades — DONE
+
+- **Test-suite speed & cleanup**: marked `probe_population_trajectory` in
+  `src/ai/soak.rs` as `#[ignore]` (still runnable via `-- --ignored`), cutting
+  full `cargo test --release` from ~38 min to **63 s**; retired `Learned AI`
+  (`src/ai/learner.rs`, `models/aether_ai.json`, and HUD/CLI plumbing) so
+  `Manual` and `Optimal` remain crisp.
+- **Single-lane bridge reuse & compact-island regrowth**:
+  - `road_line_from` (`src/sim/actions.rs`) keeps existing infrastructure at
+    cost `1` and prices new water bridges/fills at `16`, funneling routes across
+    existing ocean bridges instead of laying parallel mega-bridges.
+  - `open_surface_candidate` (`src/sim/mod.rs`) falls back to reachable
+    component tiles (`2..=24`, any ramp/road elevation) on compact islands;
+    `--soak-space --max-ticks 4800 --threads 16` hits **12/16 launches**
+    including **Archipelago 101 @ 3730** and **Terran 42 reaching Stage 2**
+    (15/16 Launchpads; fast launches down to 1286 ticks).
+- **WGSL graphics upgrades** (`src/shaders/{voxel,entity,background}.wgsl`):
+  - Radial cliff-wall sedimentary rock stratification, spherical hemisphere
+    ambient (`dot(n, up)`), and restrained top-face specular glint on
+    bright/icy/mineral surfaces.
+  - Sun-tinted Fresnel rim lighting (`0.16..0.22`) on `.glb` models for crisp
+    silhouettes day and night.
+  - Golden-hour dawn/dusk sun and horizon-haze warmth calibrated for ACES + bloom.
+- **Gates**: `git diff --check` clean; `cargo clippy --all-targets -- -D warnings`
+  0 warnings; `cargo test --release` **278 passed, 0 failed, 1 ignored (63.36 s)**;
+  `cargo build --release` clean. Pushed to `origin/main`.

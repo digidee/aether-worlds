@@ -1,5 +1,4 @@
-//! M10 AI: Optimal Heuristic Strategy + Self-Learning Neural Policy (CEM).
+//! AI: Optimal heuristic strategy and CPU-only space-program soak harness.
 
-pub mod learner;
 pub mod soak;
 pub mod strategy;

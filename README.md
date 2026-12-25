@@ -17,7 +17,7 @@ Land a colony core on a procedurally generated voxel planet. Sculpt the terrain 
 - **Production economy**: storages, Sawmill, Workshop, Stonecutter, Smelter, Aether Refinery, Research Lab, Chargers, satellite City Hubs and a Launchpad, all driven by a tech tree and a 10-step quest line.
 - **Evolving bot colony**: Miner, Hauler and Researcher roles. Bots have genes, age, reproduce and drift, and the population is ranked by fitness. Battery and charger logistics matter.
 - **Space program**: four Starship stages through to a full liftoff, then on to a new planet.
-- **Play modes**: `Manual` (you plan everything), `Optimal` (a scripted strategy agent plays) and `Learned AI` (an experimental trained agent).
+- **Play modes**: `Manual` (you plan everything) and `Optimal` (a scripted strategy agent plays).
 - **Presentation**: HDR bloom with ACES tonemapping, shadows, clouds, atmosphere halo, procedural `cpal` audio at 48 kHz, and an `egui` HUD (Colony Overview, Evolution Lab, Insights, Globe Map, Civ Score).
 - **Biomes**: Terran, Archipelago, FrozenAlpine, VolcanicIron and AetherDesert.
 
@@ -50,7 +50,6 @@ cargo run --release
 | `--playtest` | Scripted end-to-end smoke test, writes `screenshots/playtest_*.png` | yes (headless) |
 | `--render-test` | Offscreen render checks | yes (headless) |
 | `--soak-space [--seed <u64> --theme <name>]` | Parallel CPU-only soak of the Optimal agent across seeds and biomes. Reports milestone ticks up to Starship liftoff. | **no** |
-| `--train` / `--benchmark-ai` | Train / benchmark the Learned AI agent | yes |
 
 ### Quality gates
 
@@ -83,7 +82,7 @@ src/
   voxel/         block types, world gen, greedy mesher, raycasting
   sim/           colony sim: bots, buildings, economy, tech, pathfinding,
                  terraform, actions (engineering), score, insights, save/load
-  ai/            Optimal strategy agent, learned agent, CPU soak harness
+  ai/            Optimal strategy agent and CPU soak harness
   render/        camera, chunks, globe, entities, models, post-FX, HUD
   audio/         procedural cpal audio
   shaders/       WGSL

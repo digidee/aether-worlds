@@ -1,5 +1,5 @@
 //! M12 Complete Playable Action API: ONE unified `GameAction` interface used
-//! identically by human HUD clicks, the Optimal Strategy and the Learned AI —
+//! identically by human HUD clicks and the Optimal Strategy —
 //! every action strictly checks real game rules + resource costs (zero
 //! cheating, zero free resources). Surface-only (no digging):
 //!
@@ -32,11 +32,10 @@ use crate::sim::score;
 use crate::sim::Colony;
 use crate::voxel::TileCoord;
 
-/// One playable macro action (human / Optimal / Learned AI share this exact
+/// One playable macro action (human / Optimal share this exact
 /// interface — no side channels).
 ///
-/// M21: `BuildRocketStage` is a NON-macro action (NOT in `GameAction::ALL`,
-/// so `ACT_DIM` stays 17 and `src/ai/learner.rs` remains 100% intact) —
+/// M21: `BuildRocketStage` is a NON-macro action (NOT in `GameAction::ALL`) —
 /// the OptimalAgent / player use it to physically assemble the 4-stage
 /// Colony Starship on the Launchpad tile.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -51,7 +50,7 @@ pub enum GameAction {
 }
 
 impl GameAction {
-    #[allow(dead_code)] // spec surface: 1:1 with learner MacroAction::ALL
+    #[allow(dead_code)] // Shared action API surface; exercised by unit tests.
     pub const ALL_BUILDINGS: [Building; 12] = [
         Building::WoodStorage,
         Building::Sawmill,
@@ -67,7 +66,7 @@ impl GameAction {
         Building::ChargingStation,
     ];
 
-    #[allow(dead_code)] // spec surface: 1:1 with learner MacroAction::ALL
+    #[allow(dead_code)] // Shared action API surface; exercised by unit tests.
     pub const ALL: [GameAction; 17] = [
         GameAction::Wait,
         GameAction::PlaceBuilding(Building::WoodStorage),
@@ -812,8 +811,9 @@ fn build_rocket_stage(colony: &mut Colony) -> ActionResult {
 /// an unconnected `CityHub` to the capital highway), BFS seeds only from
 /// `core_tile` + existing `Road` tiles.
 /// Shortest civil-engineering corridor from the road network to `target`.
-/// Prefers flat ground (cost 1), bridges/valleys (cost 2), 1-step ramps (cost 3),
-/// and cuttable/tunnelable hills (cost 5), while routing AROUND un-minable
+/// Prefers flat ground and existing infrastructure (cost 1), dry dips (cost 2),
+/// new water bridges/fills (cost 16), 1-step ramps (cost 3), and
+/// cuttable/tunnelable hills (cost 5), while routing AROUND un-minable
 /// mountain peaks (cost 50) when the colony does not yet have a pickaxe!
 fn road_line_from(
     colony: &Colony,
@@ -898,6 +898,11 @@ fn road_line_from(
             heap.push(Reverse((0, t_tile)));
         }
     }
+    let building_tiles: std::collections::HashSet<TileCoord> = colony
+        .buildings
+        .iter()
+        .map(|b| b.tile)
+        .collect();
     let mut pops = 0usize;
     while let Some(Reverse((cost, c))) = heap.pop() {
         if pops >= max_pops {
@@ -918,15 +923,24 @@ fn road_line_from(
             let h = colony.world.height(n);
             let can_cut = crate::sim::tools::ToolInventory::can_mine(tier, colony.world.surface_block(n));
             let existing_deck = colony.road_decks.contains_key(&n) && knowledge.is_reachable(n);
-            let mut step_w: u32 = if existing_deck || (h == deck_h && !colony.world.is_water(n)) {
-                1 // existing deck or flat ground
+            let existing_infrastructure = existing_deck
+                || (knowledge.is_reachable(n)
+                    && (colony.tunnels.contains_key(&n) || building_tiles.contains(&n)));
+            let mut step_w: u32 = if existing_infrastructure
+                || (h == deck_h && !colony.world.is_water(n))
+            {
+                1 // existing pavement/building or flat ground
             } else if h < deck_h {
                 // Fill also reclaims water. A causeway may rise at
                 // most six layers, and it must have real Dirt/Stone available.
-                if bricks_avail
-                    || (deck_h.saturating_sub(h) <= 6 && fill_avail)
-                {
-                    2 // bridgeable viaduct / fillable dip or water causeway
+                if bricks_avail || (deck_h.saturating_sub(h) <= 6 && fill_avail) {
+                    if colony.world.is_water(n) {
+                        // A new bridge is expensive: strongly prefer any
+                        // existing bridge instead of opening a parallel lane.
+                        16
+                    } else {
+                        2 // bridgeable dry viaduct / fillable dip
+                    }
                 } else {
                     90 // NO bricks AND no fill material: un-crossable dip!
                 }
@@ -3041,6 +3055,87 @@ mod tests {
             path.iter().all(|&tile| c.is_tile_discovered(tile)),
             "road corridor used undiscovered tiles: {:?}",
             path
+        );
+    }
+
+    #[test]
+    fn road_line_reuses_existing_water_bridge_instead_of_parallel_lane() {
+        use crate::voxel::step_tile;
+
+        let mut c = boot();
+        let core = c.core_tile;
+        let deck = c.world.height(core);
+        // Make a four-tile ocean channel with dry shores on either side.
+        c.world.heights.fill(crate::voxel::SEA_LEVEL - 1);
+        for du in -1..=0 {
+            for dv in -4..=4 {
+                c.world.set_height(step_tile(core, du, dv), deck);
+            }
+        }
+        for du in 5..=6 {
+            for dv in -4..=4 {
+                c.world.set_height(step_tile(core, du, dv), deck);
+            }
+        }
+        for du in 1..=4 {
+            for dv in -4..=4 {
+                c.world.set_height(step_tile(core, du, dv), crate::voxel::SEA_LEVEL - 1);
+            }
+        }
+        c.world.sync_solid_from_heights();
+        c.world.overlay.clear();
+        c.world.nodes.clear();
+        c.buildings.retain(|b| b.kind == Building::ColonyCore);
+        c.blueprints.clear();
+        c.road_decks.clear();
+        c.tunnels.clear();
+        c.filled_tiles.clear();
+        c.bots.clear();
+        c.discovered.fill(255);
+
+        // The existing bridge is two tiles sideways from the target's landing
+        // point. With no living harvesters, satellite-road seeding is disabled,
+        // so this exercises the water-step cost rather than a zero-cost seed.
+        let bridge: Vec<TileCoord> = (1..=4)
+            .map(|du| step_tile(core, du, -2))
+            .collect();
+        for &tile in &bridge {
+            c.buildings.push(crate::sim::buildings::Placed {
+                kind: Building::Road,
+                tile,
+            });
+            c.road_decks.insert(tile, deck);
+        }
+        c.stockpile.add(Resource::StoneBrick, 100);
+        c.sculpt_epoch += 1;
+        c.sync_reachable();
+        let target = step_tile(core, 5, 0);
+        assert_eq!(target.face_dist(step_tile(core, 5, -2)), 2);
+
+        let path = road_line_from(
+            &c,
+            &crate::sim::bot::PlanningKnowledge::new(&c),
+            target,
+            true,
+            false,
+            false,
+            10_000,
+        );
+        assert!(!path.is_empty(), "no corridor to the far shore");
+        assert!(
+            bridge.iter().all(|tile| path.contains(tile)),
+            "route did not reuse the existing bridge: {path:?}"
+        );
+        let new_water: Vec<TileCoord> = path
+            .iter()
+            .copied()
+            .filter(|&tile| {
+                c.world.is_water(tile) && !c.road_decks.contains_key(&tile)
+            })
+            .collect();
+        assert!(
+            new_water.is_empty(),
+            "route laid a parallel water bridge: {new_water:?}"
         );
     }
 

@@ -82,13 +82,12 @@ impl Tool {
     }
 }
 
-/// Play modes: human manual play vs. the two spectator AI modes.
+/// Play modes: human manual play vs. the spectator AI mode.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum PlayMode {
     #[default]
     Manual,
     SimOptimal,
-    SimLearned,
 }
 
 impl PlayMode {
@@ -96,7 +95,6 @@ impl PlayMode {
         match self {
             PlayMode::Manual => "Manual",
             PlayMode::SimOptimal => "Optimal",
-            PlayMode::SimLearned => "Learned AI",
         }
     }
 }
@@ -552,10 +550,8 @@ pub struct HudState {
     /// App consumes + clears (Home button -> glide back to the colony).
     pub home_request: bool,
     // ---- M10/M11 spectator + strategy visibility ----
-    /// Play Mode selector (Manual / Optimal / Learned AI).
+    /// Play Mode selector (Manual / Optimal).
     pub play_mode: PlayMode,
-    /// Whether a trained learned policy is loaded in the app.
-    pub learned_available: bool,
     /// Rolling civ-score history (sampled every 10 ticks by the app).
     pub score_hist: score::ScoreHistory,
     /// [Follow AI] camera toggle (ON by default in spectator modes).
@@ -677,23 +673,13 @@ fn speed_plus_one(current: u32) -> u32 {
 /// Colored toggle button (active = amber). Returns the raw egui Response
 /// so callers can read `.clicked()` and hang hover tooltips on it.
 fn toggle_btn(ui: &mut egui::Ui, active: bool, text: &str) -> egui::Response {
-    toggle_btn_enabled(ui, active, text, true)
-}
-
-fn toggle_btn_enabled(
-    ui: &mut egui::Ui,
-    active: bool,
-    text: &str,
-    enabled: bool,
-) -> egui::Response {
     if active {
-        ui.add_enabled(
-            enabled,
+        ui.add(
             egui::Button::new(RichText::new(text).color(Color32::from_rgb(10, 14, 22)).strong())
                 .fill(Color32::from_rgb(110, 195, 255)),
         )
     } else {
-        ui.add_enabled(enabled, egui::Button::new(RichText::new(text)))
+        ui.add(egui::Button::new(RichText::new(text)))
     }
 }
 
@@ -997,9 +983,8 @@ pub fn draw(
         }
         sep(ui);
         ui.label("Play:");
-        for mode in [PlayMode::Manual, PlayMode::SimOptimal, PlayMode::SimLearned] {
-            let available = mode != PlayMode::SimLearned || st.learned_available;
-            let resp = toggle_btn_enabled(ui, st.play_mode == mode, mode.label(), available);
+        for mode in [PlayMode::Manual, PlayMode::SimOptimal] {
+            let resp = toggle_btn(ui, st.play_mode == mode, mode.label());
             if resp.clicked() {
                 st.play_mode = mode;
                 // M20: Play Mode buttons double as 1-click autonomy presets.
@@ -1014,72 +999,63 @@ pub fn draw(
                         st.auto_roads = true;
                         st.auto_recruit = true;
                     }
-                    PlayMode::SimLearned => {}
                 }
                 // Follow AI defaults ON when switching to a spectator mode.
                 if mode != PlayMode::Manual {
                     st.follow_ai = true;
                 }
             }
-            let tip = if !available {
-                "Learned AI unavailable: no trained policy is loaded. Use Optimal or Manual."
-            } else {
-                match mode {
-                    PlayMode::Manual => "You place every building and tool directly. Auto toggles are off.",
-                    PlayMode::SimOptimal => "Optimal AI mines, hauls, researches and builds automatically.",
-                    PlayMode::SimLearned => "Use the loaded learned policy to automate the colony.",
-                }
+            let tip = match mode {
+                PlayMode::Manual => "You place every building and tool directly. Auto toggles are off.",
+                PlayMode::SimOptimal => "Optimal AI mines, hauls, researches and builds automatically.",
             };
-            resp.on_hover_text(tip).on_disabled_hover_text(tip);
+            resp.on_hover_text(tip);
         }
-        // M20: modular autonomy toggles beside the Play modes (hidden for
-        // Learned AI — its learned policy drives everything).
-        if st.play_mode != PlayMode::SimLearned {
-            // If code switched to Optimal programmatically with all 3 flags still
-            // false (e.g. playtest), honor Optimal by enabling all three.
-            if st.play_mode == PlayMode::SimOptimal
-                && !st.auto_build
-                && !st.auto_roads
-                && !st.auto_recruit
-            {
-                st.auto_build = true;
-                st.auto_roads = true;
-                st.auto_recruit = true;
-            }
-            sep(ui);
-            ui.label("Auto:");
-            let mut auto_changed = false;
-            if toggle_btn(ui, st.auto_build, "Build")
-                .on_hover_text("Auto-place buildings, Chargers, Labs & satellite CityHubs")
-                .clicked()
-            {
-                st.auto_build = !st.auto_build;
-                auto_changed = true;
-            }
-            if toggle_btn(ui, st.auto_roads, "Roads")
-                .on_hover_text("Auto-plan highways, bridges, cuts, fills & tunnels")
-                .clicked()
-            {
-                st.auto_roads = !st.auto_roads;
-                auto_changed = true;
-            }
-            if toggle_btn(ui, st.auto_recruit, "Bots")
-                .on_hover_text("Auto-recruit Miners, Haulers & Researchers")
-                .clicked()
-            {
-                st.auto_recruit = !st.auto_recruit;
-                auto_changed = true;
-            }
-            if auto_changed {
-                // Keep PlayMode in sync: ANY toggle ON => Optimal, ALL OFF => Manual.
-                st.play_mode = if st.auto_build || st.auto_roads || st.auto_recruit {
-                    PlayMode::SimOptimal
-                } else {
-                    PlayMode::Manual
-                };
-            }
+        // M20: modular autonomy toggles beside the Play modes.
+        // If code switched to Optimal programmatically with all 3 flags still
+        // false (e.g. playtest), honor Optimal by enabling all three.
+        if st.play_mode == PlayMode::SimOptimal
+            && !st.auto_build
+            && !st.auto_roads
+            && !st.auto_recruit
+        {
+            st.auto_build = true;
+            st.auto_roads = true;
+            st.auto_recruit = true;
         }
-        // M16 P2: [Follow] only matters when autonomy or Learned AI is active.
+        sep(ui);
+        ui.label("Auto:");
+        let mut auto_changed = false;
+        if toggle_btn(ui, st.auto_build, "Build")
+            .on_hover_text("Auto-place buildings, Chargers, Labs & satellite CityHubs")
+            .clicked()
+        {
+            st.auto_build = !st.auto_build;
+            auto_changed = true;
+        }
+        if toggle_btn(ui, st.auto_roads, "Roads")
+            .on_hover_text("Auto-plan highways, bridges, cuts, fills & tunnels")
+            .clicked()
+        {
+            st.auto_roads = !st.auto_roads;
+            auto_changed = true;
+        }
+        if toggle_btn(ui, st.auto_recruit, "Bots")
+            .on_hover_text("Auto-recruit Miners, Haulers & Researchers")
+            .clicked()
+        {
+            st.auto_recruit = !st.auto_recruit;
+            auto_changed = true;
+        }
+        if auto_changed {
+            // Keep PlayMode in sync: ANY toggle ON => Optimal, ALL OFF => Manual.
+            st.play_mode = if st.auto_build || st.auto_roads || st.auto_recruit {
+                PlayMode::SimOptimal
+            } else {
+                PlayMode::Manual
+            };
+        }
+        // M16 P2: [Follow] only matters when autonomy is active.
         if st.play_mode != PlayMode::Manual {
             sep(ui);
             if toggle_btn(ui, st.follow_ai, "Follow")
@@ -1410,9 +1386,6 @@ pub fn draw(
             // ---- AI strategy: Goal + Colony counts + milestones ----
             if st.play_mode == PlayMode::SimOptimal {
                 let goal = crate::ai::strategy::OptimalAgent::current_goal(colony);
-                ui.label(RichText::new(format!("Goal: {goal}")).color(Color32::from_rgb(140, 230, 160)));
-            } else if st.play_mode == PlayMode::SimLearned {
-                let goal = crate::ai::learner::learned_goal(colony);
                 ui.label(RichText::new(format!("Goal: {goal}")).color(Color32::from_rgb(140, 230, 160)));
             }
             let count = |k: Building| colony.buildings.iter().filter(|b| b.kind == k).count();
@@ -5124,7 +5097,6 @@ impl Default for HudState {
             tick_rate: 4.0,
             home_request: false,
             play_mode: PlayMode::SimOptimal,
-            learned_available: false,
             score_hist: score::ScoreHistory::default(),
             follow_ai: true,
             feed: Vec::new(),

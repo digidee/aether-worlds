@@ -1732,9 +1732,12 @@ impl Colony {
         quests::advance(self);
     }
 
-    /// Deterministically choose an open, discovered tile on the hub's flat
-    /// reachable component. The caller adds the surface node after the
-    /// navigation borrows end, so adding a mineral voxel cannot alias `self`.
+    /// Deterministically choose an open, discovered tile on the hub's
+    /// reachable component. First prefer the hub's flat elevation; if a compact
+    /// island has no such tile, search the whole component (including ramps,
+    /// roads and tunnels at other elevations). The caller adds the surface node
+    /// after the navigation borrows end, so adding a mineral voxel cannot alias
+    /// `self`.
     fn open_surface_candidate(
         &self,
         hub: TileCoord,
@@ -1743,34 +1746,52 @@ impl Colony {
     ) -> Option<TileCoord> {
         let ramps = self.ramp_tiles();
         let nav = self.nav_layers_with(&ramps);
-        let hub_elevation = pathfinding::walk_elevation(&self.world, hub, &nav)?;
+        let hub_elevation = pathfinding::walk_elevation(&self.world, hub, &nav);
+        let is_open = |tile: TileCoord| {
+            self.is_tile_discovered(tile)
+                && self.is_reachable(tile)
+                && self.same_component(hub, tile)
+                && !self.world.is_water(tile)
+                && !matches!(
+                    self.world.surface_block(tile),
+                    crate::voxel::block::Block::Water
+                        | crate::voxel::block::Block::Lava
+                )
+                && self.world.node_at(tile).is_none()
+                && !self.buildings.iter().any(|b| b.tile == tile)
+                && !self.road_decks.contains_key(&tile)
+                && !self.tunnels.contains_key(&tile)
+                && !self.blueprints.iter().any(|bp| bp.tile == tile)
+                && !self.filled_tiles.contains(&tile)
+        };
         let mut candidates = Vec::new();
-        for u in 0..crate::voxel::FACE_N {
-            for v in 0..crate::voxel::FACE_N {
-                let tile = TileCoord::new(hub.face, u, v);
-                let distance = tile.face_dist(hub);
-                if !(min_distance..=20).contains(&distance)
-                    || !self.is_tile_discovered(tile)
-                    || !self.is_reachable(tile)
-                    || !self.same_component(hub, tile)
-                    || pathfinding::walk_elevation(&self.world, tile, &nav)
-                        != Some(hub_elevation)
-                    || self.world.is_water(tile)
-                    || matches!(
-                        self.world.surface_block(tile),
-                        crate::voxel::block::Block::Water
-                            | crate::voxel::block::Block::Lava
-                    )
-                    || self.world.node_at(tile).is_some()
-                    || self.buildings.iter().any(|b| b.tile == tile)
-                    || self.road_decks.contains_key(&tile)
-                    || self.tunnels.contains_key(&tile)
-                    || self.blueprints.iter().any(|bp| bp.tile == tile)
-                    || self.filled_tiles.contains(&tile)
-                {
-                    continue;
+        if let Some(hub_elevation) = hub_elevation {
+            for u in 0..crate::voxel::FACE_N {
+                for v in 0..crate::voxel::FACE_N {
+                    let tile = TileCoord::new(hub.face, u, v);
+                    let distance = tile.face_dist(hub);
+                    if (min_distance..=20).contains(&distance)
+                        && pathfinding::walk_elevation(&self.world, tile, &nav)
+                            == Some(hub_elevation)
+                        && is_open(tile)
+                    {
+                        candidates.push(tile);
+                    }
                 }
-                candidates.push(tile);
+            }
+        }
+        if candidates.is_empty() {
+            // Small islands and multi-elevation hubs may have no open tile at
+            // the hub's exact elevation. Use any reachable component tile,
+            // while retaining all infrastructure and hazard exclusions above.
+            for u in 0..crate::voxel::FACE_N {
+                for v in 0..crate::voxel::FACE_N {
+                    let tile = TileCoord::new(hub.face, u, v);
+                    let distance = tile.face_dist(hub);
+                    if (2..=24).contains(&distance) && is_open(tile) {
+                        candidates.push(tile);
+                    }
+                }
             }
         }
         if candidates.is_empty() {
@@ -1810,7 +1831,7 @@ impl Colony {
                 .iter()
                 .filter(|node| {
                     node.kind == crate::voxel::block::Block::Wood
-                        && node.tile.face_dist(hub) <= 20
+                        && node.tile.face_dist(hub) <= 24
                         && self.is_tile_discovered(node.tile)
                         && self.can_work_from(hub, node.tile)
                 })
@@ -1859,7 +1880,7 @@ impl Colony {
                 .iter()
                 .filter(|node| {
                     node.kind == crate::voxel::block::Block::Stone
-                        && node.tile.face_dist(hub) <= 20
+                        && node.tile.face_dist(hub) <= 24
                         && self.is_tile_discovered(node.tile)
                         && self.can_work_from(hub, node.tile)
                 })
@@ -3195,6 +3216,94 @@ mod tests {
         let outcrop = cliff.world.nodes.last().unwrap();
         assert_eq!(outcrop.kind, Block::Stone);
         assert!(cliff.can_work_from(core, outcrop.tile));
+    }
+
+    #[test]
+    fn regrowth_and_quarry_use_component_fallback_on_compact_island() {
+        let mut c = Colony::new(11);
+        let core = c.core_tile;
+        let deck = c.world.height(core);
+        // A dry radius-3 island with a cliff ring at radius 4 and ocean beyond
+        // it. The old exact-elevation search had no candidates at distance 5+.
+        c.world.heights.fill(crate::voxel::SEA_LEVEL - 1);
+        for du in -4..=4 {
+            for dv in -4..=4 {
+                let tile = step_tile(core, du, dv);
+                let distance = tile.face_dist(core);
+                let height = if distance <= 3 {
+                    deck
+                } else if distance == 4 {
+                    deck + 1
+                } else {
+                    crate::voxel::SEA_LEVEL - 1
+                };
+                c.world.set_height(tile, height);
+            }
+        }
+        c.world.sync_solid_from_heights();
+        c.world.overlay.clear();
+        c.world.nodes.clear();
+        c.buildings.retain(|b| b.kind == Building::ColonyCore);
+        let building = step_tile(core, 2, 0);
+        let road = step_tile(core, 0, 2);
+        c.buildings.push(Placed {
+            kind: Building::Stonecutter,
+            tile: building,
+        });
+        c.buildings.push(Placed {
+            kind: Building::Road,
+            tile: road,
+        });
+        c.road_decks.clear();
+        c.road_decks.insert(road, deck);
+        c.tunnels.clear();
+        c.blueprints.clear();
+        c.filled_tiles.clear();
+        c.discovered.fill(255);
+        c.bots.clear();
+        c.stockpile.counts.clear();
+        c.sculpt_epoch += 1;
+        c.sync_reachable();
+
+        c.tick_count = 240;
+        c.forest_regrowth_tick();
+        assert_eq!(c.world.nodes.len(), 1, "compact island Wood did not regrow");
+        let wood = c.world.nodes[0];
+        assert_eq!(wood.kind, Block::Wood);
+        assert!((2..=3).contains(&wood.tile.face_dist(core)));
+        assert!(c.can_work_from(core, wood.tile));
+        assert!(!c.world.is_water(wood.tile));
+        assert!(c.is_tile_discovered(wood.tile));
+
+        c.tick_count = 320;
+        c.quarry_outcrop_tick();
+        assert_eq!(c.world.nodes.len(), 2, "compact island Stone did not regrow");
+        let stone = c
+            .world
+            .nodes
+            .iter()
+            .find(|node| node.kind == Block::Stone)
+            .copied()
+            .expect("quarry outcrop");
+        assert!((2..=3).contains(&stone.tile.face_dist(core)));
+        assert!(c.can_work_from(core, stone.tile));
+        assert!(!c.world.is_water(stone.tile));
+        assert!(c.is_tile_discovered(stone.tile));
+
+        // Neither regrowth pass may put a node on construction or pavement.
+        assert!(c.world.nodes.iter().all(|node| {
+            node.tile != building
+                && node.tile != road
+                && !c.road_decks.contains_key(&node.tile)
+        }));
+        assert!(c
+            .buildings
+            .iter()
+            .any(|b| b.kind == Building::Stonecutter && b.tile == building));
+        assert!(c
+            .buildings
+            .iter()
+            .any(|b| b.kind == Building::Road && b.tile == road));
     }
 
     /// 500-tick soak: bots mine real surface nodes, carry them to

@@ -982,6 +982,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "15,000-tick diagnostic probe; run with -- --ignored"]
     fn probe_population_trajectory() {
         // TEMP DIAGNOSTIC (not a fix): trace bot population dynamics over a
         // full AI-driven run to explain the ~12-bot plateau in advanced ages.

@@ -146,7 +146,10 @@ fn apply_mist(col: vec3<f32>, wpos: vec3<f32>, vis: f32, local_night: f32, twili
 @fragment
 fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     let n = normalize(i.nrm);
+    let up = normalize(i.wpos);
     let sun = normalize(g.sun_dir.xyz);
+    let sun_elev = dot(up, sun);
+    let view_dir = normalize(g.cam_pos.xyz - i.wpos);
     let ndl = max(dot(n, sun), 0.0);
     let fog_vis = sample_fog_vis(i.wpos);
     if (fog_vis < 128.0 / 255.0) {
@@ -154,21 +157,34 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     }
     var local_night = g.params.y;
     var twilight = 0.0;
+    var golden_hour = 0.0;
     if (g.era_tint.w > 0.5) {
-        let up = normalize(i.wpos);
-        let sun_elev = dot(up, sun);
         local_night = smoothstep(0.16, -0.16, sun_elev);
         twilight = exp(-pow(sun_elev * 5.5, 2.0));
+        golden_hour = smoothstep(-0.12, 0.04, sun_elev)
+            * (1.0 - smoothstep(0.28, 0.42, sun_elev));
     }
     // M13: crisper hemisphere ambient + directional sun (vivid palette).
     // M19 Pass B: ambient + sun gently tinted by the planetary era.
-    let hemi = mix(vec3<f32>(0.14, 0.19, 0.28), vec3<f32>(0.30, 0.38, 0.52), n.y * 0.5 + 0.5);
+    let hemi = mix(vec3<f32>(0.14, 0.19, 0.28), vec3<f32>(0.30, 0.38, 0.52), dot(n, up) * 0.5 + 0.5);
     var amb = mix(hemi, hemi * 0.30, local_night) * g.era_tint.rgb;
     let sun_i = mix(0.95, 0.14, local_night);
     var sun_col = vec3<f32>(1.0, 0.94, 0.82) * g.era_tint.rgb;
     amb = amb + vec3<f32>(1.0, 0.48, 0.22) * twilight * 0.12;
-    sun_col = sun_col + vec3<f32>(1.0, 0.48, 0.22) * twilight * 0.65;
+    sun_col = mix(sun_col, vec3<f32>(1.0, 0.72, 0.42) * g.era_tint.rgb, golden_hour * 0.82);
+    sun_col = sun_col + vec3<f32>(1.0, 0.48, 0.22) * twilight * 0.12;
     var col = i.color * (amb + sun_col * ndl * sun_i);
+
+    // Sun-tinted Fresnel rim: warm on the lit edge, a restrained cool fill
+    // on the shadow edge. The 0.16..0.22 range is deliberately below the
+    // bloom threshold so silhouettes stay readable without white blowout.
+    let fresnel = pow(1.0 - max(dot(n, view_dir), 0.0), 3.0);
+    let rim_mod = max(dot(n, sun) * 0.5 + 0.5, 0.15);
+    let rim_sun = mix(sun_col, vec3<f32>(0.55, 0.66, 0.98) * g.era_tint.rgb, local_night);
+    let rim_color = mix(vec3<f32>(0.16, 0.28, 0.52), rim_sun, rim_mod);
+    let rim_strength = 0.16 + 0.06 * rim_mod;
+    col = col + rim_color * fresnel * rim_strength;
+
     // M13: additive emissive glow, boosted at night.
     col = col + i.emissive * mix(0.7, 2.0, local_night);
     col = apply_mist(col, i.wpos, fog_vis, local_night, twilight);

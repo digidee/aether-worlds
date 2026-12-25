@@ -192,7 +192,11 @@ fn apply_mist(col: vec3<f32>, wpos: vec3<f32>, vis: f32, local_night: f32, twili
 @fragment
 fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     let n = normalize(i.nrm);
+    // The voxel world is a sphere centred at the origin. Use its radial
+    // direction for local lighting rather than assuming a world-Y up axis.
+    let up = normalize(i.wpos);
     let sun = normalize(g.sun_dir.xyz);
+    let sun_elev = dot(up, sun);
     let ndl = max(dot(n, sun), 0.0);
     let fog_vis = sample_fog_vis(i.wpos);
     if (fog_vis < 128.0 / 255.0) {
@@ -201,33 +205,76 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     let t = g.params.z;
     var local_night = g.params.y;
     var twilight = 0.0;
+    var golden_hour = 0.0;
     if (g.era_tint.w > 0.5) {
-        let up = normalize(i.wpos);
-        let sun_elev = dot(up, sun);
         local_night = smoothstep(0.16, -0.16, sun_elev);
         twilight = exp(-pow(sun_elev * 5.5, 2.0));
+        // A broad, smooth terminator window: no tint at full noon or deep
+        // night, and a gentle amber transition through dawn/dusk.
+        golden_hour = smoothstep(-0.12, 0.04, sun_elev)
+            * (1.0 - smoothstep(0.28, 0.42, sun_elev));
     }
 
     // M5 procedural micro-grain: ±6% value variation per sub-voxel texel —
     // grass gets blade texture, stone crisp mineral grain, ores sparkle.
     let cell = floor(i.wpos * 4.0);
-    let grain = 0.94 + 0.12 * hash13(cell);
-    let albedo : vec3<f32> = i.color * grain;
+    let micro_noise = hash13(cell);
+    let grain = 0.94 + 0.12 * micro_noise;
+    var albedo : vec3<f32> = i.color * grain;
+
+    // Sedimentary bands follow radial distance, so they remain horizontal
+    // on every part of the spherical planet. Only opaque cliff/side walls
+    // receive the subtle warm/cool rock modulation; water keeps its own look.
+    if g.params.w < 0.5 {
+        let cliff = 1.0 - smoothstep(0.45, 0.55, abs(dot(n, up)));
+        let strata = sin(length(i.wpos) * 5.2 + micro_noise * 2.5);
+        let strata_tint = mix(
+            vec3<f32>(0.92, 0.96, 1.04),
+            vec3<f32>(1.08, 1.02, 0.94),
+            strata * 0.5 + 0.5
+        );
+        albedo = albedo * mix(vec3<f32>(1.0), strata_tint, cliff);
+    }
 
     // Hemisphere ambient: cool indigo ground bounce below, sky blue above —
     // warm golden sun against indigo shadows makes blocks pop.
     // M19 Pass B: ambient + sun gently tinted by the planetary era.
-    let hemi = mix(vec3<f32>(0.18, 0.24, 0.36), vec3<f32>(0.36, 0.44, 0.60), n.y * 0.5 + 0.5);
+    let hemi = mix(vec3<f32>(0.18, 0.24, 0.36), vec3<f32>(0.36, 0.44, 0.60), dot(n, up) * 0.5 + 0.5);
     var amb = mix(hemi, hemi * 0.30, local_night) * g.era_tint.rgb;
     let sun_i = mix(1.0, 0.16, local_night);
     var sun_col = mix(vec3<f32>(1.0, 0.94, 0.82), vec3<f32>(0.55, 0.66, 0.98), local_night) * g.era_tint.rgb;
     amb = amb + vec3<f32>(1.0, 0.48, 0.22) * twilight * 0.12;
-    sun_col = sun_col + vec3<f32>(1.0, 0.48, 0.22) * twilight * 0.65;
+    // Blend rather than adding a large warm term: golden hour stays warm
+    // without pushing bright snow/ice surfaces into the bloom threshold.
+    sun_col = mix(sun_col, vec3<f32>(1.0, 0.72, 0.42) * g.era_tint.rgb, golden_hour * 0.82);
+    sun_col = sun_col + vec3<f32>(1.0, 0.48, 0.22) * twilight * 0.12;
+
+    let haze_day = mix(HAZE_DAY, vec3<f32>(0.48, 0.40, 0.32), golden_hour * 0.45);
 
     var col : vec3<f32> = albedo * (amb + sun_col * ndl * sun_i);
     if g.params.w < 0.5 {
         let uv = vec2<f32>(i.lp.x / i.lp.w * 0.5 + 0.5, 0.5 - i.lp.y / i.lp.w * 0.5);
         col = col * shadow_factor(uv, i.lp.z / i.lp.w * 0.5 + 0.5);
+
+        // A restrained Blinn-Phong glint on upward-facing bright, icy and
+        // mineral surfaces. Dark grass/dirt stays matte; the small highlight
+        // ceiling keeps the existing ACES + bloom exposure in check.
+        let view_dir = normalize(g.cam_pos.xyz - i.wpos);
+        let half_dir = normalize(sun + view_dir);
+        let luma = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let bright_surface = smoothstep(0.48, 0.88, luma);
+        let ice_surface = smoothstep(0.60, 0.90, albedo.b) * smoothstep(0.45, 0.80, albedo.r);
+        let mineral_surface = max(
+            smoothstep(0.03, 0.40, i.emissive),
+            smoothstep(0.42, 0.72, albedo.r - albedo.b)
+        );
+        let gloss = clamp(bright_surface * 0.75 + ice_surface * 0.35 + mineral_surface * 0.65, 0.0, 1.0);
+        let top_face = smoothstep(0.55, 0.80, dot(n, up));
+        // Micro-noise varies the specular roughness without changing geometry.
+        let spec_power = mix(18.0, 48.0, gloss) * (0.90 + micro_noise * 0.20);
+        let spec = pow(max(dot(n, half_dir), 0.0), spec_power);
+        let spec_strength = top_face * gloss * (0.025 + gloss * 0.045) * (1.0 - local_night);
+        col = col + sun_col * spec * spec_strength;
     }
 
     // Dynamic point lights (ColonyCore / CityHub / Smelters / AetherRefinery).
@@ -284,7 +331,7 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
         wcol = mix(wcol, vec3<f32>(0.92, 0.97, 1.0) * (0.5 + 0.5 * ndl2), i.aux * foam_n * 0.8);
         // M9 Bug 5: gentle distance haze matched to the sky horizon.
         let hz = smoothstep(90.0, 520.0, length(g.cam_pos.xyz - i.wpos)) * mix(0.5, 0.18, local_night);
-        wcol = mix(wcol, mix(HAZE_DAY, vec3<f32>(0.045, 0.06, 0.10), local_night), hz);
+        wcol = mix(wcol, mix(haze_day, vec3<f32>(0.045, 0.06, 0.10), local_night), hz);
         wcol = apply_mist(wcol, i.wpos, fog_vis, local_night, twilight);
         return vec4<f32>(wcol, 0.86 * g.params.x);
     }
@@ -292,7 +339,7 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     // distant terrain dissolves into the cerulean horizon so the planet feels
     // vast and lush instead of hard-edged.
     let hz = smoothstep(90.0, 520.0, length(g.cam_pos.xyz - i.wpos)) * mix(0.5, 0.18, local_night);
-    col = mix(col, mix(HAZE_DAY, vec3<f32>(0.045, 0.06, 0.10), local_night), hz);
+    col = mix(col, mix(haze_day, vec3<f32>(0.045, 0.06, 0.10), local_night), hz);
     col = apply_mist(col, i.wpos, fog_vis, local_night, twilight);
     // M8: clean alpha LOD handoff (params.x = voxel_fade) — the matched
     // R=140 globe texture takes over seamlessly at dist 240..320.

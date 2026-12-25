@@ -1,6 +1,5 @@
 //! M12 Optimal Heuristic Strategy: a goal-driven colony manager that plays
-//! the game through the SAME unified `GameAction` API as humans and the
-//! Learned AI (zero cheating). SURFACE-ONLY zero-to-hero loop:
+//! the game through the SAME unified `GameAction` API as human play (zero cheating). SURFACE-ONLY zero-to-hero loop:
 //!
 //!   Sawmill -> Workshop -> StoneStorage -> recruit early harvesters ->
 //!   Stonecutter -> ResearchLab -> OreStorage -> Smelter -> CrystalStorage

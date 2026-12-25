@@ -5,7 +5,7 @@ Read only the code regions you need (files are large: hud.rs is 5k lines — use
 
 ## HARD RULES
 - The only commands you may run: `cargo clippy --all-targets -- -D warnings`, `cargo test --release`, `cargo build --release` (plus grep/sed/cat for reading).
-- NEVER run the binary (`--playtest`, `--render-test`, `--train`, `--benchmark-ai`, `--soak-space`, or the GUI). A GPU LLM server is running.
+- NEVER run the binary (`--playtest`, `--render-test`, `--soak-space`, or the GUI). A GPU LLM server is running.
 - egui text must be ASCII-only (no unicode arrows/bullets/emoji). Keep opaque frames and `.fade_in(false)` on Areas.
 - Do not rename public APIs used elsewhere unless you update all callers. Keep save compatibility (`#[serde(default)]` on new fields).
 - Finish with clippy clean (0 warnings), all tests passing, release build OK.
@@ -14,7 +14,7 @@ Read only the code regions you need (files are large: hud.rs is 5k lines — use
 
 ### 1. Responsive top bar + dock (src/render/hud.rs ~L900-1110)
 At 1280x720 the top bar's `Auto:` group (L~966) is clipped off the right edge, and the bottom dock (`Tool:` / `Build:` L~1045 / `Recruit:`) wraps to 2 rows.
-- When `ctx.screen_rect().width() < 1600.0`, collapse the `Play:` group (Manual/Optimal/Learned AI) into one ComboBox showing the current mode, and the `Auto:` toggles into a single `egui::menu::menu_button("Auto ...")` (or `ui.menu_button`) containing the checkable toggles. At >= 1600 keep the current inline buttons.
+- When `ctx.screen_rect().width() < 1600.0`, collapse the `Play:` group (Manual/Optimal) into one ComboBox showing the current mode, and the `Auto:` toggles into a single `egui::menu::menu_button("Auto ...")` (or `ui.menu_button`) containing the checkable toggles. At >= 1600 keep the current inline buttons.
 - Make the bottom dock a single row inside `egui::ScrollArea::horizontal()` (hide scroll bar when content fits).
 - Nothing on the top bar may be clipped at 1280 px width.
 
