@@ -1986,7 +1986,7 @@ impl Colony {
             };
             // The emptiest-handed, healthiest, farthest-roaming pioneer on
             // the donor side that can actually walk to the satellite.
-            let Some(idx) = self
+            let walker = self
                 .bots
                 .iter()
                 .enumerate()
@@ -2004,12 +2004,49 @@ impl Colony {
                         .partial_cmp(&b.genome.roam_range)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
-                .map(|(i, _)| i)
-            else {
+                .map(|(i, _)| i);
+            if let Some(idx) = walker {
+                self.bots[idx].target = Some(target_hub);
+                self.bots[idx].path.clear();
                 continue;
-            };
-            self.bots[idx].target = Some(target_hub);
-            self.bots[idx].path.clear();
+            }
+            // Overseas satellite across an unbridged ocean: deploy a healthy
+            // pioneer directly via Orbital Drop Pod so distant continent
+            // outposts never sit empty at 0 bots.
+            if self.is_tile_discovered(target_hub) {
+                let drop_pioneer = self
+                    .bots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| {
+                        b.kind.harvests()
+                            && b.energy >= 60.0
+                            && b.carrying.is_none()
+                            && !b.is_depleted()
+                            && pathfinding::heuristic(b.tile, donor_hub) <= 16
+                    })
+                    .max_by(|(_, a), (_, b)| {
+                        a.genome
+                            .roam_range
+                            .partial_cmp(&b.genome.roam_range)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|(i, _)| i);
+                if let Some(idx) = drop_pioneer {
+                    let bot_id = self.bots[idx].id as usize;
+                    let landing = self.bot_spawn_tile_near(target_hub, bot_id);
+                    self.bots[idx].tile = landing;
+                    self.bots[idx].prev_tile = landing;
+                    self.bots[idx].target = None;
+                    self.bots[idx].path.clear();
+                    self.spawn_drop_pod(
+                        landing,
+                        Resource::IronIngot,
+                        0,
+                        "Pioneer Drop Pod".to_string(),
+                    );
+                }
+            }
         }
     }
 
@@ -2613,6 +2650,9 @@ impl Colony {
         self.forest_regrowth_tick();
         self.quarry_outcrop_tick();
         self.fog_tick();
+        if self.tick_count.is_multiple_of(64) && !self.blueprints.is_empty() {
+            self.prune_dead_blueprints();
+        }
         // M18 self-heal after bot work: fast specialists can exhaust the
         // local frontier during this tick. Remove only dead unpaid earthwork
         // when no reachable resource remains; paid sites are preserved.
@@ -2770,7 +2810,14 @@ impl Colony {
             .any(|b| b.kind == Building::Smelter)
             && self.stockpile.get(Resource::IronOre) == 0
             && self.stockpile.get(Resource::IronIngot) < 12;
-        if !stone_needed && !iron_needed {
+        let aether_needed = self.tick_count >= 900
+            && self
+                .buildings
+                .iter()
+                .any(|b| b.kind == Building::AetherRefinery)
+            && self.stockpile.get(Resource::AetherCrystal) == 0
+            && self.stockpile.get(Resource::AetherCell) < 6;
+        if !stone_needed && !iron_needed && !aether_needed {
             return;
         }
         self.sync_reachable();
@@ -2826,6 +2873,30 @@ impl Colony {
                     self.world.add_node(crate::voxel::SurfaceNode {
                         tile,
                         kind: crate::voxel::block::Block::IronOre,
+                    });
+                    self.sculpt_epoch += 1;
+                    self.sync_reachable();
+                }
+            }
+
+            if aether_needed {
+                let local_aether = self
+                    .world
+                    .nodes
+                    .iter()
+                    .filter(|node| {
+                        node.kind == crate::voxel::block::Block::AetherCore
+                            && node.tile.face_dist(hub) <= 24
+                            && self.is_tile_discovered(node.tile)
+                            && self.can_work_from(hub, node.tile)
+                    })
+                    .count();
+                if local_aether == 0
+                    && let Some(tile) = self.open_surface_candidate(hub, 6, &mut rng)
+                {
+                    self.world.add_node(crate::voxel::SurfaceNode {
+                        tile,
+                        kind: crate::voxel::block::Block::AetherCore,
                     });
                     self.sculpt_epoch += 1;
                     self.sync_reachable();
@@ -5843,6 +5914,38 @@ mod tests {
         assert_eq!(legacy.dynasty, DynastyRecord::default());
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(legacy_path);
+    }
+
+    #[test]
+    fn unlinked_overseas_city_hub_receives_drop_pod_pioneer() {
+        let mut c = Colony::new(42);
+        c.discovered.fill(255);
+        // Place a distant overseas CityHub on the opposite face (unlinked).
+        let overseas = TileCoord::new(crate::voxel::Face::NegY, 32, 32);
+        c.world.heights[overseas.index()] = SEA_LEVEL + 2;
+        c.world.sync_solid_from_heights();
+        c.buildings.push(Placed {
+            kind: Building::CityHub,
+            tile: overseas,
+        });
+        // Staff Prime Capital with 8 healthy idle miners.
+        while c.local_harvesters(c.core_tile, 16) < 8 {
+            let id = c.next_bot_id;
+            c.next_bot_id += 1;
+            let genome = bot::BotGenome::random_starter(42, id as usize);
+            c.bots.push(Bot::spawn(id, BotKind::Miner, c.core_tile, 1, 1, genome, 0));
+        }
+        c.sync_reachable();
+        assert!(!c.same_component(c.core_tile, overseas));
+        assert_eq!(c.local_harvesters(overseas, 16), 0);
+        c.tick_count = 80;
+        c.migration_tick();
+        assert_eq!(
+            c.local_harvesters(overseas, 16),
+            1,
+            "overseas hub should receive a drop-pod pioneer"
+        );
+        assert!(!c.drop_pods.is_empty());
     }
 
     #[test]

@@ -1063,16 +1063,17 @@ impl App {
                 Err(msg) => self.hud.build_reason = Some(msg),
             }
         }
-        // In Optimal autonomy mode, automatically deploy up to 2 Orbital Recon
-        // Satellites once Metallurgy + ResearchLab + spare ingots/bricks are
-        // ready so the colony actively charts the whole planet alongside scouts.
+        // In Optimal autonomy mode, automatically deploy Orbital Recon
+        // Satellites only when surplus ingots & bricks exist so Starship
+        // stages and Launchpad are never starved of materials.
+        let auto_sat_cap = if self.colony.starship_stage >= 1 { 2 } else { 1 };
         if self.hud.play_mode == render::hud::PlayMode::SimOptimal
             && self.stashed_home_colony.is_none()
-            && self.colony.recon_satellites < 2
+            && self.colony.recon_satellites < auto_sat_cap
             && self.colony.discovered_pct() < 80.0
             && self.colony.can_launch_observer().is_ok()
-            && self.colony.stockpile.get(Resource::IronIngot) >= 8
-            && self.colony.stockpile.get(Resource::StoneBrick) >= 8
+            && self.colony.stockpile.get(Resource::IronIngot) >= 14
+            && self.colony.stockpile.get(Resource::StoneBrick) >= 18
             && self.colony.launch_recon_satellite().is_ok()
         {
             self.audio.trigger(audio::Sfx::RocketLaunch);
