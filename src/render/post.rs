@@ -322,6 +322,7 @@ impl PostFx {
     }
 
     /// Background pass (drawn FIRST inside the main HDR pass).
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_sky(
         &self,
         rp: &mut wgpu::RenderPass<'static>,
@@ -330,10 +331,11 @@ impl PostFx {
         night: f32,
         scale_id: f32,
         sun_dir: glam::Vec3,
+        theme_id: f32,
     ) {
         let u = SkyUniforms {
             inv_view_proj,
-            params: [time, night, scale_id, 0.0],
+            params: [time, night, scale_id, theme_id],
             sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, 0.0],
         };
         self.queue.write_buffer(&self.sky_buf, 0, cast_slice(&[u]));

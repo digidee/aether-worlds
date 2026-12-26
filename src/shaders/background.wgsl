@@ -141,6 +141,28 @@ fn spiral_galaxy(dir : vec3<f32>, time : f32) -> vec3<f32> {
     return light;
 }
 
+// Rippling two-octave curtains: horizontal folds steer the ribbon while a
+// second vertical octave breaks it into shimmering, hanging strips.
+fn aurora(dir : vec3<f32>, time : f32) -> vec3<f32> {
+    let up = clamp(dir.y, -1.0, 1.0);
+    let azimuth = atan2(dir.z, dir.x);
+    let horizontal = sin(azimuth * 3.0 + time * 0.35)
+        + 0.5 * sin(azimuth * 7.0 - time * 0.60);
+    let vertical = sin(azimuth * 11.0 + up * 15.0 - time * 0.80)
+        + 0.5 * sin(azimuth * 19.0 - up * 27.0 + time * 0.40);
+    let center = 0.05 + 0.12 * horizontal;
+    let width = 0.18 + 0.04 * vertical;
+    let ribbon = exp(-pow((up - center) / width, 2.0));
+    let envelope = smoothstep(-0.35, -0.10, up) * (1.0 - smoothstep(0.48, 0.72, up));
+    let folds = pow(0.5 + 0.5 * sin(azimuth * 18.0 + horizontal * 3.0 + up * 16.0 - time), 2.2);
+    let emerald = vec3<f32>(0.12, 1.25, 0.68);
+    let cyan = vec3<f32>(0.16, 0.90, 1.35);
+    let violet = vec3<f32>(0.68, 0.24, 1.05);
+    var color = mix(emerald, cyan, smoothstep(-0.5, 0.7, vertical));
+    color = mix(color, violet, smoothstep(0.18, 0.58, up));
+    return color * ribbon * envelope * folds * 1.15;
+}
+
 @fragment
 fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     let time = sky.params.x;
@@ -164,12 +186,29 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     let golden_hour = smoothstep(0.02, 0.20, terminator)
         * (1.0 - smoothstep(0.72, 0.96, night)) * (1.0 - space);
 
-    // ---- Day atmosphere: rich cerulean -> warm horizon gradient (M9 Bug 5:
-    // never washed-out white — deep cerulean zenith through a warm pale
-    // horizon, with a gentle warm bloom around the sun's azimuth).
-    let zen = vec3<f32>(0.07, 0.24, 0.70); // deep cerulean zenith
-    let mid = vec3<f32>(0.16, 0.38, 0.80); // cerulean mid-sky
-    var hor = vec3<f32>(0.30, 0.50, 0.82); // warm-leaning rich horizon blue
+    let theme = sky.params.w;
+
+    // ---- Day atmosphere: biome-specific pre-ACES zenith/mid/horizon stops.
+    var zen = vec3<f32>(0.07, 0.24, 0.70); // Terran deep cerulean zenith
+    var mid = vec3<f32>(0.16, 0.38, 0.80); // Terran cerulean mid-sky
+    var hor = vec3<f32>(0.30, 0.50, 0.82); // Terran rich horizon blue
+    if theme >= 0.5 && theme < 1.5 {
+        zen = vec3<f32>(0.05, 0.28, 0.74);
+        mid = vec3<f32>(0.14, 0.44, 0.82);
+        hor = vec3<f32>(0.24, 0.58, 0.80);
+    } else if theme >= 1.5 && theme < 2.5 {
+        zen = vec3<f32>(0.05, 0.16, 0.56);
+        mid = vec3<f32>(0.16, 0.34, 0.68);
+        hor = vec3<f32>(0.34, 0.52, 0.74);
+    } else if theme >= 2.5 && theme < 3.5 {
+        zen = vec3<f32>(0.14, 0.08, 0.10);
+        mid = vec3<f32>(0.32, 0.14, 0.09);
+        hor = vec3<f32>(0.58, 0.24, 0.09);
+    } else if theme >= 3.5 {
+        zen = vec3<f32>(0.10, 0.14, 0.44);
+        mid = vec3<f32>(0.28, 0.24, 0.46);
+        hor = vec3<f32>(0.56, 0.36, 0.18);
+    }
     hor = mix(hor, vec3<f32>(0.48, 0.40, 0.32), golden_hour * 0.45);
     // Bands start BELOW the horizon line so even low-elevation sky (the
     // Alt-42 view) reads cerulean — never washed-out white. Stops are
@@ -203,6 +242,9 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     col = col + solar * (0.35 + 0.65 * space);
     // Low-altitude night keeps a hint of atmosphere at the horizon.
     col = col + vec3<f32>(0.05, 0.06, 0.10) * (1.0 - space) * (1.0 - smoothstep(-0.1, 0.35, up));
+    if abs(theme - 2.0) < 0.5 {
+        col = col + aurora(dir, time) * smoothstep(0.15, 0.75, night) * (1.0 - space);
+    }
 
     // Smooth altitude blend: atmosphere -> cosmic starfield + nebula.
     let day_w = (1.0 - night) * (1.0 - space);

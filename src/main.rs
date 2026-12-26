@@ -2314,8 +2314,102 @@ fn render_test() {
     };
     save_galaxy_frame("galaxy_empire", &empire_sys, &empire_cam, None, 14);
 
+    let mut save_biome_frame = |name: &'static str,
+                                seed: u64,
+                                theme: PlanetTheme,
+                                dist: f32,
+                                pitch: f32,
+                                sun_mode: render::hud::SunMode| {
+        let mut biome_colony = Colony::new_themed(seed, theme);
+        for _ in 0..120 {
+            biome_colony.tick();
+        }
+        // A fresh renderer guarantees that no chunks, fog, or model batches
+        // from the Terran/galaxy proof frames leak into this biome.
+        let mut biome_renderer = Renderer::new(&gpu, &mut biome_colony.world, size);
+        let cam = OrbitCamera {
+            focus_dir: tile_normal(biome_colony.core_tile),
+            yaw: 0.85,
+            pitch,
+            dist,
+            ..Default::default()
+        };
+        let view = color.create_view(&wgpu::TextureViewDescriptor::default());
+        biome_renderer.render(
+            &mut biome_colony,
+            &cam,
+            0.0,
+            sun_mode,
+            true,
+            &view,
+            size,
+            None,
+            None,
+            None,
+        );
+        biome_renderer.readback_copy(&color, &staging, size);
+        staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("device poll");
+        let pixels: Vec<u8> = staging
+            .slice(..)
+            .get_mapped_range()
+            .expect("mapped")
+            .to_vec();
+        staging.unmap();
+        let mut rgba = vec![0u8; pixels.len()];
+        let mut sum = 0f64;
+        let mut sumsq = 0f64;
+        for i in (0..pixels.len()).step_by(4) {
+            rgba[i] = pixels[i + 2];
+            rgba[i + 1] = pixels[i + 1];
+            rgba[i + 2] = pixels[i];
+            rgba[i + 3] = 255;
+            let l = (0.2126 * rgba[i] as f64
+                + 0.7152 * rgba[i + 1] as f64
+                + 0.0722 * rgba[i + 2] as f64)
+                / 255.0;
+            sum += l;
+            sumsq += l * l;
+        }
+        let n = (pixels.len() / 4) as f64;
+        let mean = sum / n;
+        let std = (sumsq / n - mean * mean).max(0.0).sqrt();
+        println!("[render-test] {name}: mean={mean:.3} std={std:.3}");
+        assert!(mean > 0.01, "{name}: black frame (mean {mean})");
+        assert!(std > 0.02, "{name}: flat frame (std {std})");
+        image::save_buffer(
+            format!("screenshots/{name}.png"),
+            &rgba,
+            size[0],
+            size[1],
+            image::ExtendedColorType::Rgba8,
+        )
+        .expect("save png");
+        saved += 1;
+    };
+    save_biome_frame(
+        "biome_volcanic",
+        303,
+        PlanetTheme::VolcanicIron,
+        42.0,
+        0.66,
+        render::hud::SunMode::Day,
+    );
+    save_biome_frame(
+        "biome_alpine_aurora",
+        202,
+        PlanetTheme::FrozenAlpine,
+        44.0,
+        26f32.to_radians(),
+        render::hud::SunMode::Night,
+    );
+
     println!("[render-test] OK: {saved} PNGs in ./screenshots/");
-    assert_eq!(saved, 9);
+    assert_eq!(saved, 11);
 }
 
 // ------------------------------------------------------------------ playtest

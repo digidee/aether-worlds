@@ -543,7 +543,7 @@ impl Renderer {
                 })
                 .forget_lifetime();
             self.post
-                .draw_sky(&mut rp, view_proj.inverse(), time, 1.0, 1.0, Vec3::Y);
+                .draw_sky(&mut rp, view_proj.inverse(), time, 1.0, 1.0, Vec3::Y, 0.0);
 
             if !orbit_vertices.is_empty() {
                 rp.set_pipeline(&self.pipes.orbit_line);
@@ -765,8 +765,16 @@ impl Renderer {
 
         // ---- Scene uniforms (+ water variant with params.w = 1) ----
         let (lights, light_colors) = build_lights(colony);
-        // M19 Pass B: subtle planetary era tint on sun/ambient light.
-        let tint = era_tint(colony.era);
+        // M19 Pass B: subtle planetary era tint + restrained biome harmony.
+        let era = era_tint(colony.era);
+        let biome = match colony.world.theme {
+            crate::voxel::PlanetTheme::Terran => [1.0, 1.0, 1.0],
+            crate::voxel::PlanetTheme::Archipelago => [0.96, 1.03, 1.04],
+            crate::voxel::PlanetTheme::FrozenAlpine => [0.92, 0.98, 1.08],
+            crate::voxel::PlanetTheme::VolcanicIron => [1.08, 0.94, 0.86],
+            crate::voxel::PlanetTheme::AetherDesert => [1.06, 0.98, 0.90],
+        };
+        let tint = [era[0] * biome[0], era[1] * biome[1], era[2] * biome[2]];
         // Shadow frustum extent scales with the camera distance: clean
         // directional shadows covering the visible surface area.
         let shadow_extent = (cam.dist * 1.8).clamp(110.0, 220.0);
@@ -1068,6 +1076,13 @@ impl Renderer {
                 .forget_lifetime();
 
             // Continuous sky: atmosphere (close) <-> starfield + nebula (far).
+            let theme_id = match colony.world.theme {
+                crate::voxel::PlanetTheme::Terran => 0.0,
+                crate::voxel::PlanetTheme::Archipelago => 1.0,
+                crate::voxel::PlanetTheme::FrozenAlpine => 2.0,
+                crate::voxel::PlanetTheme::VolcanicIron => 3.0,
+                crate::voxel::PlanetTheme::AetherDesert => 4.0,
+            };
             self.post.draw_sky(
                 &mut rp,
                 cam.view_proj(aspect).inverse(),
@@ -1075,6 +1090,7 @@ impl Renderer {
                 night,
                 space,
                 sun,
+                theme_id,
             );
 
             // M11: NO smooth focused globe — the watertight voxel cube-sphere
@@ -1113,7 +1129,7 @@ impl Renderer {
                     view_proj: cam.view_proj(aspect),
                     center: [0.0, 0.0, 0.0, PLANET_R + 6.0 * 16.0 + 2.0],
                     sun_dir: [sun.x, sun.y, sun.z, 1.0],
-                    params: [1.0, night, time, 0.0],
+                    params: [1.0, night, time, theme_id],
                     cam_pos: [eye.x, eye.y, eye.z, 1.0],
                 };
                 self.queue

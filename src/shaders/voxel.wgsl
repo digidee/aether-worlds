@@ -439,6 +439,14 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
         let h = normalize(sun + v);
         let spec = pow(max(dot(n2, h), 0.0), 48.0);
         wcol = wcol + sun_col * spec * (1.0 - local_night) * 0.85;
+        // Two incommensurate, slowly interfering wave trains create sparse
+        // sunlit caustic sparks without a repeating diagonal band pattern.
+        let caustic_a = sin(wv.x * 2.3 + wv.y * 1.7 + t * 1.8)
+            * sin(wv.x * -1.1 + wv.y * 2.9 - t * 1.3);
+        let caustic_b = sin(wv.x * 3.7 - wv.y * 1.3 - t * 2.1)
+            * sin(wv.x * 0.9 + wv.y * 3.1 + t * 1.6);
+        let caustic = pow(max(caustic_a * 0.5 + caustic_b * 0.5, 0.0), 5.0);
+        wcol = wcol + vec3<f32>(0.42, 0.82, 1.0) * caustic * (1.0 - local_night) * 0.14;
         // Soft coastal foam (slow, low-frequency — no stripes).
         let foam_n = 0.6 + 0.4 * sin(t * 2.2 + i.wpos.x * 0.5 + i.wpos.z * 0.4);
         wcol = mix(wcol, vec3<f32>(0.92, 0.97, 1.0) * (0.5 + 0.5 * ndl2), i.aux * foam_n * 0.8);

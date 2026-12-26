@@ -2785,7 +2785,7 @@ pub fn build_scene_instances(
     };
 
     // 1. Colony buildings & Starship stages (Blender sculpted .glb models).
-    for p in &colony.buildings {
+    for (idx, p) in colony.buildings.iter().enumerate() {
         if !colony.is_tile_discovered(p.tile) {
             continue;
         }
@@ -2845,6 +2845,31 @@ pub fn build_scene_instances(
             };
             let m = frame * Mat4::from_scale(Vec3::splat(scale));
             push_model(&mut models, mid, m, [1.0; 3], em);
+            let accent = match p.kind {
+                Building::ResearchLab => Some((2.55, [0.20, 0.90, 1.0], [0.35, 0.65, 1.0])),
+                Building::AetherRefinery => Some((2.65, [1.0, 0.58, 0.16], [0.20, 0.85, 1.0])),
+                Building::ChargingStation => Some((1.95, [0.18, 1.0, 0.65], [0.20, 0.85, 1.0])),
+                _ => None,
+            };
+            if let Some((height, primary, secondary)) = accent {
+                // Eight rotating holographic segments make the colony's
+                // energy infrastructure visibly alive without extra draw calls.
+                for segment in 0..8u32 {
+                    let angle = time * 1.3
+                        + idx as f32 * 0.37
+                        + segment as f32 * std::f32::consts::FRAC_PI_4;
+                    let color = if segment % 2 == 0 { primary } else { secondary };
+                    push_box_local(
+                        &mut insts,
+                        frame,
+                        [angle.cos() * 0.82, height, angle.sin() * 0.82],
+                        [0.24, 0.07, 0.07],
+                        color,
+                        color,
+                        1.25,
+                    );
+                }
+            }
         }
     }
     push_chimney_smoke(&mut insts, colony, offset);
@@ -2885,7 +2910,18 @@ pub fn build_scene_instances(
             kind_col[1] * 0.55 + strain_col[1] * 0.45,
             kind_col[2] * 0.55 + strain_col[2] * 0.45,
         ];
-        let frame = bot_visual_frame(colony, b, offset, &roads);
+        let bob = if b.step_t < 0.99 {
+            (time * 7.5 + b.id as f32 * 1.7).sin() * 0.08
+        } else {
+            0.0
+        };
+        let vibration = if b.mining_accum > 0.01 {
+            (time * 31.0 + b.id as f32 * 2.3).sin() * 0.025
+        } else {
+            0.0
+        };
+        let frame = bot_visual_frame(colony, b, offset, &roads)
+            * Mat4::from_translation(Vec3::new(0.0, bob + vibration, 0.0));
         let strength_t = ((b.genome.strength - crate::sim::bot::GENE_LO)
             / (crate::sim::bot::GENE_HI - crate::sim::bot::GENE_LO))
             .clamp(0.0, 1.0);
@@ -2915,6 +2951,41 @@ pub fn build_scene_instances(
             [0.0; 3]
         };
         push_model(&mut models, ModelId::for_bot(b.kind), bot_mat, tint, em);
+
+        if b.mining_accum > 0.01
+            && let Some(target) = b.target
+        {
+            let start = frame.transform_point3(Vec3::new(0.0, 0.42, 0.30));
+            let end = crate::voxel::surface_pos_for(target, colony.world.height(target)) + offset
+                + tile_normal(target) * 0.10;
+            let delta = end - start;
+            let beam_len = delta.length();
+            if beam_len > 0.05 {
+                let beam_frame = Mat4::from_translation((start + end) * 0.5)
+                    * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(
+                        Vec3::Y,
+                        delta / beam_len,
+                    )));
+                push_box_local(
+                    &mut insts,
+                    beam_frame,
+                    [0.0; 3],
+                    [0.065, beam_len, 0.065],
+                    [0.25, 1.35, 1.85],
+                    [0.25, 1.35, 1.85],
+                    1.0,
+                );
+            }
+            push_box_local(
+                &mut insts,
+                Mat4::from_translation(end),
+                [0.0; 3],
+                [0.18; 3],
+                [1.8, 1.1, 0.3],
+                [1.8, 1.1, 0.3],
+                1.0,
+            );
+        }
 
         // Carried resource blocks stacked overhead.
         if let Some((res, amt)) = b.carrying {
@@ -3402,23 +3473,113 @@ pub fn build_era_weather(
             }
         }
         WorldEra::Temperate => {
-            for i in 0..20u32 {
-                // Ultra-subtle warm pollen/sunlight motes drifting at +2..+8.
-                let phase = spark_rand(i as u64, 3);
-                let alt = 2.0 + phase * 6.0 + (time_secs * 0.4 + i as f32).sin() * 0.5;
-                let drift = (time_secs * 0.3 + i as f32 * 0.8).sin() * 1.2;
-                let (dx, dz) = scatter(i, 4);
-                let pos = anchor + t_right * (dx + drift) + t_fwd * dz + up * alt;
-                let frame = Mat4::from_translation(pos + offset);
-                push_box_local(
-                    &mut out,
-                    frame,
-                    [0.0, 0.0, 0.0],
-                    [0.05, 0.05, 0.05],
-                    [1.0, 0.92, 0.62],
-                    [1.0, 0.92, 0.62],
-                    0.25,
-                );
+            use crate::voxel::PlanetTheme;
+            match colony.world.theme {
+                PlanetTheme::VolcanicIron => {
+                    for i in 0..28u32 {
+                        let phase = spark_rand(i as u64, 3);
+                        let cycle = (time_secs / 4.0 + phase).rem_euclid(1.0);
+                        let (dx, dz) = scatter(i, 4);
+                        let sway = (time_secs * 0.7 + i as f32).sin() * 0.35;
+                        let pos = anchor + t_right * (dx + sway) + t_fwd * dz + up * (0.2 + cycle * 9.0);
+                        push_box_local(
+                            &mut out,
+                            Mat4::from_translation(pos + offset),
+                            [0.0; 3],
+                            [0.09; 3],
+                            [1.6, 0.5, 0.08],
+                            [1.6, 0.5, 0.08],
+                            1.0,
+                        );
+                    }
+                    for i in 28..40u32 {
+                        let phase = spark_rand(i as u64, 3);
+                        let (dx, dz) = scatter(i, 4);
+                        let drift = (time_secs * 0.25 + i as f32).sin() * 0.8;
+                        let pos = anchor + t_right * (dx + drift) + t_fwd * dz + up * (1.0 + phase * 6.0);
+                        push_box_local(
+                            &mut out,
+                            Mat4::from_translation(pos + offset),
+                            [0.0; 3],
+                            [0.07; 3],
+                            [0.18, 0.16, 0.17],
+                            [0.0; 3],
+                            0.0,
+                        );
+                    }
+                }
+                PlanetTheme::FrozenAlpine => {
+                    for i in 0..32u32 {
+                        let phase = spark_rand(i as u64, 3);
+                        let cycle = (time_secs / 6.0 + phase).rem_euclid(1.0);
+                        let (dx, dz) = scatter(i, 4);
+                        let sway = (time_secs * 0.6 + i as f32 * 0.7).sin() * 0.6;
+                        let pos = anchor + t_right * (dx + sway) + t_fwd * dz + up * (12.0 * (1.0 - cycle));
+                        push_box_local(
+                            &mut out,
+                            Mat4::from_translation(pos + offset),
+                            [0.0; 3],
+                            [0.10; 3],
+                            [0.92, 0.97, 1.0],
+                            [0.92, 0.97, 1.0],
+                            0.35,
+                        );
+                    }
+                }
+                PlanetTheme::AetherDesert => {
+                    for i in 0..24u32 {
+                        let phase = spark_rand(i as u64, 3);
+                        let cycle = (time_secs / 5.0 + phase).rem_euclid(1.0);
+                        let (dx, dz) = scatter(i, 4);
+                        let pos = anchor + t_right * (dx + (cycle - 0.5) * 5.0) + t_fwd * dz + up * (1.0 + phase * 5.0);
+                        push_box_local(
+                            &mut out,
+                            Mat4::from_translation(pos + offset),
+                            [0.0; 3],
+                            [0.07, 0.045, 0.07],
+                            [0.65, 0.46, 0.26],
+                            [0.65, 0.46, 0.26],
+                            0.25,
+                        );
+                    }
+                    for i in 24..34u32 {
+                        let phase = spark_rand(i as u64, 3);
+                        let (dx, dz) = scatter(i, 4);
+                        let drift = (time_secs * 0.5 + i as f32).sin() * 0.7;
+                        let pos = anchor + t_right * (dx + drift) + t_fwd * dz + up * (1.0 + phase * 6.0);
+                        let shimmer = 0.65 + 0.35 * (time_secs * 4.0 + i as f32).sin();
+                        push_box_local(
+                            &mut out,
+                            Mat4::from_translation(pos + offset),
+                            [0.0; 3],
+                            [0.08; 3],
+                            [0.20, 0.85, 1.0],
+                            [0.20, 0.85, 1.0],
+                            0.9 * shimmer,
+                        );
+                    }
+                }
+                PlanetTheme::Archipelago | PlanetTheme::Terran => {
+                    let count = if colony.world.theme == PlanetTheme::Archipelago { 18 } else { 20 };
+                    for i in 0..count {
+                        let phase = spark_rand(i as u64, 3);
+                        let alt = 2.0 + phase * 6.0 + (time_secs * 0.4 + i as f32).sin() * 0.5;
+                        let drift = (time_secs * 0.3 + i as f32 * 0.8).sin() * 1.2;
+                        let (dx, dz) = scatter(i, 4);
+                        let pos = anchor + t_right * (dx + drift) + t_fwd * dz + up * alt;
+                        let coastal = colony.world.theme == PlanetTheme::Archipelago;
+                        let color = if coastal { [0.70, 0.95, 1.0] } else { [1.0, 0.92, 0.62] };
+                        push_box_local(
+                            &mut out,
+                            Mat4::from_translation(pos + offset),
+                            [0.0; 3],
+                            [0.05; 3],
+                            color,
+                            color,
+                            if coastal { 0.55 } else { 0.25 },
+                        );
+                    }
+                }
             }
         }
     }
