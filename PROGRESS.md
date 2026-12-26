@@ -982,3 +982,15 @@ GPU/runtime modes were not run while the local LLM service was active.
   - `cargo test --release`: **359 passed, 0 failed, 1 ignored** (41.3s)
   - `--render-test`: **14/14 PNGs PASS** (visually verified)
   - `--soak-space`: **16/16 LAUNCHED (12/12 Terran 100%, 5/5 biomes, median 1,653.0 ticks)**
+
+## Milestones 61–64 — Champion Clone Vat, Actionable Alerts, City Renaming & Galaxy Roster Polish — DONE
+
+- **M61 — Hall of Fame Champion Clone Vat** (`3776cf6`):
+  - Added `Colony::revive_champion` (`2 AetherCell`) to spawn Gen+1 elite clones directly from the Hall of Fame `gene_pool`, with visual trait bars (`Spd`/`Min`/`Str`/`Cap`) and `[Revive (2 Aether)]` controls in `Bots & Evolution`.
+- **M62 — Smart Top-Bar Alert Pill & 3D Holographic Galaxy Target-Lock Reticle** (`52b4070`):
+  - Added a single priority-ordered actionable top-bar alert pill (`[! Vault Ready]` -> `[! Starship Ready]` -> `[! Warp Gate Ready]` -> `[+ Dyson Node Ready]`) and a tangential counter-rotating cyan-gold 3D target-lock bracket ring around selected planets in Galaxy View and unified zoom.
+- **M63 — Custom City Renaming & Top-Bar Era Forecast Tooltip** (`9ce3252`):
+  - Added persistent ASCII custom city renaming (`Colony::rename_city`, inline `[Rename]/[Save]/[Cancel]` in `Cities & World`, saved in `save.rs`) and an interactive top-bar Era tooltip showing elapsed %, Next Era forecast, effect summary, and Harmony tip during harsh weather.
+- **M64 — Galaxy Roster Filters, Inline `[Probe]` Quick-Launch & `[ / ]` Planet Cycling**:
+  - Added `[All] [Col] [Srv] [Unc]` planet filters, colonized exploration percentages, inline 1-click `[Probe]` launch buttons on uncharted worlds in Galaxy View, and `[` / `]` keyboard planet cycling synced to camera & target-lock reticle.
+  - Final gates: `cargo clippy --all-targets -- -D warnings` (0 warnings), `cargo build --release` (ok), `--render-test` (14/14 PNGs PASS), **366 unit tests passing**.

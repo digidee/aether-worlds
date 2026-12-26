@@ -2308,6 +2308,10 @@ impl ApplicationHandler for App {
                 // Hotkeys: 1-6 sculpt tools (Inspect/Cut/Fill/Tunnel/Demolish/
                 // Highway), B brush cycle, Tab overview, H home, Numpad1/2/3/4
                 // speed (1x/2x/4x/8x), N night, M mute.
+                let typing_in_egui = self
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|r| r.egui_ctx.egui_wants_keyboard_input());
                 if pressed {
                     match key.physical_key {
                         PhysicalKey::Code(KeyCode::Digit1) => self.hud.tool = Tool::Inspect,
@@ -2359,6 +2363,42 @@ impl ApplicationHandler for App {
                         }
                         PhysicalKey::Code(KeyCode::KeyG) if self.voyage.is_none() => {
                             self.toggle_galaxy_mode();
+                        }
+                        PhysicalKey::Code(KeyCode::BracketRight)
+                            if self.galaxy_mode
+                                && self.voyage.is_none()
+                                && !typing_in_egui =>
+                        {
+                            let n = self.galaxy.planets.len();
+                            if n > 0 {
+                                let next = self
+                                    .galaxy_cam
+                                    .selected_planet
+                                    .map_or(0, |cur| (cur + 1) % n);
+                                self.galaxy_cam.selected_planet = Some(next);
+                                let time = render::scene_time(&self.colony);
+                                self.cam.system_offset_target =
+                                    Some(self.galaxy.unified_planet_pos(next, time));
+                                self.galaxy_cam.focus = self.galaxy.planet_pos(next, time);
+                            }
+                        }
+                        PhysicalKey::Code(KeyCode::BracketLeft)
+                            if self.galaxy_mode
+                                && self.voyage.is_none()
+                                && !typing_in_egui =>
+                        {
+                            let n = self.galaxy.planets.len();
+                            if n > 0 {
+                                let next = self
+                                    .galaxy_cam
+                                    .selected_planet
+                                    .map_or(n - 1, |cur| (cur + n - 1) % n);
+                                self.galaxy_cam.selected_planet = Some(next);
+                                let time = render::scene_time(&self.colony);
+                                self.cam.system_offset_target =
+                                    Some(self.galaxy.unified_planet_pos(next, time));
+                                self.galaxy_cam.focus = self.galaxy.planet_pos(next, time);
+                            }
                         }
                         // M22 Pass B: F1 cinema / photo mode (hide ALL HUD).
                         PhysicalKey::Code(KeyCode::F1) => {

@@ -369,6 +369,15 @@ pub struct CameraBookmark {
     pub dist: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum GalaxyFilter {
+    #[default]
+    All,
+    Colonized,
+    Surveyed,
+    Uncharted,
+}
+
 pub struct HudState {
     pub speed: u32,
     pub last_speed: u32,
@@ -542,6 +551,7 @@ pub struct HudState {
     pub auto_recruit: bool,
     /// Phase 2: interactive 3D galaxy view and destination requests.
     pub galaxy_mode: bool,
+    pub galaxy_filter: GalaxyFilter,
     pub toggle_galaxy_request: bool,
     pub exit_galaxy_request: bool,
     pub zoom_to_planet_request: Option<usize>,
@@ -4804,6 +4814,7 @@ impl Default for HudState {
             auto_roads: true,
             auto_recruit: true,
             galaxy_mode: false,
+            galaxy_filter: GalaxyFilter::All,
             toggle_galaxy_request: false,
             exit_galaxy_request: false,
             zoom_to_planet_request: None,
@@ -5250,6 +5261,74 @@ mod tests {
         assert!(populated.contains(&format!("Str {:.2}x", genome.strength)));
         assert!(populated.contains(&format!("Cap {}", genome.carry_cap())));
         assert!(populated.is_ascii(), "{populated}");
+    }
+
+    #[test]
+    fn galaxy_roster_filter_and_inline_probe_are_ascii() {
+        let colony = Colony::new(64);
+        let mut system =
+            crate::render::galaxy::GalaxySystem::generate(64, PlanetTheme::Terran, &[]);
+        system.planets[1].surveyed = true;
+        let colonized_name = system.planets[0].name.clone();
+        let surveyed_name = system.planets[1].name.clone();
+        let uncharted_name = system.planets[2].name.clone();
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let render = |st: &mut HudState,
+                      system: &crate::render::galaxy::GalaxySystem| {
+            let cam = crate::render::galaxy::GalaxyCamera::default();
+            let orbit_cam = crate::render::camera::OrbitCamera::default();
+            ctx.begin_pass(input());
+            galaxy_hud(&ctx, &colony, st, system, &cam, &orbit_cam);
+            let _ = ctx.end_pass();
+            ctx.begin_pass(input());
+            galaxy_hud(&ctx, &colony, st, system, &cam, &orbit_cam);
+            let out = ctx.end_pass();
+            let mut text = Vec::new();
+            for shape in &out.shapes {
+                collect_inspector_text(&shape.shape, &mut text);
+            }
+            text.join("\n")
+        };
+
+        let mut st = HudState::default();
+        assert_eq!(st.galaxy_filter, GalaxyFilter::All);
+        let all = render(&mut st, &system);
+        for label in ["[All]", "[Col]", "[Srv]", "[Unc]"] {
+            assert!(all.contains(label), "missing {label}: {all}");
+        }
+        assert_eq!(all.matches("[Probe]").count(), 5, "{all}");
+        assert!(all.is_ascii(), "{all}");
+
+        system.probes.push(crate::render::galaxy::ObserverProbe {
+            from_idx: 0,
+            to_idx: 2,
+            elapsed: 1.0,
+            duration: 7.0,
+        });
+        let scanning = render(&mut st, &system);
+        assert_eq!(scanning.matches("[Probe]").count(), 4, "{scanning}");
+        system.probes.clear();
+
+        st.galaxy_filter = GalaxyFilter::Uncharted;
+        let uncharted = render(&mut st, &system);
+        assert!(uncharted.contains(&uncharted_name), "{uncharted}");
+        assert!(!uncharted.contains(&colonized_name), "{uncharted}");
+        assert!(!uncharted.contains(&surveyed_name), "{uncharted}");
+        assert!(uncharted.contains("[Probe]"), "{uncharted}");
+
+        st.galaxy_filter = GalaxyFilter::Colonized;
+        let colonized = render(&mut st, &system);
+        assert!(colonized.contains(&colonized_name), "{colonized}");
+        assert!(colonized.contains("10%"), "{colonized}");
+        assert!(!colonized.contains(&uncharted_name), "{colonized}");
+        assert!(!colonized.contains("[Probe]"), "{colonized}");
     }
 
     fn collect_inspector_text(shape: &egui::Shape, text: &mut Vec<String>) {

@@ -52,10 +52,10 @@ pub(super) fn galaxy_hud(
     });
 
     let banner = if colony.can_launch_starship() || colony.starship_launched {
-        "STARSHIP READY -- Click a planet to target, click again (or press [Launch & Colonize]) to launch! | [G] Return".to_string()
+        "STARSHIP READY -- Click a planet to target, click again (or press [Launch & Colonize]) to launch! | [ / ] cycle planets | [G] Return".to_string()
     } else {
         format!(
-            "GALAXY VIEW -- {} System  |  Click any planet to survey  |  [G] Return",
+            "GALAXY VIEW -- {} System  |  Click any planet to survey  |  [ / ] cycle planets  |  [G] Return",
             system.star_name
         )
     };
@@ -77,7 +77,35 @@ pub(super) fn galaxy_hud(
             panel().show(ui, |ui| {
                 ui.set_width(230.0);
                 ui.label(RichText::new("System Planets").strong().color(OV_CYAN));
+                ui.horizontal(|ui| {
+                    for (label, filter) in [
+                        ("[All]", GalaxyFilter::All),
+                        ("[Col]", GalaxyFilter::Colonized),
+                        ("[Srv]", GalaxyFilter::Surveyed),
+                        ("[Unc]", GalaxyFilter::Uncharted),
+                    ] {
+                        if toggle_btn(ui, st.galaxy_filter == filter, label).clicked() {
+                            st.galaxy_filter = filter;
+                        }
+                    }
+                });
+                let matches_filter = |planet: &crate::render::galaxy::GalaxyPlanet| {
+                    match st.galaxy_filter {
+                        GalaxyFilter::All => true,
+                        GalaxyFilter::Colonized => planet.colonized,
+                        GalaxyFilter::Surveyed => planet.surveyed && !planet.colonized,
+                        GalaxyFilter::Uncharted => !planet.surveyed,
+                    }
+                };
+                let matching_count = system
+                    .planets
+                    .iter()
+                    .filter(|planet| matches_filter(planet))
+                    .count();
                 for (idx, planet) in system.planets.iter().enumerate() {
+                    if !matches_filter(planet) {
+                        continue;
+                    }
                     let biome_tag = if planet.surveyed {
                         planet.theme.short_tag()
                     } else {
@@ -109,29 +137,50 @@ pub(super) fn galaxy_hud(
                         String::new()
                     };
                     let selected = selected_idx == Some(idx);
+                    let explored = if planet.colonized {
+                        format!(" {}%", (planet.explored_frac * 100.0).round() as u32)
+                    } else {
+                        String::new()
+                    };
                     let row = format!(
-                        "{} {} {} {} {} {}",
+                        "{} {} {} {} {} {}{}",
                         planet.name,
                         biome_tag,
                         marker,
                         survey_tag,
                         faction_tag,
-                        if selected { ">" } else { "" }
+                        if selected { ">" } else { "" },
+                        explored
                     );
-                    if ui
-                        .button(
-                            RichText::new(row)
-                                .color(if rival {
-                                    faction_color(planet.owner)
-                                } else {
-                                    theme_color(planet.theme)
-                                })
-                                .size(10.5),
-                        )
-                        .clicked()
-                    {
-                        st.select_galaxy_planet_request = Some(idx);
-                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(
+                                RichText::new(row)
+                                    .color(if rival {
+                                        faction_color(planet.owner)
+                                    } else {
+                                        theme_color(planet.theme)
+                                    })
+                                    .size(10.5),
+                            )
+                            .clicked()
+                        {
+                            st.select_galaxy_planet_request = Some(idx);
+                        }
+                        if !planet.surveyed && system.probe_en_route(idx).is_none()
+                            && ui
+                                .add_enabled(
+                                    colony.can_launch_observer().is_ok(),
+                                    egui::Button::new("[Probe]"),
+                                )
+                                .clicked()
+                        {
+                            st.launch_observer_request = Some(idx);
+                        }
+                    });
+                }
+                if matching_count == 0 {
+                    ui.label(RichText::new("(no matching planets)").color(OV_GRAY));
                 }
                 if !system.probes.is_empty() {
                     ui.separator();
