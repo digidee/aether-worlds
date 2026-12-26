@@ -1113,6 +1113,14 @@ impl Colony {
         }
     }
 
+    pub fn discovered_landmark_count(&self) -> u32 {
+        self.discovered_landmarks_mask.count_ones()
+    }
+
+    pub fn landmark_speed_mult(&self) -> f32 {
+        1.0 + 0.05 * self.discovered_landmark_count() as f32
+    }
+
     /// Percentage of surface tiles that are at least half discovered.
     pub fn discovered_pct(&self) -> f32 {
         if self.discovered.is_empty() {
@@ -3290,6 +3298,17 @@ mod tests {
         colony.discovered.fill(255);
         colony.stockpile.add(Resource::AetherCell, 12);
         colony
+    }
+
+    #[test]
+    fn landmark_relic_buff_scales_to_six_faces() {
+        let mut colony = Colony::new(38);
+        assert_eq!(colony.discovered_landmark_count(), 0);
+        assert_eq!(colony.landmark_speed_mult(), 1.0);
+
+        colony.discovered_landmarks_mask = 0b0011_1111;
+        assert_eq!(colony.discovered_landmark_count(), 6);
+        assert!((colony.landmark_speed_mult() - 1.30).abs() < f32::EPSILON);
     }
 
     #[test]

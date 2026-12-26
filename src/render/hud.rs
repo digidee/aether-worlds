@@ -6261,6 +6261,21 @@ fn globe_minimap_card(
                             .color(Color32::from_rgb(165, 195, 215))
                             .size(10.0),
                     );
+                    let relics = colony.discovered_landmark_count();
+                    let relic_color = if relics > 0 {
+                        Color32::from_rgb(255, 190, 65)
+                    } else {
+                        Color32::from_rgb(120, 120, 120)
+                    };
+                    ui.label(
+                        RichText::new(format!("Relics: {}/{}", relics, 6))
+                            .color(relic_color)
+                            .size(10.0),
+                    )
+                    .on_hover_text(format!(
+                        "+{}% bot speed & mining from discovered Ancient Landmarks across all 6 faces",
+                        relics * 5
+                    ));
                     let badge = if depleted > 0 {
                         format!("{} bots ({} low)", colony.bots.len(), depleted)
                     } else {

@@ -1216,7 +1216,7 @@ fn walk_toward_with_knowledge(
         // M22 Pass B: remember where the glide STARTED so the renderer can
         // smoothly interpolate this tick's whole-unit path steps.
         let start_tile = bot.tile;
-        bot.move_accum += base_speed * bot.genome.speed;
+        bot.move_accum += base_speed * bot.genome.speed * colony.landmark_speed_mult();
         while bot.move_accum >= 1.0 {
             match bot.path.first().copied() {
                 Some(n) => {
@@ -2224,6 +2224,7 @@ pub fn harvest_tick_with_roads_and_crew(
     if node.kind == crate::voxel::block::Block::Wood {
         power *= colony.era.wood_mining_mult();
     }
+    power *= colony.landmark_speed_mult();
     bot.mining_accum += power;
     colony.last_harvest = Some(target); // drives live mining spark FX
     if bot.mining_accum >= needed
