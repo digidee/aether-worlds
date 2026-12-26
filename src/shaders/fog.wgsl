@@ -124,9 +124,6 @@ fn fog_atlas_coord(dir : vec3<f32>) -> vec2<i32> {
 @fragment
 fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
     let vis = textureLoad(fog_atlas, fog_atlas_coord(i.nrm), 0).r;
-    if vis >= 0.5 {
-        discard;
-    }
     let night = g.params.y;
     let time = g.params.z;
     let theme = g.params.w;
@@ -140,6 +137,19 @@ fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
     let day_lit = smoothstep(-0.18, 0.25, ndl_raw) * (1.0 - night * 0.82);
     let diffuse = max(ndl_raw, 0.0) * (1.0 - night * 0.85);
     let fresnel = pow(1.0 - max(dot(nrm, view_dir), 0.0), 3.0);
+
+    // Solid opaque inner crust sphere under discovered tiles: never discard to
+    // starry space so translucent water or grazing cliff edges can never make
+    // the planet look hollow (Cutaway skips fog_shell in render/mod.rs).
+    if vis >= 0.5 {
+        var crust = vec3<f32>(0.05, 0.07, 0.11);
+        if theme >= 2.5 && theme < 3.5 {
+            crust = vec3<f32>(0.14, 0.06, 0.04);
+        } else if theme >= 3.5 {
+            crust = vec3<f32>(0.11, 0.08, 0.05);
+        }
+        return vec4<f32>(crust * (0.35 + 0.65 * day_lit), 1.0);
+    }
 
     // Swirling planetary cloud/mist bands over the unexplored surface.
     let drift = vec3<f32>(time * 0.012, 0.0, -time * 0.008);

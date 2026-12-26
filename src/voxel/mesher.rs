@@ -549,7 +549,14 @@ fn mesh_face_chunk_impl(
                 // ---- Cliff side walls to lower neighbours (seam-crossing) ----
                 for &(a, b, nrm, corners) in walls.iter() {
                     let nt = step_tile(t, a, b);
-                    let nh = w.height(nt);
+                    let neighbor_unknown = discovered.is_some_and(|known| {
+                        known.get(nt.index()).copied().unwrap_or(0)
+                            < crate::sim::DISCOVERED_KNOWN_THRESHOLD
+                    });
+                    // Seal discovered cliff edges down to PLANET_R when bordering
+                    // unexplored terrain so the crust never looks paper-thin and
+                    // hidden neighbor heights cannot leak across the fog frontier.
+                    let nh = if neighbor_unknown { 0 } else { w.height(nt) };
                     if nh >= h {
                         continue;
                     }

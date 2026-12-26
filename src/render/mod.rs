@@ -842,12 +842,14 @@ impl Renderer {
         self.unified_orbit_vertices.clear();
         let unified_bodies = &mut self.unified_bodies;
         let unified_orbit_vertices = &mut self.unified_orbit_vertices;
+        let mut galaxy_sun_pos = [sun.x * 1000.0, sun.y * 1000.0, sun.z * 1000.0, time];
         if !transit
             && (cam.dist >= 90.0 || cam.system_offset.length_squared() > 1.0)
             && let Some(system) = unified_system
         {
             let scale = system.unified_scale();
             let anchor = system.planet_pos(system.viewed_planet_idx, time);
+            galaxy_sun_pos = [-anchor.x * scale, -anchor.y * scale, -anchor.z * scale, time];
             unified_bodies.push(pipelines::GalaxyBody {
                 center_radius: [
                     -anchor.x * scale,
@@ -961,7 +963,7 @@ impl Renderer {
                 cast_slice(&[pipelines::GalaxyGlobal {
                     view_proj: cam.view_proj(aspect),
                     cam_pos: [eye.x, eye.y, eye.z, 1.0],
-                    sun_pos_time: [sun.x * 1000.0, sun.y * 1000.0, sun.z * 1000.0, time],
+                    sun_pos_time: galaxy_sun_pos,
                 }]),
             );
             self.queue
@@ -1375,17 +1377,17 @@ impl Renderer {
                 rp.draw_indexed(0..self.globe_icount, 0, 0..1);
             }
 
-            // Opaque fog backing: hidden terrain/entities are discarded in
-            // their shaders, leaving this shell visible instead of a hole.
-            // No depth write: surveyed terrain drawn afterwards replaces it.
-            if !transit
-                && !cutaway_mode.is_active()
-                && colony
-                    .discovered
-                    .iter()
-                    .any(|d| *d < crate::sim::DISCOVERED_KNOWN_THRESHOLD)
-            {
-                let fog_r = PLANET_R + (crate::voxel::SEA_LEVEL as f32 + 1.0) * crate::voxel::LAYER_H;
+            // Opaque fog & solid inner planet backing: sits just inside PLANET_R
+            // (below all voxel terrain and ocean seabeds) when cutaway is Off so
+            // grazing cliff edges and translucent water can never reveal starry
+            // space or far-side geometry through the planet, while still keeping
+            // unexplored regions shrouded in swirling biome mist.
+            if !transit && !cutaway_mode.is_active() {
+                let fog_r = if viewed_uncharted {
+                    PLANET_R + (crate::voxel::SEA_LEVEL as f32 + 1.0) * crate::voxel::LAYER_H
+                } else {
+                    PLANET_R - 0.10
+                };
                 let fog_theme = if viewed_uncharted { -1.0 } else { theme_id };
                 let fu = HaloUniforms {
                     view_proj: cam.view_proj(aspect),
