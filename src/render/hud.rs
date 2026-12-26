@@ -1323,9 +1323,9 @@ pub fn draw(
         .frame(panel())
         .default_pos(egui::pos2(layout.col1_x, layout.top_y))
         .default_width(layout.col1_w)
+        .min_width(layout.col1_w)
         .max_width(layout.col1_w)
         .max_height(layout.civ_total_h)
-        .min_size(egui::vec2(220.0, 120.0))
         .order(egui::Order::Foreground)
         .fade_in(false);
     if st.hud_reflow_frame {
@@ -1333,7 +1333,6 @@ pub fn draw(
     }
     let civ_resp = civ_win.show(ctx, |ui| {
             ui.set_max_width(layout.col1_w);
-            ui.take_available_width();
             let s = score::CivScore::compute(colony);
             ui.label(
                 RichText::new(format!("Total {}", score::commas(s.total))).color(Color32::WHITE),
@@ -1342,8 +1341,12 @@ pub fn draw(
             // Keep the planner explanation pinned above the scrollable details.
             if st.play_mode == PlayMode::SimOptimal {
                 let goal = crate::ai::strategy::OptimalAgent::current_goal(colony);
-                ui.label(
-                    RichText::new(format!("Goal: {goal}")).color(Color32::from_rgb(140, 230, 160)),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Goal: {goal}"))
+                            .color(Color32::from_rgb(140, 230, 160)),
+                    )
+                    .wrap(),
                 );
                 if !st.optimal_thought.is_empty() {
                     ui.add(
@@ -3046,8 +3049,8 @@ fn bot_roster_card(
         .frame(panel())
         .default_pos(egui::pos2(layout.col1_x, layout.roster_y))
         .default_width(layout.col1_w)
+        .min_width(layout.col1_w)
         .max_width(layout.col1_w)
-        .min_width(220.0)
         .max_height(layout.roster_total_h)
         .order(egui::Order::Foreground)
         .fade_in(false);
@@ -3056,7 +3059,6 @@ fn bot_roster_card(
     }
     let roster_resp = roster_win.show(ctx, |ui| {
             ui.set_max_width(layout.col1_w);
-            ui.take_available_width();
             ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
@@ -5028,6 +5030,7 @@ fn globe_minimap_card(
         let mut w = win
             .default_pos(egui::pos2(layout.col1_x, layout.globe_y))
             .default_size(egui::vec2(layout.col1_w, layout.globe_h))
+            .min_width(layout.col1_w)
             .max_width(layout.col1_w)
             .max_height(layout.globe_h);
         if st.hud_reflow_frame {
