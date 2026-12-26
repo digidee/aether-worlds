@@ -424,6 +424,10 @@ pub struct HudState {
     // ---- M15 evolution lab & bot roster ----
     /// Evolution Lab window toggle (live trait chart + active strains).
     pub evo_graph_open: bool,
+    pub highlighted_strain: Option<String>,
+    pub rename_strain_target: Option<String>,
+    pub rename_strain_buf: String,
+    pub rename_strain_request: Option<(String, String)>,
     /// M28 Evolution Lab controls consumed by the app.
     pub selection_pressure_request: Option<crate::sim::SelectionPressure>,
     pub splice_parent_a: Option<u32>,
@@ -2664,7 +2668,7 @@ fn evo_lab_window(ctx: &egui::Context, colony: &Colony, st: &mut HudState) {
                 // M19 Pass B: favored strain readout (if any).
                 if let Some(sp) = &colony.favored_species {
                     ui.label(
-                        RichText::new(format!("Favored: {sp}"))
+                        RichText::new(format!("Favored: {}", colony.display_species_name(sp)))
                             .color(Color32::from_rgb(120, 240, 255))
                             .size(11.0)
                             .strong(),
@@ -2691,25 +2695,26 @@ fn evo_lab_window(ctx: &egui::Context, colony: &Colony, st: &mut HudState) {
                     (rgb[2].clamp(0.0, 1.0) * 255.0) as u8,
                 );
                 let (row, _) =
-                    ui.allocate_exact_size(Vec2::new(280.0, 15.0), egui::Sense::hover());
+                    ui.allocate_exact_size(Vec2::new(280.0, 30.0), egui::Sense::hover());
                 ui.painter().rect_filled(
                     egui::Rect::from_min_size(row.min, Vec2::new(9.0, 9.0)),
                     2.0,
                     swatch,
                 );
                 ui.painter().text(
-                    egui::pos2(row.left() + 14.0, row.center().y),
+                    egui::pos2(row.left() + 14.0, row.top() + 7.0),
                     egui::Align2::LEFT_CENTER,
-                    format!("{name}: {count} bots"),
+                    format!("{}: {count} bots", colony.display_species_name(name)),
                     egui::FontId::monospace(10.5),
                     Color32::from_rgb(210, 220, 235),
                 );
-                // M19 Pass B: [Favor] this strain (toggle).
+                // M19/M47 strain controls.
                 let favored = colony.favored_species.as_deref() == Some(name);
+                let pin = st.highlighted_strain.as_deref() == Some(name);
                 let fb = ui.put(
                     egui::Rect::from_min_size(
-                        egui::pos2(row.right() - 44.0, row.center().y - 7.0),
-                        Vec2::new(44.0, 14.0),
+                        egui::pos2(row.right() - 134.0, row.top() + 17.0),
+                        Vec2::new(40.0, 13.0),
                     ),
                     egui::Button::new(
                         RichText::new(if favored { "[*Favor]" } else { "[Favor]" })
@@ -2718,16 +2723,130 @@ fn evo_lab_window(ctx: &egui::Context, colony: &Colony, st: &mut HudState) {
                             } else {
                                 Color32::from_rgb(210, 220, 235)
                             })
-                            .size(9.5),
+                            .size(9.0),
                     ),
                 );
-                let fb = fb.on_hover_text(format!(
-                    "Favor \"{name}\" breeding: triple parent weight in breeds"
-                ));
                 if fb.clicked() {
                     st.favor_species_request = Some(name.to_string());
                 }
+                let pb = ui.put(
+                    egui::Rect::from_min_size(
+                        egui::pos2(row.right() - 90.0, row.top() + 17.0),
+                        Vec2::new(52.0, 13.0),
+                    ),
+                    egui::Button::new(
+                        RichText::new(if pin { "[Pinned]" } else { "[Pin]" })
+                            .color(if pin {
+                                Color32::from_rgb(255, 90, 235)
+                            } else {
+                                Color32::from_rgb(210, 220, 235)
+                            })
+                            .size(9.0),
+                    ),
+                );
+                if pb.clicked() {
+                    st.highlighted_strain = if pin { None } else { Some(name.to_string()) };
+                }
+                let rb = ui.put(
+                    egui::Rect::from_min_size(
+                        egui::pos2(row.right() - 40.0, row.top() + 17.0),
+                        Vec2::new(38.0, 13.0),
+                    ),
+                    egui::Button::new(RichText::new("[Rename]").size(9.0)),
+                );
+                if rb.clicked() {
+                    st.rename_strain_target = Some(name.to_string());
+                    st.rename_strain_buf = colony.display_species_name(name);
+                }
+                if st.rename_strain_target.as_deref() == Some(name) {
+                    let (editor_row, _) = ui.allocate_exact_size(
+                        Vec2::new(280.0, 24.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.put(
+                        egui::Rect::from_min_size(
+                            editor_row.min,
+                            Vec2::new(214.0, 22.0),
+                        ),
+                        egui::TextEdit::singleline(&mut st.rename_strain_buf)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(214.0),
+                    );
+                    let apply = ui.put(
+                        egui::Rect::from_min_size(
+                            egui::pos2(editor_row.right() - 60.0, editor_row.top()),
+                            Vec2::new(58.0, 22.0),
+                        ),
+                        egui::Button::new("[Apply]"),
+                    );
+                    if apply.clicked() {
+                        st.rename_strain_request =
+                            Some((name.to_string(), st.rename_strain_buf.clone()));
+                    }
+                }
             }
+
+            // ---- M47 cross-planet dynasty lineage timeline ----
+            ui.separator();
+            ui.label(
+                RichText::new("DYNASTY LINEAGE TIMELINE")
+                    .strong()
+                    .color(Color32::from_rgb(255, 90, 235))
+                    .size(10.5),
+            );
+            for record in &colony.planet_history {
+                let launch = colony
+                    .dynasty
+                    .launches
+                    .iter()
+                    .find(|entry| entry.planet_index == record.planet_index);
+                let day = launch.map_or_else(
+                    || {
+                        record.launch_tick.saturating_mul(180) / Colony::DAY_SECONDS + 1
+                    },
+                    |entry| entry.launch_day,
+                );
+                let champion = launch
+                    .map(|entry| {
+                        entry
+                            .champion_species
+                            .iter()
+                            .map(|raw| colony.display_species_name(raw))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| "-".to_string());
+                ui.label(
+                    RichText::new(format!(
+                        "Planet #{} ({}) -- Day {} | Max Gen {} | Champion: {}",
+                        record.planet_index,
+                        record.theme.name(),
+                        day,
+                        record.champion_gen,
+                        champion
+                    ))
+                    .color(Color32::from_rgb(210, 220, 235))
+                    .size(9.0),
+                );
+            }
+            let current_champion = s
+                .top_species
+                .first()
+                .map(|(raw, _, _)| colony.display_species_name(raw))
+                .unwrap_or_else(|| "-".to_string());
+            ui.label(
+                RichText::new(format!(
+                    "Planet #{} ({}) -- Day {} | Max Gen {} | Champion: {}",
+                    colony.planet_index,
+                    colony.world.theme.name(),
+                    colony.day_number(),
+                    s.max_gen,
+                    current_champion
+                ))
+                .color(Color32::from_rgb(120, 240, 255))
+                .size(9.0),
+            );
 
             // ---- M28 selection pressure + two-parent gene splicer ----
             ui.separator();
@@ -5880,6 +5999,10 @@ impl Default for HudState {
             selected_tile: None,
             selected_bot: None,
             evo_graph_open: false,
+            highlighted_strain: None,
+            rename_strain_target: None,
+            rename_strain_buf: String::new(),
+            rename_strain_request: None,
             selection_pressure_request: None,
             splice_parent_a: None,
             splice_parent_b: None,

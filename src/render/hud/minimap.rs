@@ -525,6 +525,17 @@ pub(super) fn globe_minimap_card(
                         if stopped {
                             painter.circle_stroke(p, 4.8, Stroke::new(1.1, Color32::from_rgb(255, 110, 65)));
                         }
+                        if st.highlighted_strain.as_deref() == Some(b.genome.species_name()) {
+                            let pulse = ((ctx.time() as f32) * 4.0).sin() * 0.5 + 0.5;
+                            painter.circle_stroke(
+                                p,
+                                6.5,
+                                Stroke::new(
+                                    1.0 + pulse,
+                                    Color32::from_rgb(255, 90, 235),
+                                ),
+                            );
+                        }
                         if st.selected_bot == Some(b.id)
                             || hovered_bot.is_some_and(|(hi, _)| hi == idx)
                         {

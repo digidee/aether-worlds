@@ -705,6 +705,8 @@ pub struct Colony {
     /// M19 selective breeding: favored lineage (`BotGenome::species_name`);
     /// parents of that species get TRIPLE-weighted in `breed_offspring`.
     pub favored_species: Option<String>,
+    /// M47: player-facing aliases keyed by the raw species name.
+    pub custom_strain_names: std::collections::BTreeMap<String, String>,
     /// M28: trait emphasized by tournament selection pressure.
     pub selection_pressure: SelectionPressure,
     /// M19 live energy-transfer arcs for the 3D beam FX (Pass B):
@@ -972,7 +974,31 @@ impl Colony {
         }
     }
 
+    pub fn display_species_name(&self, raw: &str) -> String {
+        self.custom_strain_names
+            .get(raw)
+            .cloned()
+            .unwrap_or_else(|| raw.to_string())
+    }
+
+    pub fn rename_strain(&mut self, raw: &str, alias: &str) {
+        let alias: String = alias
+            .chars()
+            .filter(|c| (' '..='~').contains(c))
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(24)
+            .collect();
+        if alias.is_empty() {
+            self.custom_strain_names.remove(raw);
+        } else {
+            self.custom_strain_names.insert(raw.to_string(), alias);
+        }
+    }
+
     pub fn sync_dynasty_from(&mut self, other: &Colony) {
+        self.custom_strain_names = other.custom_strain_names.clone();
         self.conquered_biomes = other.conquered_biomes.clone();
         self.planet_history = other.planet_history.clone();
         self.dynasty = other.dynasty.clone();
@@ -1071,6 +1097,7 @@ impl Colony {
             selection_pressure: SelectionPressure::Balanced,
             rally_tile: None,
             favored_species: None,
+            custom_strain_names: std::collections::BTreeMap::new(),
             energy_arcs: Vec::new(),
             sawmill_runs: 0,
             stonecutter_runs: 0,
@@ -1854,6 +1881,7 @@ impl Colony {
         col.sector_index = self.sector_index;
         col.warp_gate_built = self.warp_gate_built;
         col.selection_pressure = self.selection_pressure;
+        col.custom_strain_names = self.custom_strain_names.clone();
         let has_cryo_cells = col.has_relic(PlanetTheme::FrozenAlpine);
         for bot in &mut col.bots {
             Self::apply_spawned_bot_relics(bot, has_cryo_cells);
@@ -6299,6 +6327,35 @@ mod tests {
         assert_eq!(colony.planet_history, current.planet_history);
         assert_eq!(colony.dynasty, current.dynasty);
         assert_eq!(current.deploy_to_new_planet(28, PlanetTheme::Archipelago).dyson_nodes, 7);
+    }
+
+    #[test]
+    fn custom_strain_names_persist_across_dynasty_and_save() {
+        let mut source = Colony::new(47);
+        source.rename_strain("Balanced", "  Aether\u{2019} Guards  ");
+        assert_eq!(source.display_species_name("Balanced"), "Aether Guards");
+        assert_eq!(source.display_species_name("Unknown"), "Unknown");
+
+        source.rename_strain("Heavy Hauler", &"x".repeat(30));
+        assert_eq!(source.display_species_name("Heavy Hauler"), "x".repeat(24));
+        source.rename_strain("Frontier Scout", " \t\u{2019} ");
+        assert!(!source.custom_strain_names.contains_key("Frontier Scout"));
+
+        let mut synced = Colony::new(48);
+        synced.sync_dynasty_from(&source);
+        assert_eq!(synced.custom_strain_names, source.custom_strain_names);
+        let deployed = source.deploy_to_new_planet(49, PlanetTheme::Archipelago);
+        assert_eq!(deployed.custom_strain_names, source.custom_strain_names);
+
+        let path = std::env::temp_dir().join(format!(
+            "aether_m47_custom_strain_{}.json",
+            std::process::id()
+        ));
+        crate::sim::save::save_colony(&source, &path).expect("save custom strain names");
+        let loaded = crate::sim::save::load_colony(&path).expect("load custom strain names");
+        let _ = std::fs::remove_file(path);
+        assert_eq!(loaded.custom_strain_names, source.custom_strain_names);
+        assert_eq!(loaded.display_species_name("Balanced"), "Aether Guards");
     }
 
     #[test]

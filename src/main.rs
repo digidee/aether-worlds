@@ -1645,6 +1645,12 @@ impl App {
                 self.hud.inspecting_planet = None;
             }
         }
+        if let Some((raw, alias)) = self.hud.rename_strain_request.take() {
+            self.colony.rename_strain(&raw, &alias);
+            self.hud.rename_strain_target = None;
+            self.hud.rename_strain_buf.clear();
+            self.hud.active_toast = Some(("Strain renamed!".to_string(), 2.0));
+        }
         if let Some(sp) = std::mem::take(&mut self.hud.favor_species_request) {
             self.colony.toggle_favor_species(&sp);
             let favored = self.colony.favored_species.as_deref() == Some(sp.as_str());
