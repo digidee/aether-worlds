@@ -1091,8 +1091,8 @@ pub fn draw(
     let viewport_rect = ctx.content_rect();
     let viewport_size = viewport_rect.size();
     let old_size = st.last_hud_size;
-    st.hud_reflow_frame =
-        old_size != egui::Vec2::ZERO && (viewport_size - old_size).length_sq() > 1.0;
+    st.hud_reflow_frame = st.hud_reflow_frame
+        || (old_size != egui::Vec2::ZERO && (viewport_size - old_size).length_sq() > 1.0);
     st.last_hud_size = viewport_size;
     if st.hud_reflow_frame {
         // Preserve every custom-resized/positioned HUD window across OS window
@@ -1593,6 +1593,11 @@ pub fn draw(
             {
                 st.follow_ai = !st.follow_ai;
             }
+        }
+        sep(ui);
+        if ui.button("[Reset HUD]").clicked() {
+            st.reset_window_layout();
+            st.active_toast = Some(("HUD LAYOUT RESET".to_string(), 3.0));
         }
     });
 
@@ -2504,7 +2509,7 @@ pub fn draw(
                 .inner_margin(6.0)
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new("LMB drag turn globe / click inspect - RMB orbit - WASD glide - Wheel zoom - Tab overview - Esc close - H home - F1 cinema - F2 map - F12 photo")
+                        RichText::new("LMB drag turn globe / click inspect - RMB orbit - WASD glide - Wheel zoom - Tab overview - Esc close - H home - F1 cinema - F2 map - F12 photo - F9 reset HUD")
                             .color(Color32::from_rgb(150, 165, 185))
                             .size(11.0),
                     );
@@ -2512,6 +2517,7 @@ pub fn draw(
         });
 
     // ---- stockpile rate bookkeeping ----
+    st.hud_reflow_frame = false;
     if st.prev_tick != colony.tick_count {
         st.prev_tick = colony.tick_count;
         st.prev_stock = Resource::ALL.iter().map(|r| (*r, colony.stockpile.get(*r))).collect();
@@ -5947,6 +5953,16 @@ fn overview_insights_tab(ui: &mut egui::Ui, colony: &Colony, st: &mut HudState) 
 }
 
 impl HudState {
+    pub fn reset_window_layout(&mut self) {
+        self.window_rects.clear();
+        self.live_window_rects.clear();
+        self.resize_pos_dirty.clear();
+        self.hud_reflow_frame = true;
+        self.minimap_open = true;
+        self.roster_open = true;
+        self.minimap_fullscreen = false;
+    }
+
     pub fn update_resource_rates(&mut self, colony: &Colony) {
         let tick_reset = colony.tick_count < self.rate_last_tick;
         let first_sample = self.rate_last_tick == 0 && colony.tick_count > 0;
@@ -6541,6 +6557,77 @@ mod tests {
             panic!("hidden terrain read was evaluated")
         });
         assert_eq!(value, None);
+    }
+
+    #[test]
+    fn reset_window_layout_restores_non_overlapping_hud() {
+        let ctx = egui::Context::default();
+        let colony = Colony::new(11);
+        let mut st = HudState::default();
+        let id = egui::Id::unique("globe_minimap_card");
+        let custom = egui::Rect::from_min_size(
+            egui::pos2(500.0, 300.0),
+            egui::vec2(460.0, 260.0),
+        );
+        st.window_rects.insert(id, custom);
+        st.live_window_rects.insert(id, custom);
+        st.resize_pos_dirty.insert(id);
+        st.roster_open = false;
+        st.minimap_open = false;
+        st.minimap_fullscreen = true;
+
+        st.reset_window_layout();
+        assert!(st.window_rects.is_empty());
+        assert!(st.live_window_rects.is_empty());
+        assert!(st.resize_pos_dirty.is_empty());
+        assert!(st.hud_reflow_frame);
+        assert!(st.roster_open && st.minimap_open && !st.minimap_fullscreen);
+
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            ctx.begin_pass(input());
+            draw(
+                &ctx,
+                &colony,
+                &mut st,
+                10.0,
+                glam::Vec3::Y,
+                &crate::render::camera::OrbitCamera::default(),
+                None,
+            );
+            let _ = ctx.end_pass();
+        }
+        let names = [
+            "civ_score_card",
+            "bot_roster_card",
+            "globe_minimap_card",
+            "cities_card_float",
+        ];
+        let rects: Vec<egui::Rect> = ctx.memory(|mem| {
+            names
+                .into_iter()
+                .map(|name| {
+                    mem.area_rect(egui::Id::unique(name))
+                        .unwrap_or_else(|| panic!("missing HUD window rect for {name}"))
+                })
+                .collect()
+        });
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                assert!(
+                    !rects[i].intersects(rects[j]),
+                    "reset HUD windows overlap: {:?} and {:?}",
+                    rects[i],
+                    rects[j]
+                );
+            }
+        }
     }
 
     #[test]

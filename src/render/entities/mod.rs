@@ -4485,6 +4485,25 @@ pub fn build_fx_instances(
                     }
                 }
             }
+            GodPower::ClimateHarmony => {
+                for i in 0..10 {
+                    let angle = i as f32 * std::f32::consts::TAU / 10.0;
+                    let radius = 1.5 + age * 3.0;
+                    push_box_local(
+                        &mut out,
+                        local_frame,
+                        [
+                            radius * angle.cos(),
+                            1.8 + age * 5.0 + i as f32 * 0.08,
+                            radius * angle.sin(),
+                        ],
+                        [0.18; 3],
+                        [0.35, 0.95, 0.85],
+                        [0.25, 1.20, 1.05],
+                        (1.0 - age) * 2.0,
+                    );
+                }
+            }
         }
     }
     // Pulsing action beacons.

@@ -2300,6 +2300,12 @@ impl ApplicationHandler for App {
                             self.hud.minimap_open = true;
                             self.hud.cinema_mode = false;
                         }
+                        PhysicalKey::Code(KeyCode::F9) => {
+                            self.hud.reset_window_layout();
+                            self.hud.active_toast =
+                                Some(("HUD LAYOUT RESET".to_string(), 3.0));
+                            self.audio.play_discovery_chime();
+                        }
                         PhysicalKey::Code(KeyCode::F12) => {
                             let path = format!(
                                 "screenshots/photo_{}.png",

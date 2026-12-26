@@ -427,7 +427,7 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         exotics: snap.exotics,
         sector_index: snap.sector_index,
         warp_gate_built: snap.warp_gate_built,
-        god_power_ready_tick: [0; 4],
+        god_power_ready_tick: [0; 5],
         god_vfx: Vec::new(),
         // M30 orbital deliveries are transient and never serialized.
         drop_pods: Vec::new(),

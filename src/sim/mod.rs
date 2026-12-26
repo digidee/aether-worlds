@@ -107,14 +107,16 @@ pub enum GodPower {
     TerraformBurst,
     AetherBloom,
     MutationPulse,
+    ClimateHarmony,
 }
 
 impl GodPower {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::OverchargeAura,
         Self::TerraformBurst,
         Self::AetherBloom,
         Self::MutationPulse,
+        Self::ClimateHarmony,
     ];
 
     pub fn index(self) -> usize {
@@ -123,6 +125,7 @@ impl GodPower {
             Self::TerraformBurst => 1,
             Self::AetherBloom => 2,
             Self::MutationPulse => 3,
+            Self::ClimateHarmony => 4,
         }
     }
 
@@ -132,12 +135,13 @@ impl GodPower {
             Self::TerraformBurst => "Terraform",
             Self::AetherBloom => "Aether Bloom",
             Self::MutationPulse => "Mutate",
+            Self::ClimateHarmony => "Harmony",
         }
     }
 
     pub fn cost(self) -> u32 {
         match self {
-            Self::OverchargeAura | Self::TerraformBurst => 2,
+            Self::OverchargeAura | Self::TerraformBurst | Self::ClimateHarmony => 2,
             Self::AetherBloom | Self::MutationPulse => 3,
         }
     }
@@ -146,6 +150,7 @@ impl GodPower {
         match self {
             Self::OverchargeAura | Self::TerraformBurst => 90,
             Self::AetherBloom | Self::MutationPulse => 150,
+            Self::ClimateHarmony => 120,
         }
     }
 
@@ -155,6 +160,7 @@ impl GodPower {
             Self::TerraformBurst => [1.0, 0.78, 0.25],
             Self::AetherBloom => [0.25, 0.98, 0.62],
             Self::MutationPulse => [0.82, 0.35, 1.0],
+            Self::ClimateHarmony => [0.35, 0.95, 0.85],
         }
     }
 
@@ -164,6 +170,7 @@ impl GodPower {
             Self::TerraformBurst => "Flatten nearby dry terrain",
             Self::AetherBloom => "Grow trees, crystals and iron nearby",
             Self::MutationPulse => "Boost nearby bot traits",
+            Self::ClimateHarmony => "Calm harsh weather into BloomRain and refresh colony bots",
         }
     }
 }
@@ -780,7 +787,7 @@ pub struct Colony {
     reachable: Vec<u16>,
     reachable_sig: (u64, usize, usize, usize),
     /// M29 runtime-only god-power cooldowns and shockwave effects.
-    pub god_power_ready_tick: [u64; 4],
+    pub god_power_ready_tick: [u64; 5],
     pub god_vfx: Vec<(TileCoord, GodPower, u64)>,
     /// M30 runtime-only orbital freighter deliveries (not saved).
     pub drop_pods: Vec<DropPod>,
@@ -1132,7 +1139,7 @@ impl Colony {
             warp_gate_built: false,
             reachable: Vec::new(),
             reachable_sig: (u64::MAX, usize::MAX, usize::MAX, usize::MAX),
-            god_power_ready_tick: [0; 4],
+            god_power_ready_tick: [0; 5],
             god_vfx: Vec::new(),
             drop_pods: Vec::new(),
             meteors: Vec::new(),
@@ -1267,6 +1274,15 @@ impl Colony {
                         bot.genome.sanitize();
                     }
                 }
+            }
+            GodPower::ClimateHarmony => {
+                self.era = WorldEra::BloomRain;
+                self.era_ticks = 0;
+                for bot in &mut self.bots {
+                    bot.energy = (bot.energy + 35.0).min(bot::CHARGER_CAP);
+                }
+                self.spawn_celebration(center, power.color());
+                return Ok("Climate Harmony: BloomRain restored & bots energized".to_string());
             }
         }
         Ok(format!("{} cast at {:?}", power.name(), center))
@@ -3946,6 +3962,29 @@ mod tests {
                 && (bot.genome.strength - 1.08).abs() < 1e-6
                 && (bot.genome.longevity - 1.08).abs() < 1e-6
         }));
+    }
+
+    #[test]
+    fn god_power_climate_harmony_restores_era_and_bots() {
+        let mut c = god_power_fixture();
+        c.era = WorldEra::SolarFlare;
+        c.era_ticks = ERA_DURATION_TICKS - 1;
+        for bot in &mut c.bots {
+            bot.energy = 0.0;
+        }
+        let message = c
+            .cast_god_power(GodPower::ClimateHarmony, c.core_tile)
+            .expect("climate harmony");
+        assert_eq!(message, "Climate Harmony: BloomRain restored & bots energized");
+        assert_eq!(c.era, WorldEra::BloomRain);
+        assert_eq!(c.era_ticks, 0);
+        assert!(c.bots.iter().all(|bot| bot.energy == 35.0));
+        assert_eq!(c.stockpile.get(Resource::AetherCell), 10);
+        assert_eq!(GodPower::ClimateHarmony.index(), 4);
+        assert_eq!(GodPower::ALL[4], GodPower::ClimateHarmony);
+        assert_eq!(c.god_power_ready_tick[4], c.tick_count + 120);
+        assert_eq!(c.god_power_cooldown_left(GodPower::ClimateHarmony), 120);
+        assert_eq!(c.celebrations.len(), 1);
     }
 
     #[test]
