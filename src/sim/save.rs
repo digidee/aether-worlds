@@ -361,6 +361,8 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         dyson_nodes: snap.dyson_nodes,
         god_power_ready_tick: [0; 4],
         god_vfx: Vec::new(),
+        // M30 orbital deliveries are transient and never serialized.
+        drop_pods: Vec::new(),
     };
     // Version 1 stores heights and tunnel floors, not occupancy bits. Rebuild
     // the same deterministic 3D cavities without changing the save schema.

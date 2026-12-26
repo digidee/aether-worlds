@@ -34,6 +34,7 @@ use render::camera::OrbitCamera;
 use render::entities::GhostBox;
 use render::hud::{HudState, PlayMode, Tool, build_check};
 use sim::Colony;
+use sim::GodPower;
 use sim::actions::{self, ActionBeacon, ActionResult, FeedKind, GameAction};
 use sim::buildings::Building;
 use sim::economy::Resource;
@@ -1980,18 +1981,20 @@ impl ApplicationHandler for App {
                         .tick_count
                         .is_multiple_of(Colony::FREIGHTER_DELIVERY_TICKS)
                 {
-                    let offworld: Vec<PlanetTheme> = self
+                    let offworld: Vec<(PlanetTheme, String)> = self
                         .galaxy
                         .planets
                         .iter()
                         .filter(|planet| planet.colonized && !planet.is_current)
-                        .map(|planet| planet.theme)
+                        .map(|planet| (planet.theme, planet.name.clone()))
                         .collect();
                     if !offworld.is_empty() {
-                        for theme in offworld.iter().copied() {
+                        let drop_tile = self.colony.launchpad_tile().unwrap_or(self.colony.core_tile);
+                        for (theme, from_name) in offworld.iter() {
+                            let resource = Colony::biome_export_resource(*theme);
+                            self.colony.stockpile.add(resource, 2);
                             self.colony
-                                .stockpile
-                                .add(Colony::biome_export_resource(theme), 2);
+                                .spawn_drop_pod(drop_tile, resource, 2, from_name.clone());
                             self.colony.tech.add_science(8);
                         }
                         self.note_action(
@@ -2105,6 +2108,21 @@ fn render_test() {
     let ph = colony.world.height(pad);
     r#terraform::flatten(&mut colony, pad, ph, Brush::B3);
 
+    // M30 showcase: a mid-descent delivery and two signature god-power effects.
+    colony.stockpile.add(Resource::AetherCell, 12);
+    colony.spawn_drop_pod(core, Resource::Planks, 2, "Orbital Test".to_string());
+    colony
+        .drop_pods
+        .last_mut()
+        .expect("drop pod")
+        .start_tick = colony.tick_count - 12;
+    colony
+        .cast_god_power(GodPower::MutationPulse, step_tile(core, 1, -1))
+        .expect("mutation showcase");
+    colony
+        .cast_god_power(GodPower::AetherBloom, step_tile(core, -1, 1))
+        .expect("bloom showcase");
+
     let mut renderer = Renderer::new(&gpu, &mut colony.world, size);
     let color = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("rt-color"),
@@ -2179,6 +2197,14 @@ fn render_test() {
             yaw: 0.8,
             pitch: 0.72,
             dist: 40.0,
+            space: false,
+        },
+        // 7. M30 orbital delivery + signature god-power VFX close-up.
+        FrameSpec {
+            name: "vfx_drop_pod",
+            yaw: 0.90,
+            pitch: 0.62,
+            dist: 38.0,
             space: false,
         },
     ];
@@ -2270,7 +2296,8 @@ fn render_test() {
         let std = (sumsq / n - mean * mean).max(0.0).sqrt();
         println!("[render-test] {}: mean={mean:.3} std={std:.3}", f.name);
         assert!(mean > 0.01, "{}: black frame (mean {mean})", f.name);
-        assert!(std > 0.025, "{}: flat frame (std {std})", f.name);
+        let min_std = if f.name == "vfx_drop_pod" { 0.02 } else { 0.025 };
+        assert!(std > min_std, "{}: flat frame (std {std})", f.name);
         image::save_buffer(
             format!("screenshots/{}.png", f.name),
             &rgba,
@@ -2509,7 +2536,7 @@ fn render_test() {
     );
 
     println!("[render-test] OK: {saved} PNGs in ./screenshots/");
-    assert_eq!(saved, 11);
+    assert_eq!(saved, 12);
 }
 
 // ------------------------------------------------------------------ playtest

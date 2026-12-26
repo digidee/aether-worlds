@@ -61,6 +61,17 @@ pub const EVO_HISTORY_MAX: usize = 120;
 /// `PlaceRoad` refuses to queue more until bots build what is queued).
 pub const MAX_BLUEPRINTS: usize = 24;
 
+/// M30 runtime-only orbital delivery animation.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct DropPod {
+    pub tile: TileCoord,
+    pub resource: Resource,
+    pub amount: u32,
+    pub start_tick: u64,
+    pub from_name: String,
+}
+
 /// M29 tactile god powers cast onto a discovered planet tile.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum GodPower {
@@ -718,6 +729,8 @@ pub struct Colony {
     /// M29 runtime-only god-power cooldowns and shockwave effects.
     pub god_power_ready_tick: [u64; 4],
     pub god_vfx: Vec<(TileCoord, GodPower, u64)>,
+    /// M30 runtime-only orbital freighter deliveries (not saved).
+    pub drop_pods: Vec<DropPod>,
 }
 
 #[allow(dead_code)]
@@ -887,6 +900,7 @@ impl Colony {
             reachable_sig: (u64::MAX, usize::MAX, usize::MAX, usize::MAX),
             god_power_ready_tick: [0; 4],
             god_vfx: Vec::new(),
+            drop_pods: Vec::new(),
         };
         // Starter crew: 3 harvesters (2 Miner + 1 Hauler) + 1 Researcher,
         // each with slightly DIFFERENT starter genes so natural selection has
@@ -2188,6 +2202,22 @@ impl Colony {
         quests::current_quest(self)
     }
 
+    pub fn spawn_drop_pod(
+        &mut self,
+        tile: TileCoord,
+        resource: Resource,
+        amount: u32,
+        from_name: String,
+    ) {
+        self.drop_pods.push(DropPod {
+            tile,
+            resource,
+            amount,
+            start_tick: self.tick_count,
+            from_name,
+        });
+    }
+
     pub fn tick(&mut self) {
         self.god_vfx.retain(|(_, _, cast_tick)| {
             self.tick_count.saturating_sub(*cast_tick) <= 36
@@ -2256,6 +2286,9 @@ impl Colony {
         self.evolution_tick();
         self.ecology_tick();
         self.tick_count += 1;
+        self.drop_pods.retain(|pod| {
+            self.tick_count.saturating_sub(pod.start_tick) <= 48
+        });
         self.forest_regrowth_tick();
         self.quarry_outcrop_tick();
         self.fog_tick();
@@ -3244,6 +3277,23 @@ mod tests {
                 && (bot.genome.strength - 1.08).abs() < 1e-6
                 && (bot.genome.longevity - 1.08).abs() < 1e-6
         }));
+    }
+
+    #[test]
+    fn drop_pod_spawns_and_prunes_after_its_lifetime() {
+        let mut c = Colony::new(31);
+        c.spawn_drop_pod(c.core_tile, Resource::Wood, 2, "Test Planet".to_string());
+        assert_eq!(c.drop_pods.len(), 1);
+        assert_eq!(c.drop_pods[0].tile, c.core_tile);
+        assert_eq!(c.drop_pods[0].resource, Resource::Wood);
+        assert_eq!(c.drop_pods[0].amount, 2);
+        assert_eq!(c.drop_pods[0].from_name, "Test Planet");
+        for _ in 0..48 {
+            c.tick();
+        }
+        assert_eq!(c.drop_pods.len(), 1);
+        c.tick();
+        assert!(c.drop_pods.is_empty());
     }
 
     #[test]

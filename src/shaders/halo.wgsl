@@ -33,15 +33,15 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     let n = normalize(i.nrm);
     let sun = normalize(g.sun_dir.xyz);
     let sd = dot(n, sun);
-    // M23: a narrow amber-coral twilight band tracks the moving terminator.
-    let twilight = exp(-pow(sd * 5.5, 2.0));
+    // M30: a warm, bounded sunset band and a saturated sapphire day limb.
+    let twilight = exp(-pow(sd * 4.8, 2.0));
     let term = exp(-sd * sd / 0.10);
-    let day_limb = vec3<f32>(0.38, 0.58, 0.95);
+    let day_limb = vec3<f32>(0.32, 0.54, 1.08);
     let night_limb = vec3<f32>(0.16, 0.24, 0.44);
-    let gold = vec3<f32>(1.0, 0.48, 0.16);
+    let gold = vec3<f32>(1.0, 0.54, 0.18);
     let local_night = smoothstep(0.18, -0.18, sd);
     var col : vec3<f32> = mix(day_limb, night_limb, local_night);
-    col = col + gold * twilight * (0.42 + term * 0.30);
+    col = col + gold * twilight * (0.44 + term * 0.26);
     let fres = pow(1.0 - abs(dot(n, view_dir)), 2.4);
     return vec4<f32>(col * fres * g.params.x, 1.0);
 }

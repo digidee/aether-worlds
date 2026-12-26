@@ -17,7 +17,7 @@ use glam::{Mat3, Mat4, Quat, Vec3};
 use crate::sim::actions::{ActionBeacon, FeedKind};
 use crate::sim::bot::Bot;
 use crate::sim::buildings::{BlueprintKind, Building};
-use crate::sim::{Colony, bot::BotKind};
+use crate::sim::{Colony, GodPower, bot::BotKind};
 use crate::voxel::block::Block;
 use crate::voxel::mesher::MeshVertex;
 use crate::voxel::{LandmarkKind, TileCoord, tile_normal};
@@ -2736,6 +2736,32 @@ pub fn build_entity_instances(colony: &Colony, offset: Vec3) -> Vec<EInst> {
     insts
 }
 
+/// M30: subtle warm windows and lanterns on model-backed industrial buildings.
+fn push_night_accents(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3) {
+    for building in &colony.buildings {
+        if !colony.is_tile_discovered(building.tile)
+            || !matches!(
+                building.kind,
+                Building::CityHub | Building::Sawmill | Building::Stonecutter | Building::Workshop
+            )
+        {
+            continue;
+        }
+        let frame = tile_frame(colony, building.tile, 0.0, offset);
+        for x in [-0.38, 0.38] {
+            push_box_local(
+                out,
+                frame,
+                [x, 0.68, 0.76],
+                [0.24, 0.16, 0.05],
+                [0.95, 0.68, 0.28],
+                [0.95, 0.68, 0.28],
+                0.55,
+            );
+        }
+    }
+}
+
 /// Blender 3D mesh + FX instance builder: emits sculpted `.glb` model
 /// instances for all buildings, bots, starship stages, and road/bridge decks
 /// when `use_models` is true, keeping dynamic procedural geometry (connecting
@@ -2749,10 +2775,13 @@ pub fn build_scene_instances(
 ) -> (Vec<EInst>, Vec<(super::models::ModelId, EInst)>) {
     use super::models::ModelId;
     if !use_models {
-        return (build_entity_instances(colony, offset), Vec::new());
+        let mut insts = build_entity_instances(colony, offset);
+        push_night_accents(&mut insts, colony, offset);
+        return (insts, Vec::new());
     }
     let mut insts: Vec<EInst> = Vec::new();
     let mut models: Vec<(ModelId, EInst)> = Vec::new();
+    push_night_accents(&mut insts, colony, offset);
     let time = super::scene_time(colony);
     let roads: std::collections::HashSet<TileCoord> =
         crate::sim::buildings::road_tiles(&colony.buildings)
@@ -3911,6 +3940,96 @@ pub fn build_fx_instances(
             }
         }
     }
+    // M30 orbital drop pods: cyan capsule + orange re-entry tail, then a
+    // golden twelve-segment touchdown shock ring.
+    for pod in &colony.drop_pods {
+        if !colony.is_tile_discovered(pod.tile) {
+            continue;
+        }
+        let elapsed = colony.tick_count.saturating_sub(pod.start_tick) as f32;
+        let frame = tile_frame(colony, pod.tile, 0.08, offset);
+        if elapsed <= 30.0 {
+            let t = elapsed / 30.0;
+            let alt = 36.0 * (1.0 - t * t);
+            push_box_local(
+                &mut out,
+                frame,
+                [0.0, alt, 0.0],
+                [0.55, 1.15, 0.55],
+                [0.38, 0.82, 0.92],
+                [0.25, 1.10, 1.55],
+                1.0,
+            );
+            for i in 0..5 {
+                let fade = 1.0 - i as f32 / 6.0;
+                push_box_local(
+                    &mut out,
+                    frame,
+                    [0.0, alt + 0.85 + i as f32 * 0.46, 0.0],
+                    [0.24; 3],
+                    [1.0, 0.58, 0.12],
+                    [2.0, 0.85, 0.15],
+                    fade,
+                );
+            }
+        } else if elapsed <= 48.0 {
+            let burst = (elapsed - 30.0) / 18.0;
+            let radius = 1.0 + burst * 4.5;
+            let up = tile_normal(pod.tile);
+            let right = up.cross(Vec3::Z).normalize_or(Vec3::X);
+            let forward = up.cross(right).normalize();
+            let base = crate::voxel::surface_pos_for(pod.tile, colony.world.height(pod.tile))
+                + up * 0.12
+                + offset;
+            for segment in 0..12 {
+                let a0 = segment as f32 * std::f32::consts::TAU / 12.0;
+                let a1 = (segment + 1) as f32 * std::f32::consts::TAU / 12.0;
+                let p0 = base + right * (radius * a0.cos()) + forward * (radius * a0.sin());
+                let p1 = base + right * (radius * a1.cos()) + forward * (radius * a1.sin());
+                let ring_frame = span_frame((p0 + p1) * 0.5, p1 - p0, up, Vec3::ZERO);
+                push_box_local(
+                    &mut out,
+                    ring_frame,
+                    [0.0; 3],
+                    [0.16, 0.12, (p1 - p0).length() + 0.10],
+                    [1.0, 0.72, 0.24],
+                    [1.0, 0.68, 0.20],
+                    (1.0 - burst) * 2.4,
+                );
+            }
+        }
+    }
+
+    // M30 blueprint welding: three deterministic amber-cyan sparks whenever
+    // a bot is close enough to work the discovered construction site.
+    for bp in &colony.blueprints {
+        if !colony.is_tile_discovered(bp.tile)
+            || !colony
+                .bots
+                .iter()
+                .any(|bot| crate::sim::pathfinding::heuristic(bot.tile, bp.tile) <= 2)
+        {
+            continue;
+        }
+        let frame = tile_frame(colony, bp.tile, 0.12, offset);
+        for i in 0..3u64 {
+            let flicker = 0.75 + 0.25 * (time * 17.0 + i as f32 * 2.1).sin();
+            let rise = (time * 2.4 + i as f32 * 0.31).fract();
+            push_box_local(
+                &mut out,
+                frame,
+                [
+                    (spark_rand(bp.tile.u as u64, i) - 0.5) * 0.55,
+                    0.18 + rise * 0.42,
+                    (spark_rand(bp.tile.v as u64, i + 9) - 0.5) * 0.55,
+                ],
+                [0.11; 3],
+                [1.0, 0.82, 0.36],
+                [1.6, 1.0, 0.3],
+                flicker,
+            );
+        }
+    }
     // M29 god-power shockwaves: 16 glowing segments follow the sphere surface.
     for &(center, power, cast_tick) in &colony.god_vfx {
         if !colony.is_tile_discovered(center) {
@@ -3946,6 +4065,81 @@ pub fn build_fx_instances(
                 color,
                 (1.0 - age) * 2.2,
             );
+        }
+        // M30 signature 3D effects beyond the shared shockwave ring.
+        let local_frame = tile_frame(colony, center, 0.18, offset);
+        match power {
+            GodPower::OverchargeAura => {
+                for i in 0..6 {
+                    let angle = i as f32 * std::f32::consts::TAU / 6.0;
+                    push_box_local(
+                        &mut out,
+                        local_frame,
+                        [(2.2 + age) * angle.cos(), 1.9 * (1.0 - age), (2.2 + age) * angle.sin()],
+                        [0.12, 3.8 * (1.0 - age), 0.12],
+                        [0.20, 0.92, 1.0],
+                        [0.20, 1.10, 1.35],
+                        1.2 + 0.5 * (time * 12.0 + i as f32).sin(),
+                    );
+                }
+            }
+            GodPower::TerraformBurst => {
+                for i in 0..8 {
+                    let angle = i as f32 * std::f32::consts::TAU / 8.0;
+                    push_box_local(
+                        &mut out,
+                        local_frame,
+                        [
+                            (1.0 + age * 2.8) * angle.cos(),
+                            0.25 + age * 4.5 + i as f32 * 0.06,
+                            (1.0 + age * 2.8) * angle.sin(),
+                        ],
+                        [0.32; 3],
+                        [1.0, 0.78, 0.25],
+                        [1.0, 0.72, 0.20],
+                        (1.0 - age) * 1.8,
+                    );
+                }
+            }
+            GodPower::AetherBloom => {
+                for i in 0..6 {
+                    let angle = i as f32 * std::f32::consts::TAU / 6.0;
+                    push_box_local(
+                        &mut out,
+                        local_frame,
+                        [2.0 * angle.cos(), 1.6 * (1.0 - age * 0.5), 2.0 * angle.sin()],
+                        [0.24, 3.2 * (1.0 - age * 0.5), 0.24],
+                        [0.20, 0.98, 0.62],
+                        [0.18, 1.20, 0.88],
+                        (1.0 - age) * 2.0,
+                    );
+                }
+            }
+            GodPower::MutationPulse => {
+                for i in 0..12 {
+                    for strand in 0..2 {
+                        let direction = if strand == 0 { 1.0 } else { -1.0 };
+                        let angle = i as f32 * std::f32::consts::TAU / 12.0
+                            + strand as f32 * std::f32::consts::PI
+                            + direction * (time * 2.5 + age * 4.0);
+                        let radius = 1.15 + age * 0.45;
+                        let color = if strand == 0 { [0.82, 0.35, 1.0] } else { [1.0, 0.76, 0.24] };
+                        push_box_local(
+                            &mut out,
+                            local_frame,
+                            [
+                                radius * angle.cos(),
+                                age * 6.5 + strand as f32 * 0.12,
+                                radius * angle.sin(),
+                            ],
+                            [0.22; 3],
+                            color,
+                            color,
+                            (1.0 - age) * 2.2,
+                        );
+                    }
+                }
+            }
         }
     }
     // Pulsing action beacons.
@@ -5039,6 +5233,33 @@ mod tests {
             }),
             "smelter ember glow missing"
         );
+    }
+
+    #[test]
+    fn drop_pod_and_signature_god_power_vfx_are_finite() {
+        let mut c = Colony::new(41);
+        c.tick_count = 12;
+        c.spawn_drop_pod(c.core_tile, crate::sim::economy::Resource::Wood, 2, "Test".to_string());
+        c.drop_pods[0].start_tick = 0;
+        let pods = build_fx_instances(&c, Vec3::ZERO, 0.5, &[], None, &[], 12);
+        assert!(pods.len() >= 6, "drop pod capsule and tail missing");
+        assert!(pods.iter().all(|instance| {
+            (0..4).all(|column| instance.model.col(column).as_ref().iter().all(|v| v.is_finite()))
+                && instance.color.iter().all(|v| v.is_finite())
+                && instance.emissive.iter().all(|v| v.is_finite())
+        }));
+
+        for power in crate::sim::GodPower::ALL {
+            c.god_vfx.clear();
+            c.god_vfx.push((c.core_tile, power, 0));
+            let instances = build_fx_instances(&c, Vec3::ZERO, 0.5, &[], None, &[], 12);
+            assert!(!instances.is_empty(), "{power:?} emitted no instances");
+            assert!(instances.iter().all(|instance| {
+                (0..4).all(|column| instance.model.col(column).as_ref().iter().all(|v| v.is_finite()))
+                    && instance.color.iter().all(|v| v.is_finite())
+                    && instance.emissive.iter().all(|v| v.is_finite())
+            }), "{power:?} emitted non-finite instances");
+        }
     }
 
     #[test]
