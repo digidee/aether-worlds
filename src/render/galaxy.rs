@@ -202,7 +202,7 @@ impl GalaxySystem {
             star_radius: 26.0,
             planets,
             viewed_planet_idx: 0,
-            rivals_enabled: true,
+            rivals_enabled: false,
             solaris_dyson: 1,
             vesper_dyson: 1,
             solaris_pact: false,
@@ -878,6 +878,8 @@ mod tests {
     #[test]
     fn rival_factions_diplomacy_and_annexation() {
         let mut system = system();
+        assert!(!system.rivals_enabled);
+        system.rivals_enabled = true;
         assert_eq!(system.planets[5].owner, Faction::Solaris);
         assert_eq!(system.planets[6].owner, Faction::Vesper);
 

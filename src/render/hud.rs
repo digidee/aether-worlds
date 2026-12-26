@@ -686,6 +686,9 @@ pub struct HudState {
     pub toggle_rivals_request: bool,
     pub sign_pact_request: Option<crate::render::galaxy::Faction>,
     pub annex_planet_request: Option<usize>,
+    /// Uncolonized planet currently being surveyed up close (no bots/buildings).
+    pub inspecting_planet: Option<(String, PlanetTheme, crate::render::galaxy::Faction)>,
+    pub return_home_colony_request: bool,
     /// Track last viewport size so floating HUD windows auto-reflow to screen
     /// edges and fit the new height whenever the OS window is resized.
     pub last_hud_size: egui::Vec2,
@@ -1412,9 +1415,84 @@ fn galaxy_hud(
                         colony.starship_stage.min(4)
                     ));
                 }
-                if !planet.is_current && ui.button("[Zoom Down to Surface]").clicked() {
-                    st.zoom_to_planet_request = Some(idx);
-                }
+            });
+        });
+}
+
+/// Clean read-only HUD shown when zoomed into an uncolonized planet for surface inspection.
+fn inspection_hud(
+    ctx: &egui::Context,
+    st: &mut HudState,
+    name: &str,
+    theme: PlanetTheme,
+    owner: crate::render::galaxy::Faction,
+) {
+    ctx.root_ui(|ui| {
+        bar_row(ui, |ui| {
+            if toggle_btn(ui, false, "[Galaxy]")
+                .on_hover_text("Zoom back out to 3D Galaxy View (G)")
+                .clicked()
+            {
+                st.toggle_galaxy_request = true;
+            }
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("[Return to Home Colony]")
+                            .strong()
+                            .color(Color32::from_rgb(8, 24, 30)),
+                    )
+                    .fill(OV_CYAN),
+                )
+                .on_hover_text("Return to your active colonized world (H)")
+                .clicked()
+            {
+                st.return_home_colony_request = true;
+            }
+            sep(ui);
+            let sun_lbl = match st.sun_mode {
+                SunMode::Orbit => "Sun: Orbit",
+                SunMode::Day => "Sun: Day",
+                SunMode::Night => "Sun: Night",
+            };
+            if ui.button(sun_lbl).clicked() {
+                st.set_sun_mode(st.sun_mode.next());
+            }
+        });
+    });
+
+    let status = match owner {
+        crate::render::galaxy::Faction::Neutral => "Uncolonized World (No Bots / Buildings)",
+        crate::render::galaxy::Faction::Solaris => "Solaris Concord Territory",
+        crate::render::galaxy::Faction::Vesper => "Vesper Syndicate Territory",
+        crate::render::galaxy::Faction::Player => "Colonized",
+    };
+    let (relic, bonus) = dynasty_relic_desc(theme);
+    let export = Colony::biome_export_resource(theme).name();
+    egui::Area::new(egui::Id::unique("planet_inspection_banner"))
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 52.0))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            panel().show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "PLANET SURVEY: {name} ({}) -- {status}",
+                            theme.name()
+                        ))
+                        .strong()
+                        .color(theme_color(theme))
+                        .size(13.0),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Export: {export}  |  Dynasty Relic: {relic} ({bonus})  |  Scroll out for Galaxy View or press [H] to return home"
+                        ))
+                        .color(OV_TEXT)
+                        .size(10.5),
+                    );
+                });
             });
         });
 }
@@ -1444,6 +1522,10 @@ pub fn draw(
     if st.galaxy_mode && let Some((system, cam)) = galaxy
     {
         galaxy_hud(ctx, colony, st, system, cam, orbit_cam);
+        return;
+    }
+    if let Some((name, theme, owner)) = st.inspecting_planet.clone() {
+        inspection_hud(ctx, st, &name, theme, owner);
         return;
     }
     ctx.root_ui(|ui| {
@@ -6559,6 +6641,8 @@ impl Default for HudState {
             toggle_rivals_request: false,
             sign_pact_request: None,
             annex_planet_request: None,
+            inspecting_planet: None,
+            return_home_colony_request: false,
             last_hud_size: egui::Vec2::ZERO,
             hud_reflow_frame: false,
             window_rects: std::collections::HashMap::new(),

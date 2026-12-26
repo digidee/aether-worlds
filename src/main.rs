@@ -126,6 +126,8 @@ struct App {
     galaxy: render::galaxy::GalaxySystem,
     galaxy_cam: render::galaxy::GalaxyCamera,
     galaxy_mode: bool,
+    /// Real home colony preserved while inspecting an uncolonized world.
+    stashed_home_colony: Option<(usize, Colony)>,
     // ---- Milestone 3: audio + event SFX bookkeeping ----
     audio: audio::AudioEngine,
     prev_wood_chopped: u32,
@@ -182,6 +184,7 @@ impl App {
             galaxy,
             galaxy_cam: render::galaxy::GalaxyCamera::default(),
             galaxy_mode: false,
+            stashed_home_colony: None,
             audio: audio::AudioEngine::new(),
             prev_wood_chopped: 0,
             prev_mineral_mined: 0,
@@ -315,22 +318,51 @@ impl App {
         {
             return;
         }
-        if self.galaxy.planets[self.galaxy.viewed_planet_idx].colonized {
-            let _ = sim::save::save_dynasty_planet(
-                &self.colony,
-                self.galaxy.viewed_planet_idx,
-            );
-        }
         let target = self.galaxy.planets[target_idx].clone();
-        let mut loaded = if target.colonized {
-            sim::save::load_dynasty_planet(target_idx)
-                .unwrap_or_else(|_| Colony::new_themed(target.seed, target.theme))
+        if !target.colonized {
+            if self.stashed_home_colony.is_none() {
+                self.stashed_home_colony = Some((
+                    self.galaxy.viewed_planet_idx,
+                    self.colony.clone(),
+                ));
+            }
+            let mut preview = Colony::new_themed(target.seed, target.theme);
+            preview.buildings.clear();
+            preview.bots.clear();
+            preview.discovered.fill(255);
+            preview.fog_dirty = true;
+            preview.sync_dynasty_from(&self.colony);
+            self.colony = preview;
+            self.hud.inspecting_planet =
+                Some((target.name.clone(), target.theme, target.owner));
+        } else if self
+            .stashed_home_colony
+            .as_ref()
+            .is_some_and(|(idx, _)| *idx == target_idx)
+        {
+            let (_, stashed) = self
+                .stashed_home_colony
+                .take()
+                .expect("stashed home colony exists");
+            self.colony = stashed;
         } else {
-            Colony::new_themed(target.seed, target.theme)
-        };
-        loaded.sync_dynasty_from(&self.colony);
-        self.colony = loaded;
+            if let Some((home_idx, home_col)) = self.stashed_home_colony.take() {
+                let _ = sim::save::save_dynasty_planet(&home_col, home_idx);
+            } else {
+                let _ = sim::save::save_dynasty_planet(
+                    &self.colony,
+                    self.galaxy.viewed_planet_idx,
+                );
+            }
+            let mut loaded = sim::save::load_dynasty_planet(target_idx)
+                .unwrap_or_else(|_| Colony::new_themed(target.seed, target.theme));
+            loaded.sync_dynasty_from(&self.colony);
+            self.colony = loaded;
+        }
         self.galaxy.set_viewed_planet(target_idx);
+        if target.colonized {
+            self.hud.inspecting_planet = None;
+        }
         self.cam.system_offset = Vec3::ZERO;
         self.cam.system_offset_target = None;
         self.hud.selected_bot = None;
@@ -411,6 +443,9 @@ impl App {
 
     /// One LMB press (not over HUD): run the active tool at the pick.
     fn sculpt_press(&mut self) {
+        if self.stashed_home_colony.is_some() {
+            return;
+        }
         let Some(hit) = self.pick() else { return };
         let brush = self.hud.brush;
         match self.hud.tool {
@@ -643,6 +678,9 @@ impl App {
     /// LMB held + moved: continue drag tools (cut/fill queue blueprints
     /// per swept tile, tunnel bores per swept tile).
     fn sculpt_drag(&mut self) {
+        if self.stashed_home_colony.is_some() {
+            return;
+        }
         let Some(hit) = self.pick() else { return };
         let brush = self.hud.brush;
         match self.hud.tool {
@@ -876,12 +914,40 @@ impl App {
             self.switch_viewed_planet(idx);
             self.cam.zoom_preset(render::camera::PRESET_SURFACE);
         }
+        if std::mem::take(&mut self.hud.return_home_colony_request)
+            && let Some((home_idx, _)) = self.stashed_home_colony.as_ref()
+        {
+            self.switch_viewed_planet(*home_idx);
+            self.cam.zoom_preset(render::camera::PRESET_SURFACE);
+        }
         if let Some(idx) = std::mem::take(&mut self.hud.select_galaxy_planet_request)
             && idx < self.galaxy.planets.len()
         {
             self.galaxy_cam.selected_planet = Some(idx);
             self.cam.system_offset_target =
                 Some(self.galaxy.unified_planet_pos(idx, render::scene_time(&self.colony)));
+        }
+        if self.cam.zoom_target.is_some_and(|target| target < 300.0)
+            && self.cam.dist < 500.0
+            && let Some(idx) = self.galaxy_cam.selected_planet
+            && idx != self.galaxy.viewed_planet_idx
+        {
+            self.switch_viewed_planet(idx);
+        }
+        if self.stashed_home_colony.is_some() {
+            self.hud.sign_pact_request = None;
+            self.hud.annex_planet_request = None;
+            self.hud.build_dyson_node_request = false;
+            self.hud.recruit_request = None;
+            self.hud.rally_request = None;
+            self.hud.clone_bot_request = None;
+            self.hud.build_rocket_stage_request = false;
+            self.hud.launch_request = false;
+            self.hud.deploy_new_planet_request = false;
+            self.hud.favor_species_request = None;
+            self.hud.selection_pressure_request = None;
+            self.hud.splice_request = None;
+            self.hud.cycle_era_request = false;
         }
         if std::mem::take(&mut self.hud.toggle_rivals_request) {
             self.galaxy.rivals_enabled = !self.galaxy.rivals_enabled;
@@ -952,6 +1018,9 @@ impl App {
                 .get(target_idx)
                 .is_some_and(|planet| planet.colonized)
         {
+            if let Some((home_idx, _)) = self.stashed_home_colony.as_ref() {
+                self.switch_viewed_planet(*home_idx);
+            }
             let target = self.galaxy.planets[target_idx].clone();
             let _ = sim::save::save_dynasty_planet(
                 &self.colony,
@@ -983,6 +1052,9 @@ impl App {
         if let Some(dest_idx) = std::mem::take(&mut self.hud.colonize_galaxy_planet_request)
             && let Some(dest) = self.galaxy.planets.get(dest_idx).cloned()
         {
+            if let Some((home_idx, _)) = self.stashed_home_colony.as_ref() {
+                self.switch_viewed_planet(*home_idx);
+            }
             if self.colony.can_launch_starship()
                 && !self.colony.starship_launched
                 && self.colony.launch_starship().is_ok()
@@ -1776,7 +1848,13 @@ impl ApplicationHandler for App {
                         PhysicalKey::Code(KeyCode::Tab) => {
                             self.hud.overview_open = !self.hud.overview_open;
                         }
-                        PhysicalKey::Code(KeyCode::KeyH) => self.hud.home_request = true,
+                        PhysicalKey::Code(KeyCode::KeyH) => {
+                            if self.stashed_home_colony.is_some() {
+                                self.hud.return_home_colony_request = true;
+                            } else {
+                                self.hud.home_request = true;
+                            }
+                        }
                         PhysicalKey::Code(KeyCode::Numpad1) => self.hud.speed = 1,
                         PhysicalKey::Code(KeyCode::Numpad2) => self.hud.speed = 2,
                         PhysicalKey::Code(KeyCode::Numpad3) => self.hud.speed = 4,
@@ -1926,6 +2004,8 @@ impl ApplicationHandler for App {
                         {
                             if self.galaxy_mode {
                                 self.pick_galaxy_planet();
+                            } else if self.stashed_home_colony.is_some() {
+                                // Inspection worlds are read-only.
                             } else if let Some(power) = self.hud.active_god_power {
                                 if let Some(hit) = self.pick() {
                                     match self.colony.cast_god_power(power, hit.tile) {
@@ -1996,7 +2076,21 @@ impl ApplicationHandler for App {
                 if self.voyage.is_none() {
                     self.cam.zoom(-dy);
                     if dy > 0.0
-                        && self.cam.dist < 320.0
+                        && self.cam.dist >= 260.0
+                        && self.galaxy_cam.selected_planet.is_none()
+                    {
+                        let aspect = self.size[0] as f32 / self.size[1].max(1) as f32;
+                        let ndc = [
+                            2.0 * self.mouse_pos.x as f32 / self.size[0] as f32 - 1.0,
+                            1.0 - 2.0 * self.mouse_pos.y as f32 / self.size[1] as f32,
+                        ];
+                        let (ro, rd) = self.cam.ray(ndc, aspect);
+                        self.galaxy_cam.selected_planet = self
+                            .galaxy
+                            .unified_ray_pick(ro, rd, render::scene_time(&self.colony));
+                    }
+                    if dy > 0.0
+                        && self.cam.dist < 500.0
                         && let Some(idx) = self.galaxy_cam.selected_planet
                         && idx != self.galaxy.viewed_planet_idx
                     {
@@ -2067,7 +2161,7 @@ impl ApplicationHandler for App {
         // Smooth per-frame sim accumulator: 4 ticks/sec at 1x (= 12 game-min/s,
         // so 1 full 24:00 day = 2 real minutes) scaling smoothly up to 1000x
         // with a 16ms frame budget so UI stays responsive at smooth FPS!
-        if self.hud.speed > 0 {
+        if self.hud.speed > 0 && self.stashed_home_colony.is_none() {
             self.sim_tick_acc =
                 (self.sim_tick_acc + dt as f64 * 4.0 * self.hud.speed as f64).min(200.0);
             let budget = Instant::now();
