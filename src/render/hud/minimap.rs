@@ -241,18 +241,17 @@ pub(super) fn globe_minimap_card(
         }
         w
     };
+    let custom_rect = if !st.minimap_fullscreen {
+        st.window_rects.get(&globe_id).copied()
+    } else {
+        None
+    };
     let globe_resp = win.show(ctx, |ui| {
             if !st.minimap_fullscreen && !custom_globe {
                 ui.set_min_width(layout.col1_w);
                 ui.set_max_width(layout.col1_w);
             }
-            let outer_avail = ui.available_size();
-            ui.take_available_width();
-            egui::ScrollArea::vertical()
-                .id_salt("globe_minimap_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                let depleted = colony.bots.iter().filter(|b| b.is_depleted()).count();
+            let depleted = colony.bots.iter().filter(|b| b.is_depleted()).count();
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("GLOBE MAP")
@@ -307,13 +306,22 @@ pub(super) fn globe_minimap_card(
                     return;
                 }
                 let tex_id = st.minimap_cache.ensure(ctx, colony, st.fog_of_war).id();
-                // Fit a 2:1 globe into the outer window's available width &
-                // height (captured before ScrollArea) so resizing the window
-                // in either axis scales the minimap smoothly.
-                let max_map_w = (outer_avail.x - 4.0).max(160.0);
-                let max_map_h = (outer_avail.y - 76.0).max(80.0);
-                let map_w = max_map_w.min(max_map_h * 2.0).max(160.0);
-                let map_h = map_w * 0.5;
+                // Auto-resize the minimap to fill BOTH the window's inner width
+                // and inner height cleanly (no dead void on either axis).
+                let (map_w, map_h) = if st.minimap_fullscreen {
+                    let mw = (screen_rect.width() * 0.82).clamp(240.0, 1200.0);
+                    (mw, (screen_rect.height() * 0.62).clamp(140.0, mw * 0.65))
+                } else if let Some(cr) = custom_rect {
+                    // Use the custom resized window rect directly so there is
+                    // zero 1-frame lag when dragging any edge or corner.
+                    let mw = (cr.width() - 20.0).max(160.0);
+                    let mh = (cr.height() - 102.0).max(68.0);
+                    (mw, mh)
+                } else {
+                    let mw = (ui.available_width() - 2.0).max(160.0);
+                    let mh = (layout.globe_h - 102.0).max(72.0);
+                    (mw, mh)
+                };
                 let (rect, resp) =
                     ui.allocate_exact_size(Vec2::new(map_w, map_h), egui::Sense::click_and_drag());
                 let painter = ui.painter_at(rect);
@@ -724,7 +732,6 @@ pub(super) fn globe_minimap_card(
                         .color(Color32::from_rgb(145, 162, 185))
                         .size(9.5),
                 );
-            });
         });
     if !st.minimap_fullscreen {
         all_edge_resize_handles(

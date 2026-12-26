@@ -1886,6 +1886,20 @@ impl App {
             Some((&self.galaxy, &self.galaxy_cam)),
         );
         let out = renderer.egui_ctx.end_pass();
+        if let Some(window) = self.window.as_ref() {
+            let cursor = match out.platform_output.cursor_icon {
+                egui::CursorIcon::ResizeHorizontal => winit::window::CursorIcon::EwResize,
+                egui::CursorIcon::ResizeVertical => winit::window::CursorIcon::NsResize,
+                egui::CursorIcon::ResizeNwSe => winit::window::CursorIcon::NwseResize,
+                egui::CursorIcon::ResizeNeSw => winit::window::CursorIcon::NeswResize,
+                egui::CursorIcon::PointingHand => winit::window::CursorIcon::Pointer,
+                egui::CursorIcon::Text => winit::window::CursorIcon::Text,
+                egui::CursorIcon::Grab => winit::window::CursorIcon::Grab,
+                egui::CursorIcon::Grabbing => winit::window::CursorIcon::Grabbing,
+                _ => winit::window::CursorIcon::Default,
+            };
+            window.set_cursor(cursor);
+        }
         for (id, deltas) in &out.textures_delta.set {
             for d in deltas {
                 renderer

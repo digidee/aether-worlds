@@ -696,59 +696,77 @@ fn all_edge_resize_handles<R>(
     let rect = ir.response.rect;
     let bounds = ctx.content_rect();
     let mut any_dragging = false;
-    let painter = ctx.layer_painter(egui::LayerId::new(order, id.with("resize_highlight")));
-    let stroke = egui::Stroke::new(2.0, Color32::from_rgb(90, 235, 255));
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        id.with("resize_highlight"),
+    ));
+    let glow_stroke = egui::Stroke::new(6.0, Color32::from_rgba_unmultiplied(70, 225, 255, 70));
+    let stroke = egui::Stroke::new(3.0, Color32::from_rgb(100, 240, 255));
+    // Subtle permanent bottom-right corner grip marks so every HUD panel
+    // visually communicates that its edges and corners are resizable.
+    let grip_col = Color32::from_rgba_unmultiplied(150, 185, 220, 120);
+    for step in [4.0f32, 8.0, 12.0] {
+        painter.line_segment(
+            [
+                egui::pos2(rect.max.x - step, rect.max.y - 2.0),
+                egui::pos2(rect.max.x - 2.0, rect.max.y - step),
+            ],
+            egui::Stroke::new(1.2, grip_col),
+        );
+    }
+    let edge_pad = 6.0;
+    let corner_inset = 10.0;
     for (edge, hit_rect, icon) in [
         (
             ResizeEdge::Left,
             egui::Rect::from_min_max(
-                egui::pos2(rect.min.x - 3.0, rect.min.y + 8.0),
-                egui::pos2(rect.min.x + 3.0, rect.max.y - 8.0),
+                egui::pos2(rect.min.x - edge_pad, rect.min.y + corner_inset),
+                egui::pos2(rect.min.x + edge_pad, rect.max.y - corner_inset),
             ),
             egui::CursorIcon::ResizeHorizontal,
         ),
         (
             ResizeEdge::Right,
             egui::Rect::from_min_max(
-                egui::pos2(rect.max.x - 3.0, rect.min.y + 8.0),
-                egui::pos2(rect.max.x + 3.0, rect.max.y - 8.0),
+                egui::pos2(rect.max.x - edge_pad, rect.min.y + corner_inset),
+                egui::pos2(rect.max.x + edge_pad, rect.max.y - corner_inset),
             ),
             egui::CursorIcon::ResizeHorizontal,
         ),
         (
             ResizeEdge::Top,
             egui::Rect::from_min_max(
-                egui::pos2(rect.min.x + 8.0, rect.min.y - 3.0),
-                egui::pos2(rect.max.x - 8.0, rect.min.y + 3.0),
+                egui::pos2(rect.min.x + corner_inset, rect.min.y - edge_pad),
+                egui::pos2(rect.max.x - corner_inset, rect.min.y + edge_pad),
             ),
             egui::CursorIcon::ResizeVertical,
         ),
         (
             ResizeEdge::Bottom,
             egui::Rect::from_min_max(
-                egui::pos2(rect.min.x + 8.0, rect.max.y - 3.0),
-                egui::pos2(rect.max.x - 8.0, rect.max.y + 3.0),
+                egui::pos2(rect.min.x + corner_inset, rect.max.y - edge_pad),
+                egui::pos2(rect.max.x - corner_inset, rect.max.y + edge_pad),
             ),
             egui::CursorIcon::ResizeVertical,
         ),
         (
             ResizeEdge::TopLeft,
-            egui::Rect::from_center_size(egui::pos2(rect.min.x, rect.min.y), egui::Vec2::splat(10.0)),
+            egui::Rect::from_center_size(egui::pos2(rect.min.x, rect.min.y), egui::Vec2::splat(16.0)),
             egui::CursorIcon::ResizeNwSe,
         ),
         (
             ResizeEdge::TopRight,
-            egui::Rect::from_center_size(egui::pos2(rect.max.x, rect.min.y), egui::Vec2::splat(10.0)),
+            egui::Rect::from_center_size(egui::pos2(rect.max.x, rect.min.y), egui::Vec2::splat(16.0)),
             egui::CursorIcon::ResizeNeSw,
         ),
         (
             ResizeEdge::BottomLeft,
-            egui::Rect::from_center_size(egui::pos2(rect.min.x, rect.max.y), egui::Vec2::splat(10.0)),
+            egui::Rect::from_center_size(egui::pos2(rect.min.x, rect.max.y), egui::Vec2::splat(16.0)),
             egui::CursorIcon::ResizeNeSw,
         ),
         (
             ResizeEdge::BottomRight,
-            egui::Rect::from_center_size(egui::pos2(rect.max.x, rect.max.y), egui::Vec2::splat(10.0)),
+            egui::Rect::from_center_size(egui::pos2(rect.max.x, rect.max.y), egui::Vec2::splat(16.0)),
             egui::CursorIcon::ResizeNwSe,
         ),
     ] {
@@ -768,7 +786,8 @@ fn all_edge_resize_handles<R>(
         let active = hresp.dragged() || hresp.hovered();
         if hresp.dragged() {
             any_dragging = true;
-            let new_rect = apply_edge_drag(rect, edge, hresp.drag_delta(), min_size, max_size, bounds);
+            let base_rect = st.window_rects.get(&id).copied().unwrap_or(rect);
+            let new_rect = apply_edge_drag(base_rect, edge, hresp.drag_delta(), min_size, max_size, bounds);
             st.window_rects.insert(id, new_rect);
             if matches!(
                 edge,
@@ -783,30 +802,61 @@ fn all_edge_resize_handles<R>(
         }
         if active {
             ctx.output_mut(|o| o.cursor_icon = icon);
+            let arm = 16.0;
             match edge {
-                ResizeEdge::Left => painter.line_segment(
-                    [egui::pos2(rect.min.x, rect.min.y), egui::pos2(rect.min.x, rect.max.y)],
-                    stroke,
-                ),
-                ResizeEdge::Right => painter.line_segment(
-                    [egui::pos2(rect.max.x, rect.min.y), egui::pos2(rect.max.x, rect.max.y)],
-                    stroke,
-                ),
-                ResizeEdge::Top => painter.line_segment(
-                    [egui::pos2(rect.min.x, rect.min.y), egui::pos2(rect.max.x, rect.min.y)],
-                    stroke,
-                ),
-                ResizeEdge::Bottom => painter.line_segment(
-                    [egui::pos2(rect.min.x, rect.max.y), egui::pos2(rect.max.x, rect.max.y)],
-                    stroke,
-                ),
-                ResizeEdge::TopLeft
-                | ResizeEdge::TopRight
-                | ResizeEdge::BottomLeft
-                | ResizeEdge::BottomRight => {
-                    painter.rect_stroke(hit_rect, 2.0, stroke, egui::StrokeKind::Outside)
+                ResizeEdge::Left => {
+                    let seg = [egui::pos2(rect.min.x, rect.min.y), egui::pos2(rect.min.x, rect.max.y)];
+                    painter.line_segment(seg, glow_stroke);
+                    painter.line_segment(seg, stroke);
                 }
-            };
+                ResizeEdge::Right => {
+                    let seg = [egui::pos2(rect.max.x, rect.min.y), egui::pos2(rect.max.x, rect.max.y)];
+                    painter.line_segment(seg, glow_stroke);
+                    painter.line_segment(seg, stroke);
+                }
+                ResizeEdge::Top => {
+                    let seg = [egui::pos2(rect.min.x, rect.min.y), egui::pos2(rect.max.x, rect.min.y)];
+                    painter.line_segment(seg, glow_stroke);
+                    painter.line_segment(seg, stroke);
+                }
+                ResizeEdge::Bottom => {
+                    let seg = [egui::pos2(rect.min.x, rect.max.y), egui::pos2(rect.max.x, rect.max.y)];
+                    painter.line_segment(seg, glow_stroke);
+                    painter.line_segment(seg, stroke);
+                }
+                ResizeEdge::TopLeft => {
+                    let h = [egui::pos2(rect.min.x, rect.min.y), egui::pos2(rect.min.x + arm, rect.min.y)];
+                    let v = [egui::pos2(rect.min.x, rect.min.y), egui::pos2(rect.min.x, rect.min.y + arm)];
+                    painter.line_segment(h, glow_stroke);
+                    painter.line_segment(v, glow_stroke);
+                    painter.line_segment(h, stroke);
+                    painter.line_segment(v, stroke);
+                }
+                ResizeEdge::TopRight => {
+                    let h = [egui::pos2(rect.max.x, rect.min.y), egui::pos2(rect.max.x - arm, rect.min.y)];
+                    let v = [egui::pos2(rect.max.x, rect.min.y), egui::pos2(rect.max.x, rect.min.y + arm)];
+                    painter.line_segment(h, glow_stroke);
+                    painter.line_segment(v, glow_stroke);
+                    painter.line_segment(h, stroke);
+                    painter.line_segment(v, stroke);
+                }
+                ResizeEdge::BottomLeft => {
+                    let h = [egui::pos2(rect.min.x, rect.max.y), egui::pos2(rect.min.x + arm, rect.max.y)];
+                    let v = [egui::pos2(rect.min.x, rect.max.y), egui::pos2(rect.min.x, rect.max.y - arm)];
+                    painter.line_segment(h, glow_stroke);
+                    painter.line_segment(v, glow_stroke);
+                    painter.line_segment(h, stroke);
+                    painter.line_segment(v, stroke);
+                }
+                ResizeEdge::BottomRight => {
+                    let h = [egui::pos2(rect.max.x, rect.max.y), egui::pos2(rect.max.x - arm, rect.max.y)];
+                    let v = [egui::pos2(rect.max.x, rect.max.y), egui::pos2(rect.max.x, rect.max.y - arm)];
+                    painter.line_segment(h, glow_stroke);
+                    painter.line_segment(v, glow_stroke);
+                    painter.line_segment(h, stroke);
+                    painter.line_segment(v, stroke);
+                }
+            }
         }
     }
     if !any_dragging
