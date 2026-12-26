@@ -3911,6 +3911,43 @@ pub fn build_fx_instances(
             }
         }
     }
+    // M29 god-power shockwaves: 16 glowing segments follow the sphere surface.
+    for &(center, power, cast_tick) in &colony.god_vfx {
+        if !colony.is_tile_discovered(center) {
+            continue;
+        }
+        let age = (colony.tick_count.saturating_sub(cast_tick) as f32 / 36.0).clamp(0.0, 1.0);
+        let radius = 8.5 * age + 1.2;
+        let up = tile_normal(center);
+        let right = up.cross(Vec3::Z).normalize_or(Vec3::X);
+        let forward = up.cross(right).normalize();
+        let ring_radius = crate::voxel::PLANET_R
+            + colony.world.height(center) as f32 * crate::voxel::LAYER_H
+            + 0.35;
+        let angular_radius = radius / crate::voxel::PLANET_R;
+        let point = |angle: f32| {
+            let tangent = right * angle.cos() + forward * angle.sin();
+            (up * angular_radius.cos() + tangent * angular_radius.sin()).normalize()
+                * ring_radius
+        };
+        let color = power.color();
+        for segment in 0..16 {
+            let a0 = segment as f32 * std::f32::consts::TAU / 16.0;
+            let a1 = (segment + 1) as f32 * std::f32::consts::TAU / 16.0;
+            let p0 = point(a0);
+            let p1 = point(a1);
+            let frame = span_frame((p0 + p1) * 0.5, p1 - p0, up, offset);
+            push_box_local(
+                &mut out,
+                frame,
+                [0.0; 3],
+                [0.12, 0.10, (p1 - p0).length() + 0.12],
+                color,
+                color,
+                (1.0 - age) * 2.2,
+            );
+        }
+    }
     // Pulsing action beacons.
     out.extend(build_beacon_instances(beacons, colony, offset, tick));
     // Discovered signature landmarks (procedural, sphere-upright silhouettes).

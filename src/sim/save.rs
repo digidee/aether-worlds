@@ -33,6 +33,42 @@ pub fn default_save_path() -> PathBuf {
     PathBuf::from("saves/colony_save.json")
 }
 
+#[derive(Clone, Debug)]
+pub struct SaveSlotSummary {
+    pub slot: u8,
+    pub planet_index: u32,
+    pub theme: PlanetTheme,
+    pub day: u32,
+    pub bots: usize,
+    pub dyson_nodes: u32,
+    pub seed: u64,
+}
+
+pub fn slot_save_path(slot: u8) -> PathBuf {
+    default_save_path()
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join(format!("slot_{slot}.json"))
+}
+
+pub fn inspect_save_slot_path(path: &Path, slot: u8) -> Option<SaveSlotSummary> {
+    let json = std::fs::read_to_string(path).ok()?;
+    let snap: ColonySnapshot = serde_json::from_str(&json).ok()?;
+    Some(SaveSlotSummary {
+        slot,
+        planet_index: snap.planet_index,
+        theme: snap.theme,
+        day: (snap.sim_seconds as u64 / Colony::DAY_SECONDS + 1) as u32,
+        bots: snap.bots.len(),
+        dyson_nodes: snap.dyson_nodes,
+        seed: snap.seed,
+    })
+}
+
+pub fn inspect_save_slot(slot: u8) -> Option<SaveSlotSummary> {
+    inspect_save_slot_path(&slot_save_path(slot), slot)
+}
+
 pub fn dynasty_planet_save_path(planet_id: usize) -> PathBuf {
     default_save_path()
         .parent()
@@ -323,6 +359,8 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         conquered_biomes: snap.conquered_biomes,
         planet_history: snap.planet_history,
         dyson_nodes: snap.dyson_nodes,
+        god_power_ready_tick: [0; 4],
+        god_vfx: Vec::new(),
     };
     // Version 1 stores heights and tunnel floors, not occupancy bits. Rebuild
     // the same deterministic 3D cavities without changing the save schema.
@@ -497,6 +535,28 @@ mod tests {
         assert_eq!(default_save_path(), PathBuf::from("saves/colony_save.json"));
         let _ = Face::PosY;
         let _ = BotGenome::random_starter(1, 0);
+    }
+
+    #[test]
+    fn inspect_save_slot_path_roundtrip() {
+        let mut colony = Colony::new(99);
+        colony.planet_index = 7;
+        colony.world.theme = PlanetTheme::VolcanicIron;
+        colony.sim_seconds = 3.0 * Colony::DAY_SECONDS as f64;
+        colony.dyson_nodes = 11;
+        let path = temp_path("inspect_slot");
+        save_colony(&colony, &path).expect("save slot");
+        let summary = inspect_save_slot_path(&path, 4).expect("inspect slot");
+        let _ = std::fs::remove_file(path);
+
+        assert_eq!(summary.slot, 4);
+        assert_eq!(summary.planet_index, 7);
+        assert_eq!(summary.theme, PlanetTheme::VolcanicIron);
+        assert_eq!(summary.day, 4);
+        assert_eq!(summary.bots, colony.bots.len());
+        assert_eq!(summary.dyson_nodes, 11);
+        assert_eq!(summary.seed, 99);
+        assert_eq!(slot_save_path(4), PathBuf::from("saves/slot_4.json"));
     }
 
     #[test]

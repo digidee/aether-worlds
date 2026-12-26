@@ -61,6 +61,74 @@ pub const EVO_HISTORY_MAX: usize = 120;
 /// `PlaceRoad` refuses to queue more until bots build what is queued).
 pub const MAX_BLUEPRINTS: usize = 24;
 
+/// M29 tactile god powers cast onto a discovered planet tile.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum GodPower {
+    OverchargeAura,
+    TerraformBurst,
+    AetherBloom,
+    MutationPulse,
+}
+
+impl GodPower {
+    pub const ALL: [Self; 4] = [
+        Self::OverchargeAura,
+        Self::TerraformBurst,
+        Self::AetherBloom,
+        Self::MutationPulse,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::OverchargeAura => 0,
+            Self::TerraformBurst => 1,
+            Self::AetherBloom => 2,
+            Self::MutationPulse => 3,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::OverchargeAura => "Overcharge",
+            Self::TerraformBurst => "Terraform",
+            Self::AetherBloom => "Aether Bloom",
+            Self::MutationPulse => "Mutate",
+        }
+    }
+
+    pub fn cost(self) -> u32 {
+        match self {
+            Self::OverchargeAura | Self::TerraformBurst => 2,
+            Self::AetherBloom | Self::MutationPulse => 3,
+        }
+    }
+
+    pub fn cooldown_ticks(self) -> u64 {
+        match self {
+            Self::OverchargeAura | Self::TerraformBurst => 90,
+            Self::AetherBloom | Self::MutationPulse => 150,
+        }
+    }
+
+    pub fn color(self) -> [f32; 3] {
+        match self {
+            Self::OverchargeAura => [0.20, 0.92, 1.0],
+            Self::TerraformBurst => [1.0, 0.78, 0.25],
+            Self::AetherBloom => [0.25, 0.98, 0.62],
+            Self::MutationPulse => [0.82, 0.35, 1.0],
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::OverchargeAura => "Restore energy to nearby bots",
+            Self::TerraformBurst => "Flatten nearby dry terrain",
+            Self::AetherBloom => "Grow trees, crystals and iron nearby",
+            Self::MutationPulse => "Boost nearby bot traits",
+        }
+    }
+}
+
 // ------------------------------------------------ M19 city specialties
 
 /// M19: city specialization — every satellite city classifies from its
@@ -647,6 +715,9 @@ pub struct Colony {
     /// continent's hub/blueprints.
     reachable: Vec<u16>,
     reachable_sig: (u64, usize, usize, usize),
+    /// M29 runtime-only god-power cooldowns and shockwave effects.
+    pub god_power_ready_tick: [u64; 4],
+    pub god_vfx: Vec<(TileCoord, GodPower, u64)>,
 }
 
 #[allow(dead_code)]
@@ -814,6 +885,8 @@ impl Colony {
             dyson_nodes: 0,
             reachable: Vec::new(),
             reachable_sig: (u64::MAX, usize::MAX, usize::MAX, usize::MAX),
+            god_power_ready_tick: [0; 4],
+            god_vfx: Vec::new(),
         };
         // Starter crew: 3 harvesters (2 Miner + 1 Hauler) + 1 Researcher,
         // each with slightly DIFFERENT starter genes so natural selection has
@@ -842,6 +915,107 @@ impl Colony {
         }
         col.reveal_disc(core_tile, 20, 255);
         col
+    }
+
+    pub fn god_power_cooldown_left(&self, power: GodPower) -> u64 {
+        self.god_power_ready_tick[power.index()].saturating_sub(self.tick_count)
+    }
+
+    pub fn can_cast_god_power(&self, power: GodPower) -> Result<(), String> {
+        let cooldown = self.god_power_cooldown_left(power);
+        if cooldown > 0 {
+            return Err(format!("{} ready in {cooldown} ticks", power.name()));
+        }
+        if !self.stockpile.has(Resource::AetherCell, power.cost()) {
+            return Err(format!("Need {} AetherCell", power.cost()));
+        }
+        Ok(())
+    }
+
+    pub fn cast_god_power(
+        &mut self,
+        power: GodPower,
+        center: TileCoord,
+    ) -> Result<String, String> {
+        if !self.is_tile_discovered(center) {
+            return Err("Target tile is undiscovered".to_string());
+        }
+        self.can_cast_god_power(power)?;
+        self.stockpile.remove(Resource::AetherCell, power.cost());
+        self.god_power_ready_tick[power.index()] = self.tick_count + power.cooldown_ticks();
+        self.god_vfx.push((center, power, self.tick_count));
+
+        match power {
+            GodPower::OverchargeAura => {
+                for bot in &mut self.bots {
+                    if pathfinding::heuristic(bot.tile, center) <= 10 {
+                        bot.energy = bot.max_energy;
+                    }
+                }
+            }
+            GodPower::TerraformBurst => {
+                let target_h = self.world.height(center).max(SEA_LEVEL + 1);
+                for du in -3..=3 {
+                    for dv in -3..=3 {
+                        let tile = step_tile(center, du, dv);
+                        if self.is_tile_discovered(tile)
+                            && !self.world.is_water(tile)
+                            && !self
+                                .buildings
+                                .iter()
+                                .any(|building| building.tile == tile)
+                            && !self.road_decks.contains_key(&tile)
+                        {
+                            self.world.set_height(tile, target_h);
+                        }
+                    }
+                }
+                self.sculpt_epoch += 1;
+            }
+            GodPower::AetherBloom => {
+                let blocks = [
+                    crate::voxel::block::Block::Wood,
+                    crate::voxel::block::Block::AetherCore,
+                    crate::voxel::block::Block::IronOre,
+                ];
+                let mut placed = 0;
+                for du in -4..=4 {
+                    for dv in -4..=4 {
+                        if placed == blocks.len() * 2 {
+                            break;
+                        }
+                        let tile = step_tile(center, du, dv);
+                        if pathfinding::heuristic(tile, center) > 4
+                            || !self.is_tile_discovered(tile)
+                            || self.world.is_water(tile)
+                            || self.world.node_at(tile).is_some()
+                            || self.buildings.iter().any(|b| b.tile == tile)
+                            || self.road_decks.contains_key(&tile)
+                        {
+                            continue;
+                        }
+                        self.world.add_node(crate::voxel::SurfaceNode {
+                            tile,
+                            kind: blocks[placed % blocks.len()],
+                        });
+                        placed += 1;
+                    }
+                }
+                self.sculpt_epoch += 1;
+            }
+            GodPower::MutationPulse => {
+                for bot in &mut self.bots {
+                    if pathfinding::heuristic(bot.tile, center) <= 8 {
+                        bot.genome.speed += 0.08;
+                        bot.genome.mining_power += 0.08;
+                        bot.genome.strength += 0.08;
+                        bot.genome.longevity += 0.08;
+                        bot.genome.sanitize();
+                    }
+                }
+            }
+        }
+        Ok(format!("{} cast at {:?}", power.name(), center))
     }
 
     /// Whether this colony knows a tile's terrain and surface contents.
@@ -2015,6 +2189,9 @@ impl Colony {
     }
 
     pub fn tick(&mut self) {
+        self.god_vfx.retain(|(_, _, cast_tick)| {
+            self.tick_count.saturating_sub(*cast_tick) <= 36
+        });
         // M19: dynamic planetary eras rotate deterministically every
         // ERA_DURATION_TICKS ticks (boot always starts in Temperate).
         self.era_ticks = self.era_ticks.saturating_add(1);
@@ -2988,6 +3165,86 @@ pub fn standable_near(world: &World, around: TileCoord, radius: i32) -> Option<T
 mod tests {
     use crate::voxel::block::Block;
     use super::*;
+
+    fn god_power_fixture() -> Colony {
+        let mut colony = Colony::new(29);
+        colony.discovered.fill(255);
+        colony.stockpile.add(Resource::AetherCell, 12);
+        colony
+    }
+
+    #[test]
+    fn god_power_overcharge_costs_and_restores_energy() {
+        let mut c = god_power_fixture();
+        c.stockpile.remove(Resource::AetherCell, 12);
+        assert!(c.can_cast_god_power(GodPower::OverchargeAura).is_err());
+        c.stockpile.add(Resource::AetherCell, 2);
+        for bot in &mut c.bots {
+            bot.tile = c.core_tile;
+            bot.energy = 0.0;
+        }
+        assert!(c.cast_god_power(GodPower::OverchargeAura, c.core_tile).is_ok());
+        assert_eq!(c.stockpile.get(Resource::AetherCell), 0);
+        assert_eq!(c.god_power_cooldown_left(GodPower::OverchargeAura), 90);
+        assert!(c.bots.iter().all(|bot| bot.energy == bot.max_energy));
+        assert!(c.can_cast_god_power(GodPower::OverchargeAura).is_err());
+    }
+
+    #[test]
+    fn god_power_terraform_flattens_dry_terrain() {
+        let mut c = god_power_fixture();
+        let target = step_tile(c.core_tile, 1, 0);
+        c.world.set_height(target, crate::voxel::SEA_LEVEL + 3);
+        let expected = c.world.height(c.core_tile);
+        c.cast_god_power(GodPower::TerraformBurst, c.core_tile)
+            .expect("terraform");
+        assert_eq!(c.world.height(target), expected);
+        assert_eq!(c.sculpt_epoch, 1);
+    }
+
+    #[test]
+    fn god_power_aether_bloom_spawns_alternating_nodes() {
+        let mut c = god_power_fixture();
+        c.buildings.clear();
+        c.road_decks.clear();
+        c.world.nodes.clear();
+        c.cast_god_power(GodPower::AetherBloom, c.core_tile)
+            .expect("bloom");
+        assert_eq!(c.world.nodes.len(), 6);
+        let expected = [
+            Block::Wood,
+            Block::AetherCore,
+            Block::IronOre,
+            Block::Wood,
+            Block::AetherCore,
+            Block::IronOre,
+        ];
+        assert_eq!(
+            c.world.nodes.iter().map(|node| node.kind).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(c.sculpt_epoch, 1);
+    }
+
+    #[test]
+    fn god_power_mutation_boosts_traits() {
+        let mut c = god_power_fixture();
+        for bot in &mut c.bots {
+            bot.tile = c.core_tile;
+            bot.genome.speed = 1.0;
+            bot.genome.mining_power = 1.0;
+            bot.genome.strength = 1.0;
+            bot.genome.longevity = 1.0;
+        }
+        c.cast_god_power(GodPower::MutationPulse, c.core_tile)
+            .expect("mutate");
+        assert!(c.bots.iter().all(|bot| {
+            (bot.genome.speed - 1.08).abs() < 1e-6
+                && (bot.genome.mining_power - 1.08).abs() < 1e-6
+                && (bot.genome.strength - 1.08).abs() < 1e-6
+                && (bot.genome.longevity - 1.08).abs() < 1e-6
+        }));
+    }
 
     #[test]
     fn colony_bootstraps_at_landing_plateau() {

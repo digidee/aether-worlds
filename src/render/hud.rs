@@ -642,6 +642,13 @@ pub struct HudState {
     pub save_request: bool,
     /// App consumes + clears: load the saved colony.
     pub load_request: bool,
+    // ---- M29 dynasty god powers, save slots and seed launcher ----
+    pub active_god_power: Option<crate::sim::GodPower>,
+    pub save_slots_open: bool,
+    pub save_slot_request: Option<u8>,
+    pub load_slot_request: Option<u8>,
+    pub seed_input: String,
+    pub load_seed_request: Option<u64>,
     /// App consumes + clears: rotate the planetary era (Era badge click).
     pub cycle_era_request: bool,
     // ---- M22 Pass B: F1 Cinema / Photo Mode ----
@@ -1635,6 +1642,12 @@ pub fn draw(
         if load_resp.clicked() {
             st.load_request = true;
         }
+        if toggle_btn(ui, st.save_slots_open, "[Slots]")
+            .on_hover_text("Save, load, or launch a dynasty seed")
+            .clicked()
+        {
+            st.save_slots_open = !st.save_slots_open;
+        }
         sep(ui);
         ui.label("Play:");
         for mode in [PlayMode::Manual, PlayMode::SimOptimal] {
@@ -1720,6 +1733,48 @@ pub fn draw(
             }
         }
     });
+
+    // ---- M29 dynasty save slots and seed launcher ----
+    if st.save_slots_open {
+        egui::Window::new("Dynasty Saves & Seed")
+            .order(egui::Order::Tooltip)
+            .fade_in(false)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                for slot in 1..=3 {
+                    ui.horizontal(|ui| {
+                        if let Some(save) = crate::sim::save::inspect_save_slot(slot) {
+                            ui.label(format!(
+                                "Slot {slot} | Planet {} | Day {} | {} | {} bots | {} Dyson | Seed {}",
+                                save.planet_index,
+                                save.day,
+                                save.theme.name(),
+                                save.bots,
+                                save.dyson_nodes,
+                                save.seed
+                            ));
+                        } else {
+                            ui.label(format!("Slot {slot}: Empty Slot"));
+                        }
+                        if ui.button("Save").clicked() {
+                            st.save_slot_request = Some(slot);
+                        }
+                        if ui.button("Load").clicked() {
+                            st.load_slot_request = Some(slot);
+                        }
+                    });
+                }
+                ui.separator();
+                ui.label(format!("Current Seed: {}", colony.seed));
+                ui.add(egui::TextEdit::singleline(&mut st.seed_input).desired_width(300.0));
+                let seed = st.seed_input.trim().parse::<u64>();
+                if ui.add_enabled(seed.is_ok(), egui::Button::new("Launch Seed")).clicked()
+                    && let Ok(seed) = seed
+                {
+                    st.load_seed_request = Some(seed);
+                }
+            });
+    }
 
     // ---- bottom dock: tools + brush + build row + recruit ----
     egui::Panel::bottom("hud_dock").frame(panel()).show(ui, |ui| {
@@ -1846,6 +1901,30 @@ pub fn draw(
                 } else {
                     resp.on_hover_text(tip);
                 }
+            }
+            sep(ui);
+            ui.label("God Powers:");
+            for power in crate::sim::GodPower::ALL {
+                let cooldown = colony.god_power_cooldown_left(power);
+                let text = format!(
+                    "{} | {} AetherCell{}",
+                    power.name(),
+                    power.cost(),
+                    if cooldown > 0 {
+                        format!(" | CD {cooldown}")
+                    } else {
+                        String::new()
+                    }
+                );
+                let resp = toggle_btn(ui, st.active_god_power == Some(power), &text);
+                if resp.clicked() {
+                    st.active_god_power = if st.active_god_power == Some(power) {
+                        None
+                    } else {
+                        Some(power)
+                    };
+                }
+                resp.on_hover_text(power.description());
             }
             if let Some(reason) = &st.build_reason {
                 ui.label(RichText::new(reason).color(Color32::from_rgb(255, 120, 100)));
@@ -6262,6 +6341,12 @@ impl Default for HudState {
             favor_species_request: None,
             save_request: false,
             load_request: false,
+            active_god_power: None,
+            save_slots_open: false,
+            save_slot_request: None,
+            load_slot_request: None,
+            seed_input: String::new(),
+            load_seed_request: None,
             cycle_era_request: false,
             cinema_mode: false,
             voyage_caption: None,

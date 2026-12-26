@@ -828,3 +828,29 @@ GPU/runtime modes were not run while the local LLM service was active.
   - Added clickable floating 3D screen-space planet labels in Galaxy Mode (`GalaxyCamera::project_to_screen`), the **Aether Dyson Ring** builder card, biome export readouts, and `[Travel to World]` switching on colonized worlds (auto-saving the departing colony before switching or deploying).
   - Also shipped 1x–10x minus/plus speed buttons (`4ce5f71`) and all-4-edge + all-4-corner HUD window resizing (`82e115e`).
 - **Gates**: `git diff --check` clean; `cargo clippy --all-targets -- -D warnings` 0 warnings; `cargo test --release` **309 passed, 0 failed, 1 ignored**; `cargo build --release` clean; `--render-test` **9/9 PNGs PASS** including visually verified `screenshots/galaxy_empire.png` (mean 0.152, std 0.131). Pushed to `origin/main`.
+
+
+## Milestone 27 — Planetary Surface Visuals & Living Biome Atmosphere — DONE
+
+- **Biome-Distinct Skies, Fog Mist & Aurora Borealis** (`src/render/post.rs`, `src/render/mod.rs`, `src/shaders/background.wgsl`, `src/shaders/fog.wgsl`):
+  - Threaded `theme_id` through `SkyUniforms.params[3]` and `fog_shell` uniforms (`HaloUniforms.params[3]`), giving all 5 biomes distinct pre-ACES daytime skies, lighting harmony, and undiscovered atmospheric mist (smoldering crimson-amber + magma glow on `VolcanicIron`, crisp polar cobalt + shimmering emerald-cyan-violet **Aurora Borealis** curtains on `FrozenAlpine`, warm ochre + astral zenith on `AetherDesert`, radiant tropical azure on `Archipelago`).
+- **Ocean Caustics, Animated Bots & Buildings, Mining Laser Beams & Biome Weather** (`src/shaders/voxel.wgsl`, `src/render/entities.rs`):
+  - Added dual-wave sunlit ocean caustics shimmer in `voxel.wgsl`, bot hover/walk bob + mining vibration, glowing cyan-gold mining laser beams + impact sparks, rotating holographic rings on `ResearchLab`/`AetherRefinery`/`ChargingStation`, and signature Temperate biome ambiance particles (embers, snow flurries, desert dust/aether motes, sea mist).
+- **Visual QA**: Added `screenshots/biome_volcanic.png` (mean 0.379, std 0.144) and `screenshots/biome_alpine_aurora.png` (mean 0.189, std 0.114) to `--render-test` (11/11 PNGs PASS). Pushed (`c30e7d4`).
+
+## Milestone 28 — Deep Bot Evolution, Visual Speciation, Gene Splicing & Hazard Counterplay — DONE
+
+- **Selection Pressure & 2-Parent Gene Splicing** (`src/sim/mod.rs`, `src/sim/save.rs`, `src/render/hud.rs`, `src/main.rs`):
+  - Added `SelectionPressure` (`Balanced`/`Speed`/`Mining`/`Hauling`/`Longevity`, backward-compatible `#[serde(default)]`) weighting tournament breeding, plus `Colony::splice_bots` (`6 Planks + 2 IronIngot`) letting players pin 2 champion bots in the Evolution Lab to cross-breed a Gen+1 hybrid with hybrid vigor.
+- **Visual Speciation & Planetary Hazard Counterplay** (`src/render/entities.rs`, `src/sim/mod.rs`, `src/sim/bot.rs`):
+  - High-trait bots (`>= 1.25`) visibly grow metallic shoulder armor (`strength`), glowing cyan rear speed thrusters (`speed`), and amber-plasma drill heads (`mining_power`).
+  - `WorldEra::SolarFlare` boosts `ChargingStation` recharge by `1.40×` while roads shield bots from extra flare drain; `WorldEra::DeepFrost` halves cold drain on roads or within radius 5 of a `GeothermalVent`.
+- **Gates**: 0 clippy warnings, new speciation & gene-splicing unit tests passing. Pushed (`2efdc75`).
+
+## Milestone 29 — Tactile God Powers & Multi-Slot Dynasty Save Manager — DONE
+
+- **Tactile God Powers with 3D Shockwave VFX** (`src/sim/mod.rs`, `src/render/entities.rs`, `src/render/hud.rs`, `src/main.rs`):
+  - Added 4 Aether-powered, cooldown-gated God Powers (`OverchargeAura`, `TerraformBurst`, `AetherBloom`, `MutationPulse`) cast via bottom-dock selector + surface click, each emitting an expanding 16-segment glowing 3D shockwave ring on the sphere surface.
+- **Multi-Slot Dynasty Saves & Seed Loader** (`src/sim/save.rs`, `src/render/hud.rs`, `src/main.rs`):
+  - Added 3 named save slots (`slot_1.json`..`slot_3.json`) with live metadata inspection (`SaveSlotSummary`: Planet #, Biome, Day, Bots, Dyson Nodes, Seed) plus a custom `u64` Seed launcher inside the `[Slots]` modal.
+- **Final Gates**: `git diff --check` clean; `cargo clippy --all-targets -- -D warnings` 0 warnings; `cargo test --release` **316 passed, 0 failed, 1 ignored**; `cargo build --release` clean; `--render-test` **11/11 PNGs PASS**. Pushed to `origin/main`.

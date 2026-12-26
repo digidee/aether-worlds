@@ -228,6 +228,47 @@ impl App {
         self.prev_landmarks_mask = self.colony.discovered_landmarks_mask;
     }
 
+    /// Atomically adopt a loaded or seed-generated colony and refresh every
+    /// renderer/cache that depends on the previous world.
+    fn adopt_colony(&mut self, loaded: sim::Colony, message: String) {
+        self.colony = loaded;
+        self.galaxy = render::galaxy::GalaxySystem::generate(
+            self.colony.seed,
+            self.colony.world.theme,
+            &self.colony.conquered_biomes,
+        );
+        self.galaxy_cam = render::galaxy::GalaxyCamera::default();
+        self.galaxy_mode = false;
+        self.rebuild_renderer();
+        self.beacons.clear();
+        self.hud.insights_cache = render::hud::InsightsCache::default();
+        self.hud.minimap_cache = render::hud::MinimapCache::default();
+        self.hud.selected_building = None;
+        self.hud.selected_tile = None;
+        self.hud.selected_bot = None;
+        self.hud.highway_start = None;
+        self.hud.victory_modal_open = false;
+        self.hud.victory_modal_shown = false;
+        self.prev_wood_chopped = self.colony.wood_chopped_total;
+        self.prev_mineral_mined = self.colony.mineral_mined_total;
+        self.prev_hammer_taps = self.colony.hammer_taps_total;
+        self.prev_energy_shares = self.colony.energy_shares_total;
+        self.prev_buildings = self.colony.buildings.len();
+        self.prev_tech = self.colony.tech.researched.len();
+        self.sync_discovery_audio_tracking();
+        self.cam.glide_to_dir(tile_normal(self.colony.core_tile));
+        self.hud.follow_ai = false;
+        self.note_action(
+            &ActionResult {
+                executed: true,
+                label: message,
+                tile: Some(self.colony.core_tile),
+                feed: Some(FeedKind::Build),
+            },
+            "[Manual]",
+        );
+    }
+
     /// Exact mouse ray -> 360° sphere pick (planet centre = origin).
     fn pick(&self) -> Option<voxel::raycast::TileHit> {
         let aspect = self.size[0] as f32 / self.size[1].max(1) as f32;
@@ -1218,52 +1259,42 @@ impl App {
         }
         if std::mem::take(&mut self.hud.load_request) {
             match sim::save::load_colony(&sim::save::default_save_path()) {
-                Ok(loaded) => {
-                    self.colony = loaded;
-                    self.galaxy = render::galaxy::GalaxySystem::generate(
-                        self.colony.seed,
-                        self.colony.world.theme,
-                        &self.colony.conquered_biomes,
-                    );
-                    self.galaxy_cam = render::galaxy::GalaxyCamera::default();
-                    self.galaxy_mode = false;
-                    self.rebuild_renderer();
-                    self.beacons.clear();
-                    self.hud.insights_cache = render::hud::InsightsCache::default();
-                    self.hud.minimap_cache = render::hud::MinimapCache::default();
-                    self.hud.selected_building = None;
-                    self.hud.selected_tile = None;
-                    self.hud.selected_bot = None;
-                    self.hud.highway_start = None;
-                    // M21 Pass B: a loaded colony never auto-pops the
-                    // mission modal (fresh launch re-arms it).
-                    self.hud.victory_modal_open = false;
-                    self.hud.victory_modal_shown = false;
-                    // Sync SFX bookkeeping so stale counters don't re-trigger.
-                    self.prev_wood_chopped = self.colony.wood_chopped_total;
-                    self.prev_mineral_mined = self.colony.mineral_mined_total;
-                    self.prev_hammer_taps = self.colony.hammer_taps_total;
-                    self.prev_energy_shares = self.colony.energy_shares_total;
-                    self.prev_buildings = self.colony.buildings.len();
-                    self.prev_tech = self.colony.tech.researched.len();
-                    self.sync_discovery_audio_tracking();
-                    self.cam.glide_to_dir(tile_normal(self.colony.core_tile));
-                    self.hud.follow_ai = false;
-                    self.note_action(
-                        &ActionResult {
-                            executed: true,
-                            label: "Loaded saved colony!".to_string(),
-                            tile: Some(self.colony.core_tile),
-                            feed: Some(FeedKind::Build),
-                        },
-                        "[Manual]",
-                    );
-                }
+                Ok(loaded) => self.adopt_colony(loaded, "Loaded saved colony!".to_string()),
                 Err(e) => {
                     self.hud.build_reason = Some(format!("Load failed: {e}"));
                     println!("[app] load failed: {e}");
                 }
             }
+        }
+        if let Some(slot) = std::mem::take(&mut self.hud.save_slot_request) {
+            let path = sim::save::slot_save_path(slot);
+            match sim::save::save_colony(&self.colony, &path) {
+                Ok(()) => self.note_action(
+                    &ActionResult {
+                        executed: true,
+                        label: format!("Saved dynasty slot {slot}"),
+                        tile: Some(self.colony.core_tile),
+                        feed: Some(FeedKind::Build),
+                    },
+                    "[Manual]",
+                ),
+                Err(e) => self.hud.build_reason = Some(format!("Save failed: {e}")),
+            }
+        }
+        if let Some(slot) = std::mem::take(&mut self.hud.load_slot_request) {
+            match sim::save::load_colony(&sim::save::slot_save_path(slot)) {
+                Ok(loaded) => {
+                    self.adopt_colony(loaded, format!("Loaded dynasty slot {slot}!"));
+                }
+                Err(e) => {
+                    self.hud.build_reason = Some(format!("Load failed: {e}"));
+                    println!("[app] slot load failed: {e}");
+                }
+            }
+        }
+        if let Some(seed) = std::mem::take(&mut self.hud.load_seed_request) {
+            self.adopt_colony(sim::Colony::new(seed), format!("Launched seed {seed}"));
+            self.hud.save_slots_open = false;
         }
         if std::mem::take(&mut self.hud.cycle_era_request) {
             self.colony.era = self.colony.era.next();
@@ -1588,7 +1619,11 @@ impl ApplicationHandler for App {
                     // M16 P2 Esc chain: exit Galaxy Mode, close cinema/map/overlay dialogs first,
                     // then cancel a highway start, clear selection + reset the
                     // tool; quits only when fully idle.
-                    if self.galaxy_mode {
+                    if self.hud.active_god_power.is_some() {
+                        self.hud.active_god_power = None;
+                    } else if self.hud.save_slots_open {
+                        self.hud.save_slots_open = false;
+                    } else if self.galaxy_mode {
                         self.galaxy_mode = false;
                     } else if self.hud.cinema_mode {
                         self.hud.cinema_mode = false;
@@ -1773,6 +1808,7 @@ impl ApplicationHandler for App {
                         if !over_hud
                             && !self.galaxy_mode
                             && !zoom_out
+                            && self.hud.active_god_power.is_none()
                             && self.hud.tool != Tool::Inspect
                         {
                             self.sculpt_press();
@@ -1787,6 +1823,25 @@ impl ApplicationHandler for App {
                         {
                             if self.galaxy_mode {
                                 self.pick_galaxy_planet();
+                            } else if let Some(power) = self.hud.active_god_power {
+                                if let Some(hit) = self.pick() {
+                                    match self.colony.cast_god_power(power, hit.tile) {
+                                        Ok(summary) => {
+                                            self.audio.trigger(audio::Sfx::TechUnlock);
+                                            self.hud.active_god_power = None;
+                                            self.note_action(
+                                                &ActionResult {
+                                                    executed: true,
+                                                    label: format!("[GOD] {summary}"),
+                                                    tile: Some(hit.tile),
+                                                    feed: Some(FeedKind::Build),
+                                                },
+                                                "[GOD]",
+                                            );
+                                        }
+                                        Err(reason) => self.hud.build_reason = Some(reason),
+                                    }
+                                }
                             } else if zoom_out || self.hud.tool == Tool::Inspect {
                                 self.sculpt_press();
                             }
