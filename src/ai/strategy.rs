@@ -681,6 +681,7 @@ impl OptimalAgent {
         //      so pave starter highways toward forests/quarries/ores right away!
         //      Reserve 4 Bricks for the 1st ChargingStation until it is built. ----
         let roads = count(colony, Building::Road);
+        let proactive_road_capacity = roads < 120;
         // M18: `bp_room` (defined in 2a) also opens when the queue is full of
         // dead ghosts, so highways resume instead of wedging.
         let min_bricks_early = if !core_industry_ready {
@@ -694,7 +695,8 @@ impl OptimalAgent {
             && proactive_roads_allowed
             && count(colony, Building::Stonecutter) >= 1
             && bp_room
-            && (roads < 28 || (any_low && cities >= 2 && roads < 140))
+            && proactive_road_capacity
+            && (roads < 28 || (any_low && cities >= 2))
             && (stone_bricks >= min_bricks_early || surplus_dirt)
             && (!launchpad_reserve || surplus_dirt)
         {
@@ -863,11 +865,7 @@ impl OptimalAgent {
             && proactive_roads_allowed
             && count(colony, Building::ResearchLab) >= 1
             && bp_room
-            && (if colony.has_orbital_rocketry() {
-                roads < 300
-            } else {
-                roads < 480
-            })
+            && proactive_road_capacity
             && (surplus_bricks || surplus_dirt)
             && (!launchpad_reserve || surplus_dirt)
         {
@@ -902,11 +900,7 @@ impl OptimalAgent {
         if auto_roads
             && proactive_roads_allowed
             && bp_room
-            && (if colony.has_orbital_rocketry() {
-                roads < 300
-            } else {
-                roads < 600
-            })
+            && proactive_road_capacity
             && (stone_bricks >= brick_floor || surplus_dirt)
             && (!launchpad_reserve || surplus_dirt)
         {

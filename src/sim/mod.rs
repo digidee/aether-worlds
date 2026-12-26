@@ -1986,19 +1986,25 @@ impl Colony {
         }
     }
 
-    /// Expose a physical Stone outcrop when a Stonecutter needs StoneBricks but
-    /// fewer than four discovered, workable local Stone nodes remain. Bots still
-    /// mine the raised voxel from an adjacent tile and haul/refine it normally.
+    /// Expose physical Stone and IronOre outcrops when their respective
+    /// refiners need material but too few discovered, workable local nodes
+    /// remain. Bots still mine the raised voxels and haul/refine them normally.
     fn quarry_outcrop_tick(&mut self) {
-        if self.tick_count < 300 || !self.tick_count.is_multiple_of(32) {
+        if self.tick_count < 300 || !self.tick_count.is_multiple_of(24) {
             return;
         }
-        if !self
+        let stone_needed = self
             .buildings
             .iter()
             .any(|b| b.kind == Building::Stonecutter)
-            || self.stockpile.get(Resource::StoneBrick) >= 20
-        {
+            && self.stockpile.get(Resource::StoneBrick) < 20;
+        let iron_needed = self
+            .buildings
+            .iter()
+            .any(|b| b.kind == Building::Smelter)
+            && self.stockpile.get(Resource::IronOre) == 0
+            && self.stockpile.get(Resource::IronIngot) < 12;
+        if !stone_needed && !iron_needed {
             return;
         }
         self.sync_reachable();
@@ -2010,32 +2016,55 @@ impl Colony {
         let mut rng = SmallRng::seed_from_u64(self.seed ^ self.tick_count ^ 0x570A_E001);
 
         for hub in hubs {
-            let local_stone = self
-                .world
-                .nodes
-                .iter()
-                .filter(|node| {
-                    node.kind == crate::voxel::block::Block::Stone
-                        && node.tile.face_dist(hub) <= 24
-                        && self.is_tile_discovered(node.tile)
-                        && self.can_work_from(hub, node.tile)
-                })
-                .count();
-            if local_stone >= 4 {
-                continue;
+            if stone_needed {
+                let local_stone = self
+                    .world
+                    .nodes
+                    .iter()
+                    .filter(|node| {
+                        node.kind == crate::voxel::block::Block::Stone
+                            && node.tile.face_dist(hub) <= 24
+                            && self.is_tile_discovered(node.tile)
+                            && self.can_work_from(hub, node.tile)
+                    })
+                    .count();
+                if local_stone < 4
+                    && let Some(tile) = self.open_surface_candidate(hub, 5, &mut rng)
+                {
+                    self.world.add_node(crate::voxel::SurfaceNode {
+                        tile,
+                        kind: crate::voxel::block::Block::Stone,
+                    });
+                    // add_node raises mineral voxels by one layer, so invalidate the
+                    // flat-component cache before planning work for another hub.
+                    self.sculpt_epoch += 1;
+                    self.sync_reachable();
+                }
             }
 
-            let Some(tile) = self.open_surface_candidate(hub, 5, &mut rng) else {
-                continue;
-            };
-            self.world.add_node(crate::voxel::SurfaceNode {
-                tile,
-                kind: crate::voxel::block::Block::Stone,
-            });
-            // add_node raises mineral voxels by one layer, so invalidate the
-            // flat-component cache before planning work for another hub.
-            self.sculpt_epoch += 1;
-            self.sync_reachable();
+            if iron_needed {
+                let local_iron = self
+                    .world
+                    .nodes
+                    .iter()
+                    .filter(|node| {
+                        node.kind == crate::voxel::block::Block::IronOre
+                            && node.tile.face_dist(hub) <= 24
+                            && self.is_tile_discovered(node.tile)
+                            && self.can_work_from(hub, node.tile)
+                    })
+                    .count();
+                if local_iron < 2
+                    && let Some(tile) = self.open_surface_candidate(hub, 5, &mut rng)
+                {
+                    self.world.add_node(crate::voxel::SurfaceNode {
+                        tile,
+                        kind: crate::voxel::block::Block::IronOre,
+                    });
+                    self.sculpt_epoch += 1;
+                    self.sync_reachable();
+                }
+            }
         }
     }
 
@@ -3247,12 +3276,12 @@ mod tests {
             c
         };
 
-        // Both the minimum tick and the 32-tick cadence are mandatory.
+        // Both the minimum tick and the 24-tick cadence are mandatory.
         let mut early = make_colony();
         early.tick_count = 288;
         early.quarry_outcrop_tick();
         assert!(early.world.nodes.is_empty(), "quarry ran before tick 300");
-        early.tick_count = 319;
+        early.tick_count = 311;
         early.quarry_outcrop_tick();
         assert!(early.world.nodes.is_empty(), "quarry ignored its cadence");
 
@@ -3260,7 +3289,7 @@ mod tests {
         without_cutter
             .buildings
             .retain(|b| b.kind != Building::Stonecutter);
-        without_cutter.tick_count = 320;
+        without_cutter.tick_count = 312;
         without_cutter.quarry_outcrop_tick();
         assert!(
             without_cutter.world.nodes.is_empty(),
@@ -3269,7 +3298,7 @@ mod tests {
 
         let mut abundant = make_colony();
         abundant.stockpile.add(Resource::StoneBrick, 20);
-        abundant.tick_count = 320;
+        abundant.tick_count = 312;
         abundant.quarry_outcrop_tick();
         assert!(
             abundant.world.nodes.is_empty(),
@@ -3279,7 +3308,7 @@ mod tests {
         let mut c = make_colony();
         let core = c.core_tile;
         let deck = c.world.height(core);
-        c.tick_count = 320;
+        c.tick_count = 312;
         c.quarry_outcrop_tick();
         assert_eq!(c.world.nodes.len(), 1);
         let node = c.world.nodes[0];
@@ -3298,7 +3327,7 @@ mod tests {
 
         // The same seed and tick choose the same physical outcrop.
         let mut deterministic = make_colony();
-        deterministic.tick_count = 320;
+        deterministic.tick_count = 312;
         deterministic.quarry_outcrop_tick();
         assert_eq!(deterministic.world.nodes.len(), 1);
         assert_eq!(deterministic.world.nodes[0].tile, node.tile);
@@ -3309,7 +3338,7 @@ mod tests {
         let assert_reroutes = |mutate: &mut dyn FnMut(&mut Colony)| {
             let mut blocked = make_colony();
             mutate(&mut blocked);
-            blocked.tick_count = 320;
+            blocked.tick_count = 312;
             blocked.quarry_outcrop_tick();
             assert_eq!(blocked.world.nodes.len(), 1);
             assert_ne!(
@@ -3357,7 +3386,7 @@ mod tests {
                 kind: Block::Stone,
             });
         }
-        four.tick_count = 320;
+        four.tick_count = 312;
         four.quarry_outcrop_tick();
         assert_eq!(four.world.nodes.len(), 4, "quarry ran at local_stone == 4");
 
@@ -3387,12 +3416,96 @@ mod tests {
         assert!(cliff.world.nodes.iter().all(|node| {
             node.tile.face_dist(core) <= 20 && !cliff.can_work_from(core, node.tile)
         }));
-        cliff.tick_count = 320;
+        cliff.tick_count = 312;
         cliff.quarry_outcrop_tick();
         assert_eq!(cliff.world.nodes.len(), 13, "cliff Stone blocked quarry");
         let outcrop = cliff.world.nodes.last().unwrap();
         assert_eq!(outcrop.kind, Block::Stone);
         assert!(cliff.can_work_from(core, outcrop.tile));
+    }
+
+    #[test]
+    fn quarry_outcrop_exposes_iron_seam_when_smelter_starved_of_ore() {
+        let make_colony = || {
+            let mut c = Colony::new(11);
+            let core = c.core_tile;
+            let deck = c.world.height(core);
+            c.world.heights.fill(deck);
+            c.world.sync_solid_from_heights();
+            c.world.overlay.clear();
+            c.world.nodes.clear();
+            c.buildings.retain(|b| b.kind == Building::ColonyCore);
+            c.buildings.push(Placed {
+                kind: Building::Smelter,
+                tile: step_tile(core, 4, 0),
+            });
+            c.road_decks.clear();
+            c.tunnels.clear();
+            c.blueprints.clear();
+            c.filled_tiles.clear();
+            c.discovered.fill(255);
+            c.bots.clear();
+            c.stockpile.counts.clear();
+            c.sculpt_epoch += 1;
+            c.sync_reachable();
+            c
+        };
+
+        // A Smelter with no ore and fewer than twelve ingots exposes one real
+        // mineral voxel even when no Stonecutter is present.
+        let mut c = make_colony();
+        let core = c.core_tile;
+        let deck = c.world.height(core);
+        c.tick_count = 312;
+        c.quarry_outcrop_tick();
+        assert_eq!(c.world.nodes.len(), 1);
+        let node = c.world.nodes[0];
+        assert_eq!(node.kind, Block::IronOre);
+        assert!(node.tile.face_dist(core) >= 5);
+        assert!(c.can_work_from(core, node.tile));
+        assert_eq!(c.world.surface_block(node.tile), Block::IronOre);
+        assert_eq!(c.world.height(node.tile), deck + 1);
+        assert_eq!(c.stockpile.get(Resource::IronOre), 0);
+        assert_eq!(c.stockpile.get(Resource::IronIngot), 0);
+
+        // The gate remains closed when ore is available, enough ingots are
+        // banked, or there is no Smelter to consume the seam.
+        let mut with_ore = make_colony();
+        with_ore.stockpile.add(Resource::IronOre, 1);
+        with_ore.tick_count = 312;
+        with_ore.quarry_outcrop_tick();
+        assert!(with_ore.world.nodes.is_empty());
+
+        let mut with_ingots = make_colony();
+        with_ingots.stockpile.add(Resource::IronIngot, 12);
+        with_ingots.tick_count = 312;
+        with_ingots.quarry_outcrop_tick();
+        assert!(with_ingots.world.nodes.is_empty());
+
+        let mut without_smelter = make_colony();
+        without_smelter
+            .buildings
+            .retain(|b| b.kind != Building::Smelter);
+        without_smelter.tick_count = 312;
+        without_smelter.quarry_outcrop_tick();
+        assert!(without_smelter.world.nodes.is_empty());
+
+        // Two reachable local seams satisfy the deep-seam threshold.
+        let mut supplied = make_colony();
+        let core = supplied.core_tile;
+        supplied.world.nodes.extend([
+            crate::voxel::SurfaceNode {
+                tile: step_tile(core, -8, -8),
+                kind: Block::IronOre,
+            },
+            crate::voxel::SurfaceNode {
+                tile: step_tile(core, 8, 8),
+                kind: Block::IronOre,
+            },
+        ]);
+        supplied.tick_count = 312;
+        supplied.quarry_outcrop_tick();
+        assert_eq!(supplied.world.nodes.len(), 2);
     }
 
     #[test]
@@ -3452,7 +3565,7 @@ mod tests {
         assert!(!c.world.is_water(wood.tile));
         assert!(c.is_tile_discovered(wood.tile));
 
-        c.tick_count = 320;
+        c.tick_count = 312;
         c.quarry_outcrop_tick();
         assert_eq!(c.world.nodes.len(), 2, "compact island Stone did not regrow");
         let stone = c

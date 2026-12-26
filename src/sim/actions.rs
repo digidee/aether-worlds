@@ -937,7 +937,19 @@ fn road_line_from(
                     if colony.world.is_water(n) {
                         // A new bridge is expensive: strongly prefer any
                         // existing bridge instead of opening a parallel lane.
-                        16
+                        let adjacent_bridge = [(1i32, 0i32), (0, 1), (-1, 0), (0, -1)]
+                            .into_iter()
+                            .any(|(du, dv)| {
+                                let neighbor = crate::voxel::step_tile(n, du, dv);
+                                colony.is_tile_discovered(neighbor)
+                                    && colony.world.is_water(neighbor)
+                                    && colony.road_decks.contains_key(&neighbor)
+                            });
+                        if !colony.road_decks.contains_key(&n) && adjacent_bridge {
+                            36 // new parallel bridge beside an existing water bridge
+                        } else {
+                            16
+                        }
                     } else {
                         2 // bridgeable dry viaduct / fillable dip
                     }
