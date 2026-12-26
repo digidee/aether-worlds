@@ -663,6 +663,9 @@ pub struct HudState {
     /// Tracks last viewport size so floating HUD windows auto-reflow to screen
     /// edges and fit the new height whenever the OS window is resized.
     pub last_hud_size: egui::Vec2,
+    /// True on frames when the OS viewport resized, so windows smoothly snap
+    /// via `current_pos` without calling `reset_areas()` (zero flicker).
+    pub hud_reflow_frame: bool,
 }
 
 /// Deterministic right-aligned two-column HUD geometry derived purely from the
@@ -786,11 +789,8 @@ pub fn draw(
     cam_focus_dir: glam::Vec3,
 ) {
     let viewport_size = ctx.content_rect().size();
-    if st.last_hud_size != egui::Vec2::ZERO
-        && (viewport_size - st.last_hud_size).length_sq() > 1.0
-    {
-        ctx.memory_mut(|m| m.reset_areas());
-    }
+    st.hud_reflow_frame = st.last_hud_size != egui::Vec2::ZERO
+        && (viewport_size - st.last_hud_size).length_sq() > 1.0;
     st.last_hud_size = viewport_size;
     ctx.root_ui(|ui| {
     // Phase 4 voyage cinema: hide every normal panel and keep only the
@@ -1315,7 +1315,7 @@ pub fn draw(
     // ---- Civ Score & AI Strategy card (floating top-right) ----
     let hud_rect = ctx.content_rect();
     let layout = RightHudLayout::compute(hud_rect);
-    let civ_resp = egui::Window::new("CIV SCORE")
+    let mut civ_win = egui::Window::new("CIV SCORE")
         .id(egui::Id::unique("civ_score_card"))
         .resizable(true)
         .movable(true)
@@ -1327,8 +1327,11 @@ pub fn draw(
         .max_height(layout.civ_total_h)
         .min_size(egui::vec2(220.0, 120.0))
         .order(egui::Order::Foreground)
-        .fade_in(false)
-        .show(ctx, |ui| {
+        .fade_in(false);
+    if st.hud_reflow_frame {
+        civ_win = civ_win.current_pos(egui::pos2(layout.col1_x, layout.top_y));
+    }
+    let civ_resp = civ_win.show(ctx, |ui| {
             ui.set_max_width(layout.col1_w);
             ui.take_available_width();
             let s = score::CivScore::compute(colony);
@@ -1697,7 +1700,7 @@ pub fn draw(
     // ---- M16 P2 CITIES card (floating in the second right-side column): clean,
     // dedicated city list — each row glides the camera to that city and
     // shows its local bot count so the player sees WHERE the bots are. ----
-    let cities_resp = egui::Window::new("CITIES")
+    let mut cities_win = egui::Window::new("CITIES")
         .id(egui::Id::unique("cities_card_float"))
         .resizable(true)
         .movable(true)
@@ -1708,8 +1711,11 @@ pub fn draw(
         .max_width(layout.col2_w)
         .min_size(egui::vec2(170.0, 90.0))
         .order(egui::Order::Foreground)
-        .fade_in(false)
-        .show(ctx, |ui| {
+        .fade_in(false);
+    if st.hud_reflow_frame {
+        cities_win = cities_win.current_pos(egui::pos2(layout.col2_x, layout.top_y));
+    }
+    let cities_resp = cities_win.show(ctx, |ui| {
             ui.set_max_width(layout.col2_w);
             egui::ScrollArea::vertical()
                 .id_salt("cities_scroll")
@@ -2241,7 +2247,11 @@ fn bot_inspector(
     };
     let hud_rect = ctx.content_rect();
     let layout = RightHudLayout::compute(hud_rect);
-    egui::Window::new("BOT INSPECTOR")
+    let bot_insp_pos = egui::pos2(
+        layout.col2_x,
+        (cities_rect.bottom() + 8.0).max(layout.top_y + 120.0),
+    );
+    let mut bot_insp_win = egui::Window::new("BOT INSPECTOR")
         .id(egui::Id::unique("bot_inspector"))
         .resizable(true)
         .movable(true)
@@ -2253,16 +2263,16 @@ fn bot_inspector(
                 .corner_radius(8.0)
                 .inner_margin(8.0),
         )
-        .default_pos(egui::pos2(
-            layout.col2_x,
-            (cities_rect.bottom() + 8.0).max(layout.top_y + 120.0),
-        ))
+        .default_pos(bot_insp_pos)
         .default_width(layout.col2_w)
         .max_width(240.0)
         .min_width(180.0)
         .order(egui::Order::Foreground)
-        .fade_in(false)
-        .show(ctx, |ui| {
+        .fade_in(false);
+    if st.hud_reflow_frame {
+        bot_insp_win = bot_insp_win.current_pos(bot_insp_pos);
+    }
+    bot_insp_win.show(ctx, |ui| {
             ui.take_available_width();
             egui::ScrollArea::vertical()
                 .id_salt("bot_inspector_scroll")
@@ -2516,7 +2526,11 @@ fn building_inspector(
         .find(|b| b.tile == sel && st.selected_building.is_some());
     let hud_rect = ctx.content_rect();
     let layout = RightHudLayout::compute(hud_rect);
-    egui::Window::new("INSPECTOR")
+    let insp_pos = egui::pos2(
+        layout.col2_x,
+        (cities_rect.bottom() + 8.0).max(layout.top_y + 120.0),
+    );
+    let mut insp_win = egui::Window::new("INSPECTOR")
         .id(egui::Id::unique("building_inspector"))
         .resizable(true)
         .movable(true)
@@ -2528,16 +2542,16 @@ fn building_inspector(
                 .corner_radius(8.0)
                 .inner_margin(8.0),
         )
-        .default_pos(egui::pos2(
-            layout.col2_x,
-            (cities_rect.bottom() + 8.0).max(layout.top_y + 120.0),
-        ))
+        .default_pos(insp_pos)
         .default_width(layout.col2_w)
         .max_width(240.0)
         .min_width(180.0)
         .order(egui::Order::Foreground)
-        .fade_in(false)
-        .show(ctx, |ui| {
+        .fade_in(false);
+    if st.hud_reflow_frame {
+        insp_win = insp_win.current_pos(insp_pos);
+    }
+    insp_win.show(ctx, |ui| {
             ui.take_available_width();
             egui::ScrollArea::vertical()
                 .id_salt("building_inspector_scroll")
@@ -3024,7 +3038,7 @@ fn bot_roster_card(
         ord.then_with(|| ba.id.cmp(&bb.id))
     });
 
-    let roster_resp = egui::Window::new("BOT ROSTER")
+    let mut roster_win = egui::Window::new("BOT ROSTER")
         .id(egui::Id::unique("bot_roster_card"))
         .resizable(true)
         .movable(true)
@@ -3036,8 +3050,11 @@ fn bot_roster_card(
         .min_width(220.0)
         .max_height(layout.roster_total_h)
         .order(egui::Order::Foreground)
-        .fade_in(false)
-        .show(ctx, |ui| {
+        .fade_in(false);
+    if st.hud_reflow_frame {
+        roster_win = roster_win.current_pos(egui::pos2(layout.col1_x, layout.roster_y));
+    }
+    let roster_resp = roster_win.show(ctx, |ui| {
             ui.set_max_width(layout.col1_w);
             ui.take_available_width();
             ui.horizontal(|ui| {
@@ -5008,10 +5025,15 @@ fn globe_minimap_card(
             .default_pos(screen_rect.center())
             .default_size(egui::vec2(map_w + 56.0, map_h + 138.0))
     } else {
-        win.default_pos(egui::pos2(layout.col1_x, layout.globe_y))
+        let mut w = win
+            .default_pos(egui::pos2(layout.col1_x, layout.globe_y))
             .default_size(egui::vec2(layout.col1_w, layout.globe_h))
             .max_width(layout.col1_w)
-            .max_height(layout.globe_h)
+            .max_height(layout.globe_h);
+        if st.hud_reflow_frame {
+            w = w.current_pos(egui::pos2(layout.col1_x, layout.globe_y));
+        }
+        w
     };
     win.show(ctx, |ui| {
             ui.take_available_width();
@@ -5500,6 +5522,7 @@ impl Default for HudState {
             auto_roads: true,
             auto_recruit: true,
             last_hud_size: egui::Vec2::ZERO,
+            hud_reflow_frame: false,
         }
     }
 }
