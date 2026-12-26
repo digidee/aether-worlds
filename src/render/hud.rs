@@ -268,6 +268,13 @@ pub fn build_check(colony: &Colony, kind: Building, tile: TileCoord) -> Option<S
         if !colony.has_orbital_rocketry() {
             return Some("Needs Orbital Rocketry".into());
         }
+        if colony.discovered_pct() < crate::sim::STARSHIP_EXPLORE_REQ_PCT {
+            return Some(format!(
+                "Explore {:.0}%/{:.0}% of planet",
+                colony.discovered_pct(),
+                crate::sim::STARSHIP_EXPLORE_REQ_PCT
+            ));
+        }
         if colony.count_or_planned(Building::Launchpad) > 0 {
             return Some("Max 1 Launchpad".into());
         }
@@ -2357,6 +2364,15 @@ pub fn draw(
                     colony.starship_stage.min(4),
                     st_num,
                     frac * 100.0
+                )
+            } else if colony.has_orbital_rocketry()
+                && colony.starship_stage == 0
+                && colony.discovered_pct() < crate::sim::STARSHIP_EXPLORE_REQ_PCT
+            {
+                format!(
+                    "Explore Planet: {:.0}% / {:.0}% for Launchpad",
+                    colony.discovered_pct(),
+                    crate::sim::STARSHIP_EXPLORE_REQ_PCT
                 )
             } else {
                 format!(
@@ -6209,6 +6225,7 @@ fn globe_minimap_card(
                 ui.set_min_width(layout.col1_w);
                 ui.set_max_width(layout.col1_w);
             }
+            let outer_avail = ui.available_size();
             ui.take_available_width();
             egui::ScrollArea::vertical()
                 .id_salt("globe_minimap_scroll")
@@ -6254,12 +6271,11 @@ fn globe_minimap_card(
                     return;
                 }
                 let tex_id = st.minimap_cache.ensure(ctx, colony, st.fog_of_war).id();
-                // Fit a 2:1 globe into the space left by the window chrome,
-                // header and overlay controls. Resizing the window therefore
-                // resizes the canvas instead of leaving a fixed-size map.
-                let available = ui.available_size();
-                let max_map_w = available.x.max(160.0);
-                let max_map_h = (available.y - 64.0).max(80.0);
+                // Fit a 2:1 globe into the outer window's available width &
+                // height (captured before ScrollArea) so resizing the window
+                // in either axis scales the minimap smoothly.
+                let max_map_w = (outer_avail.x - 4.0).max(160.0);
+                let max_map_h = (outer_avail.y - 76.0).max(80.0);
                 let map_w = max_map_w.min(max_map_h * 2.0).max(160.0);
                 let map_h = map_w * 0.5;
                 let (rect, resp) =

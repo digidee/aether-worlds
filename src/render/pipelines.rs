@@ -498,6 +498,31 @@ pub fn create(
         device.create_render_pipeline(&desc)
     };
 
+    let fog_shell_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("fog-shell-bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+        ],
+    });
     let fog_src = device.create_shader_module(wgpu::include_wgsl!("../shaders/fog.wgsl"));
     let fog_shell = {
         let desc = wgpu::RenderPipelineDescriptor {
@@ -505,7 +530,7 @@ pub fn create(
             layout: Some(
                 &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("fog-shell-layout"),
-                    bind_group_layouts: &[Some(&cloud_bgl)],
+                    bind_group_layouts: &[Some(&fog_shell_bgl)],
                     immediate_size: 0,
                 }),
             ),
@@ -523,7 +548,7 @@ pub fn create(
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: depth_fmt,
-                depth_write_enabled: Some(false),
+                depth_write_enabled: Some(true),
                 depth_compare: Some(wgpu::CompareFunction::Less),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
@@ -552,11 +577,17 @@ pub fn create(
     });
     let fog_shell_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("fog-shell-bg"),
-        layout: &cloud_bgl,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: fog_shell_uniform_buf.as_entire_binding(),
-        }],
+        layout: &fog_shell_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: fog_shell_uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(fog_view),
+            },
+        ],
     });
 
     // Phase 1: one uniform + one read-only storage binding for all bodies.

@@ -34,6 +34,10 @@ use crate::voxel::{FACE_TILES, PlanetTheme, SEA_LEVEL, TileCoord, World, step_ti
 
 /// Discovery values below this threshold are visual mist only; the tile is
 /// not known to the player or to colony AI until it reaches half explored.
+/// Minimum percentage of the planet that must be explored before Launchpad /
+/// Starship construction unlocks.
+pub const STARSHIP_EXPLORE_REQ_PCT: f32 = 90.0;
+
 pub const DISCOVERED_KNOWN_THRESHOLD: u8 = 128;
 
 /// Hall of Fame size: the colony remembers its 8 fittest genomes ever lived.
@@ -1137,6 +1141,32 @@ impl Colony {
             self.reveal_disc(tile, radius, amount);
         }
 
+        // Planetary radar sweep from Research Labs once Orbital Rocketry is
+        // researched: progressively charts distant oceans and continents so
+        // the colony can reach the 90% exploration requirement for Launchpad.
+        if self.has_orbital_rocketry() && self.discovered_pct() < 99.5 {
+            let labs = self
+                .buildings
+                .iter()
+                .filter(|b| b.kind == Building::ResearchLab)
+                .count();
+            if labs > 0 {
+                let budget = (labs * 32).min(192);
+                let total = self.discovered.len();
+                let mut revealed = 0usize;
+                for idx in 0..total {
+                    if self.discovered[idx] < DISCOVERED_KNOWN_THRESHOLD {
+                        self.discovered[idx] = 255;
+                        self.fog_dirty = true;
+                        revealed += 1;
+                        if revealed >= budget {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         // Pay each cube face once when its first tile crosses the knowledge
         // threshold. PosY is pre-marked at boot so this cannot pay twice.
         for (face_idx, &face) in crate::voxel::Face::ALL.iter().enumerate() {
@@ -1316,10 +1346,12 @@ impl Colony {
         {
             return None;
         }
-        // M21: the orbital Launchpad needs Orbital Rocketry AND is capped
-        // at exactly ONE per planet (built or queued).
+        // M21: the orbital Launchpad needs Orbital Rocketry, 90% planet
+        // exploration, AND is capped at exactly ONE per planet (built or queued).
         if kind == Building::Launchpad
-            && (!self.has_orbital_rocketry() || self.count_or_planned(Building::Launchpad) > 0)
+            && (!self.has_orbital_rocketry()
+                || self.discovered_pct() < STARSHIP_EXPLORE_REQ_PCT
+                || self.count_or_planned(Building::Launchpad) > 0)
         {
             return None;
         }
@@ -1406,9 +1438,10 @@ impl Colony {
     }
 
     /// M21: may the player/AI queue the ONE Launchpad? (Age V tech +
-    /// none built/queued + no starship assembly started.)
+    /// 90% planet explored + none built/queued + no starship assembly started.)
     pub fn can_queue_launchpad(&self) -> bool {
         self.has_orbital_rocketry()
+            && self.discovered_pct() >= STARSHIP_EXPLORE_REQ_PCT
             && self.count_or_planned(Building::Launchpad) == 0
             && self.starship_stage == 0
     }
@@ -5093,7 +5126,9 @@ mod tests {
         c.stockpile.add(Resource::IronIngot, 80);
         c.stockpile.add(Resource::Planks, 40);
         c.stockpile.add(Resource::AetherCell, 20);
-        // 1. Queue + bot-build the Launchpad foundation (stage 1).
+        // 1. Launchpad requires >= 90% planet exploration first.
+        assert!(!c.can_queue_launchpad(), "locked below 90% exploration");
+        c.discovered.fill(255);
         assert!(c.can_queue_launchpad());
         let r = apply_action(&mut c, &GameAction::PlaceBuilding(Building::Launchpad));
         assert!(r.executed, "launchpad queued: {}", r.label);

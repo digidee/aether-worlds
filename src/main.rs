@@ -378,6 +378,7 @@ impl App {
             self.colony = loaded;
         }
         self.galaxy.set_viewed_planet(target_idx);
+        self.galaxy_cam.selected_planet = Some(target_idx);
         if target.colonized {
             self.hud.inspecting_planet = None;
         }
@@ -817,6 +818,8 @@ impl App {
             if let Some(dest_idx) = voyage.dest_planet_idx {
                 self.galaxy.mark_colonized_and_switch(dest_idx);
             }
+            self.galaxy_cam.selected_planet = Some(self.galaxy.viewed_planet_idx);
+            self.hud.inspecting_planet = None;
             voyage.swapped_colony = true;
             self.cam = OrbitCamera {
                 focus_dir: tile_normal(self.colony.core_tile),
@@ -1405,13 +1408,19 @@ impl App {
             self.voyage.is_none() && self.cam.dist >= render::camera::GALAXY_ALTITUDE;
         if self.voyage.is_none()
             && let Some(idx) = self.galaxy_cam.selected_planet
+            && idx < self.galaxy.planets.len()
         {
-            self.cam.system_offset_target = Some(if idx == self.galaxy.viewed_planet_idx {
-                Vec3::ZERO
+            if idx == self.galaxy.viewed_planet_idx {
+                self.cam.system_offset_target = Some(Vec3::ZERO);
+            } else if self.galaxy_mode || !self.galaxy.planets[idx].surveyed {
+                self.cam.system_offset_target = Some(
+                    self.galaxy
+                        .unified_planet_pos(idx, render::scene_time(&self.colony)),
+                );
             } else {
-                self.galaxy
-                    .unified_planet_pos(idx, render::scene_time(&self.colony))
-            });
+                self.galaxy_cam.selected_planet = Some(self.galaxy.viewed_planet_idx);
+                self.cam.system_offset_target = Some(Vec3::ZERO);
+            }
         }
         if self.stashed_home_colony.is_none() {
             if !self.galaxy_mode

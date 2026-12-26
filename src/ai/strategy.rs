@@ -1166,6 +1166,7 @@ mod tests {
         for tech in Tech::ORDER {
             c.tech.researched.push(tech);
         }
+        c.discovered.fill(255);
         c.stockpile.counts.clear();
 
         let decision = OptimalAgent::decide_filtered_with_reason(&c, true, true, true);
@@ -1496,6 +1497,7 @@ mod tests {
         for t in Tech::ORDER {
             c.tech.researched.push(t);
         }
+        c.discovered.fill(255);
         for (r, n) in [
             (Resource::Planks, 40),
             (Resource::StoneBrick, 40),

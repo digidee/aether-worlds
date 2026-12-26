@@ -11,6 +11,7 @@ struct HaloUniforms {
 };
 
 @group(0) @binding(0) var<uniform> g : HaloUniforms;
+@group(0) @binding(1) var fog_atlas : texture_2d<f32>;
 
 struct VSOut {
     @builtin(position) pos : vec4<f32>,
@@ -69,8 +70,63 @@ fn fbm_cloud(p: vec3<f32>) -> f32 {
     return s;
 }
 
+fn fog_atlas_coord(dir : vec3<f32>) -> vec2<i32> {
+    let d = normalize(dir);
+    let ad = abs(d);
+    var face = 0.0;
+    var major = d.y;
+    var u_axis = vec3<f32>(0.0, 0.0, 1.0);
+    var v_axis = vec3<f32>(1.0, 0.0, 0.0);
+    if (ad.x >= ad.y && ad.x >= ad.z) {
+        major = d.x;
+        if (d.x > 0.0) {
+            face = 2.0;
+            u_axis = vec3<f32>(0.0, 1.0, 0.0);
+            v_axis = vec3<f32>(0.0, 0.0, 1.0);
+        } else {
+            face = 3.0;
+            u_axis = vec3<f32>(0.0, 0.0, 1.0);
+            v_axis = vec3<f32>(0.0, 1.0, 0.0);
+        }
+    } else if (ad.y >= ad.z) {
+        major = d.y;
+        if (d.y > 0.0) {
+            face = 0.0;
+            u_axis = vec3<f32>(0.0, 0.0, 1.0);
+            v_axis = vec3<f32>(1.0, 0.0, 0.0);
+        } else {
+            face = 1.0;
+            u_axis = vec3<f32>(1.0, 0.0, 0.0);
+            v_axis = vec3<f32>(0.0, 0.0, 1.0);
+        }
+    } else {
+        major = d.z;
+        if (d.z > 0.0) {
+            face = 4.0;
+            u_axis = vec3<f32>(1.0, 0.0, 0.0);
+            v_axis = vec3<f32>(0.0, 1.0, 0.0);
+        } else {
+            face = 5.0;
+            u_axis = vec3<f32>(0.0, 1.0, 0.0);
+            v_axis = vec3<f32>(1.0, 0.0, 0.0);
+        }
+    }
+    let inv = 1.0 / abs(major);
+    let pi = 3.14159265358979323846;
+    let au = (atan(dot(d, u_axis) * inv) / (pi * 0.25) + 1.0) * 32.0;
+    let av = (atan(dot(d, v_axis) * inv) / (pi * 0.25) + 1.0) * 32.0;
+    let face_i = i32(face);
+    let tile_u = clamp(i32(floor(au)), 0, 63);
+    let tile_v = clamp(i32(floor(av)), 0, 63);
+    return vec2<i32>(face_i * 64 + tile_u, tile_v);
+}
+
 @fragment
 fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
+    let vis = textureLoad(fog_atlas, fog_atlas_coord(i.nrm), 0).r;
+    if vis >= 0.5 {
+        discard;
+    }
     let night = g.params.y;
     let time = g.params.z;
     let theme = g.params.w;
