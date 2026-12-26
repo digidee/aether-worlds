@@ -172,13 +172,13 @@ fn span_frame(origin: Vec3, dir: Vec3, up_hint: Vec3, offset: Vec3) -> Mat4 {
 /// Connected stone-pavement road (on dry land) or elevated timber/stone
 /// VIADUCT bridge with piers & side railings (over water OR a lower valley,
 /// M17 P2). Zero yellow `+` crosses.
-fn push_road_or_bridge(
+fn push_road_or_bridge<H1: std::hash::BuildHasher, H2: std::hash::BuildHasher>(
     out: &mut Vec<EInst>,
     colony: &Colony,
     tile: TileCoord,
     offset: Vec3,
-    roads: &std::collections::HashSet<TileCoord>,
-    all_buildings: &std::collections::HashSet<TileCoord>,
+    roads: &std::collections::HashSet<TileCoord, H1>,
+    all_buildings: &std::collections::HashSet<TileCoord, H2>,
 ) {
     use crate::voxel::step_tile;
     let up = tile_normal(tile);
@@ -467,12 +467,12 @@ fn tile_frame(colony: &Colony, tile: TileCoord, lift: f32, offset: Vec3) -> Mat4
 /// Bot surface frame: stands on terrain normally, rides ON TOP of an
 /// elevated viaduct deck when crossing a bridged water/valley tile, or
 /// inside a mountain tunnel on the bored floor (M17 P2).
-fn bot_frame(
+fn bot_frame<H: std::hash::BuildHasher>(
     colony: &Colony,
     tile: TileCoord,
     lift: f32,
     offset: Vec3,
-    roads: &std::collections::HashSet<TileCoord>,
+    roads: &std::collections::HashSet<TileCoord, H>,
 ) -> Mat4 {
     let up = tile_normal(tile);
     let base = if let Some(&floor_h) = colony.tunnels.get(&tile) {
@@ -494,11 +494,11 @@ fn bot_frame(
 /// walk bob (`0.06 * sin(pi*t)`), and a tangent frame physically TURNED
 /// toward the travel direction. Stationary bots keep the exact legacy
 /// `bot_frame` behavior (unit tests unchanged).
-fn bot_visual_frame(
+fn bot_visual_frame<H: std::hash::BuildHasher>(
     colony: &Colony,
     b: &Bot,
     offset: Vec3,
-    roads: &std::collections::HashSet<TileCoord>,
+    roads: &std::collections::HashSet<TileCoord, H>,
 ) -> Mat4 {
     if b.depth >= 1 {
         let underground_pos = |tile: TileCoord, depth: u8| {
@@ -3768,24 +3768,24 @@ pub fn build_scene_instances(
         push_hazard_shield_domes(&mut insts, colony, offset, super::scene_time(colony));
         return (insts, Vec::new());
     }
-    let mut insts: Vec<EInst> = Vec::new();
-    let mut models: Vec<(ModelId, EInst)> = Vec::new();
+    let mut insts: Vec<EInst> = Vec::with_capacity(512 + colony.bots.len() * 6);
+    let mut models: Vec<(ModelId, EInst)> =
+        Vec::with_capacity(colony.buildings.len() + colony.bots.len() + 256);
     push_meteor_instances(&mut insts, colony, offset);
     push_celebration_instances(&mut insts, colony, offset);
     push_orbital_station(&mut insts, colony, offset, super::scene_time(colony));
     push_night_accents(&mut insts, colony, offset);
     let time = super::scene_time(colony);
-    let roads: std::collections::HashSet<TileCoord> =
-        crate::sim::buildings::road_tiles(&colony.buildings)
-            .into_iter()
-            .filter(|tile| colony.is_tile_discovered(*tile))
-            .collect();
-    let all_buildings: std::collections::HashSet<TileCoord> = colony
-        .buildings
-        .iter()
-        .filter(|b| colony.is_tile_discovered(b.tile))
-        .map(|b| b.tile)
-        .collect();
+    let mut roads = rustc_hash::FxHashSet::default();
+    let mut all_buildings = rustc_hash::FxHashSet::default();
+    for b in &colony.buildings {
+        if colony.is_tile_discovered(b.tile) {
+            all_buildings.insert(b.tile);
+            if b.kind == Building::Road {
+                roads.insert(b.tile);
+            }
+        }
+    }
 
     let push_model = |models: &mut Vec<(ModelId, EInst)>,
                       id: ModelId,
@@ -5321,6 +5321,46 @@ mod tests {
             .iter()
             .map(|i| i.model.col(1).truncate().length())
             .fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn scene_instances_perf_smoke_60_bots() {
+        let mut c = Colony::new(7);
+        c.buildings.clear();
+        c.bots.clear();
+        c.discovered.fill(255);
+        for i in 0..40 {
+            let tile = step_tile(c.core_tile, i % 7 - 3, i / 7 - 2);
+            let kind = if i < 2 { Building::MineShaft } else { Building::WoodStorage };
+            c.buildings.push(Placed { kind, tile });
+        }
+        for i in 0usize..60 {
+            let kind = [BotKind::Miner, BotKind::Hauler, BotKind::Researcher, BotKind::DeepMiner]
+                [i % 4];
+            c.bots.push(Bot::spawn(
+                i as u32,
+                kind,
+                step_tile(c.core_tile, (i % 10 - 5) as i32, (i / 10 - 2) as i32),
+                1,
+                1,
+                crate::sim::bot::BotGenome::random_starter(7, i),
+                0,
+            ));
+        }
+
+        let mut total = std::time::Duration::ZERO;
+        for _ in 0..10 {
+            let started = std::time::Instant::now();
+            let (insts, models) = build_scene_instances(&c, Vec3::ZERO, true);
+            total += started.elapsed();
+            assert!(!insts.is_empty() || !models.is_empty());
+            for instance in insts.iter().chain(models.iter().map(|(_, instance)| instance)) {
+                assert!(instance.model.to_cols_array().iter().all(|v| v.is_finite()));
+            }
+        }
+        let avg_ms = total.as_secs_f64() * 1000.0 / 10.0;
+        eprintln!("scene_instances average: {avg_ms:.3} ms");
+        assert!(avg_ms < 25.0, "average {avg_ms:.3} ms exceeded 25 ms");
     }
 
     #[test]

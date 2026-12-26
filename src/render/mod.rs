@@ -126,6 +126,9 @@ pub struct Renderer {
     fog_uploaded: bool,
     fog_last_enabled: Option<bool>,
     last_height_epoch: u64,
+    cached_undiscovered_epoch: Option<u64>,
+    cached_has_undiscovered: bool,
+    fog_atlas_scratch: Vec<u8>,
     chunk_cache: ChunkCache,
     entity_vbuf: wgpu::Buffer,
     entity_ibuf: wgpu::Buffer,
@@ -347,6 +350,9 @@ impl Renderer {
             fog_uploaded: false,
             fog_last_enabled: None,
             last_height_epoch: 0,
+            cached_undiscovered_epoch: None,
+            cached_has_undiscovered: false,
+            fog_atlas_scratch: vec![0u8; 384 * 64 * 2],
             chunk_cache,
             entity_vbuf,
             entity_ibuf,
@@ -1032,6 +1038,14 @@ impl Renderer {
             cast_slice(&[water_uniforms]),
         );
 
+        if self.cached_undiscovered_epoch != Some(colony.fog_epoch) || colony.fog_dirty {
+            self.cached_undiscovered_epoch = Some(colony.fog_epoch);
+            self.cached_has_undiscovered = colony
+                .discovered
+                .iter()
+                .any(|d| *d < crate::sim::DISCOVERED_KNOWN_THRESHOLD);
+        }
+
         // Upload when discovery, the mist toggle, or terrain height changes.
         // The atlas is a 384x64 row-major RG8 image: x = face * 64 + u, y = v.
         // Unknown tiles keep their fog value at zero; their heights are packed
@@ -1041,7 +1055,8 @@ impl Renderer {
             || self.fog_last_enabled != Some(fog_enabled)
             || self.last_height_epoch != colony.sculpt_epoch
         {
-            let mut atlas = vec![0u8; 384 * 64 * 2];
+            let atlas = &mut self.fog_atlas_scratch;
+            atlas.fill(0);
             if colony.discovered.len() == 6 * crate::voxel::FACE_TILES {
                 let face_n = crate::voxel::FACE_N as usize;
                 for face in 0..6usize {
@@ -1070,7 +1085,7 @@ impl Renderer {
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                &atlas,
+                atlas,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(384 * 2),
@@ -1425,11 +1440,7 @@ impl Renderer {
                 // 2. Sea-level fog-of-war shroud flush with ocean surface (rw)
                 //    so discovered continents emerge smoothly from the planet
                 //    sphere without a floating slab step or beach clipping.
-                if colony
-                    .discovered
-                    .iter()
-                    .any(|d| *d < crate::sim::DISCOVERED_KNOWN_THRESHOLD)
-                {
+                if self.cached_has_undiscovered {
                     let fog_r = PLANET_R
                         + (crate::voxel::SEA_LEVEL as f32 - 0.12) * crate::voxel::LAYER_H;
                     let fu = HaloUniforms {

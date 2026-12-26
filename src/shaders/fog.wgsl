@@ -62,12 +62,24 @@ fn fbm_cloud(p: vec3<f32>) -> f32 {
     var s = 0.0;
     var a = 0.5;
     var q = p;
-    for (var k = 0; k < 5; k = k + 1) {
+    for (var k = 0; k < 3; k = k + 1) {
         s = s + a * fnoise(q);
         q = q * 2.07 + vec3<f32>(13.1, 7.7, 19.3);
         a = a * 0.5;
     }
-    return s;
+    return s / 0.875;
+}
+
+fn fbm_cloud_detail(p: vec3<f32>) -> f32 {
+    var s = 0.0;
+    var a = 0.5;
+    var q = p;
+    for (var k = 0; k < 2; k = k + 1) {
+        s = s + a * fnoise(q);
+        q = q * 2.07 + vec3<f32>(13.1, 7.7, 19.3);
+        a = a * 0.5;
+    }
+    return s / 0.75;
 }
 
 fn fog_atlas_coord(dir : vec3<f32>) -> vec2<i32> {
@@ -177,7 +189,7 @@ fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
     // Swirling planetary cloud/mist bands over the unexplored surface.
     let drift = vec3<f32>(time * 0.012, 0.0, -time * 0.008);
     let swirl = fbm_cloud(nrm * 3.8 + drift);
-    let detail = fbm_cloud(nrm * 8.2 - drift * 1.4);
+    let detail = fbm_cloud_detail(nrm * 8.2 - drift * 1.4);
     let cloud_band = smoothstep(0.32, 0.76, swirl * 0.72 + detail * 0.28);
 
     var day_base = vec3<f32>(0.13, 0.24, 0.38);

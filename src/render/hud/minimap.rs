@@ -358,7 +358,11 @@ pub(super) fn globe_minimap_card(
                     } else {
                         Color32::from_rgb(165, 215, 185)
                     };
-                    let shafts = colony.mine_shafts().len();
+                    let shafts = colony
+                        .buildings
+                        .iter()
+                        .filter(|b| b.kind == Building::MineShaft)
+                        .count();
                     let deep_bots = colony.bots.iter().filter(|b| b.depth >= 1).count();
                     let core_done = colony.core_tunnels.iter().filter(|ct| ct.complete).count();
                     let core_total = colony.core_tunnels.len();
@@ -511,16 +515,18 @@ pub(super) fn globe_minimap_card(
                         Stroke::new(1.5, col),
                     );
                 }
-                for shaft in colony
-                    .mine_shafts()
-                    .into_iter()
-                    .filter(|&t| colony.is_tile_discovered(t))
-                {
-                    painter.rect_filled(
-                        egui::Rect::from_center_size(to_pos(tile_normal(shaft)), Vec2::splat(4.0)),
-                        0.0,
-                        Color32::from_rgb(245, 185, 60),
-                    );
+                for b in &colony.buildings {
+                    if b.kind == Building::MineShaft && colony.is_tile_discovered(b.tile) {
+                        let shaft = b.tile;
+                        painter.rect_filled(
+                            egui::Rect::from_center_size(
+                                to_pos(tile_normal(shaft)),
+                                Vec2::splat(4.0),
+                            ),
+                            0.0,
+                            Color32::from_rgb(245, 185, 60),
+                        );
+                    }
                 }
 
                 // M19 Pass B: the Rally Banner — bright magenta-gold diamond

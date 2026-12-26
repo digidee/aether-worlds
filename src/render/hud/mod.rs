@@ -4496,7 +4496,7 @@ fn bot_roster_card(
                             };
                             // #1: per-bot burn multiplier (road 0.45x vs
                             // off-road block x era x theme) + breed reason.
-                            let on_paved = crate::sim::buildings::road_tiles(&colony.buildings).contains(&b.tile)
+                            let on_paved = colony.road_decks.contains_key(&b.tile)
                                 || colony.ramp_tiles().contains(&b.tile)
                                 || colony.tunnels.contains_key(&b.tile);
                             let burn = b.metabolic_burn_on(
