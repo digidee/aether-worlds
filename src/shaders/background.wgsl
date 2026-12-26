@@ -74,6 +74,10 @@ fn fbm(p : vec3<f32>) -> f32 {
     return s;
 }
 
+fn fbm2(p : vec3<f32>) -> f32 {
+    return vnoise(p) * 0.666667 + vnoise(p * 2.13 + vec3<f32>(17.3)) * 0.333333;
+}
+
 // One star layer: quantized direction cells, deterministic star per cell.
 fn star_layer(dir : vec3<f32>, scale : f32, density : f32, time : f32) -> vec3<f32> {
     let p = dir * scale;
@@ -221,13 +225,27 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     let sun_h = normalize(vec3<f32>(sun.x, 0.0, sun.z));
     let sdh = max(dot(dir, sun_h), 0.0);
     base = base + vec3<f32>(0.12, 0.07, 0.02) * pow(sdh, 6.0) * (1.0 - smoothstep(-0.05, 0.30, up));
+    base = base + vec3<f32>(0.20, 0.075, 0.035) * pow(sdh, 4.0) * golden_hour * (1.0 - smoothstep(-0.05, 0.42, up));
+    base = mix(base, vec3<f32>(0.07, 0.12, 0.28), golden_hour * band2 * 0.12);
     let sd = max(dot(dir, sun), 0.0);
     let sun_disc = smoothstep(0.9992, 0.9997, sd);
     let corona = pow(sd, 180.0) * 1.8 + pow(sd, 16.0) * 0.12;
     let sunset_band = pow(sdh, 10.0) * (1.0 - smoothstep(-0.08, 0.32, up));
     let solar = vec3<f32>(1.0, 0.86, 0.62) * (sun_disc * 8.0 + corona)
         + vec3<f32>(1.0, 0.38, 0.12) * sunset_band * 0.22;
-    let day_col = base + solar;
+    var day_col = base + solar;
+    if up > 0.03 {
+        let projected = dir.xz / max(up + 0.16, 0.18);
+        let cirrus_field = fbm2(vec3<f32>(projected, 0.0) + vec3<f32>(time * 0.018, 0.0, -time * 0.011));
+        let cirrus_mask = smoothstep(0.56, 0.84, cirrus_field)
+            * smoothstep(0.03, 0.22, up) * (1.0 - smoothstep(0.65, 0.95, up)) * (1.0 - space);
+        var cirrus_color = vec3<f32>(1.0, 0.94, 0.82);
+        cirrus_color = mix(cirrus_color, vec3<f32>(1.0, 0.58, 0.22), golden_hour);
+        if theme >= 2.5 && theme < 3.5 {
+            cirrus_color = vec3<f32>(0.16, 0.065, 0.035);
+        }
+        day_col = day_col + cirrus_color * cirrus_mask * 0.14;
+    }
 
     // ---- Deep space: multi-layer pinpoint starfield + spiral galaxy band ----
     var col = vec3<f32>(0.004, 0.007, 0.020); // rich velvet deep space base
@@ -242,6 +260,9 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     col = col + solar * (0.35 + 0.65 * space);
     // Low-altitude night keeps a hint of atmosphere at the horizon.
     col = col + vec3<f32>(0.05, 0.06, 0.10) * (1.0 - space) * (1.0 - smoothstep(-0.1, 0.35, up));
+    if theme >= 2.5 && theme < 3.5 {
+        col = col + vec3<f32>(0.24, 0.06, 0.015) * night * (1.0 - space) * (1.0 - smoothstep(-0.08, 0.26, up)) * (0.85 + 0.15 * sin(time * 0.8));
+    }
     if abs(theme - 2.0) < 0.5 {
         col = col + aurora(dir, time) * smoothstep(0.15, 0.75, night) * (1.0 - space);
     }

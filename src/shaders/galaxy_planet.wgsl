@@ -174,6 +174,9 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
         let limb = vec3<f32>(1.0, 0.30, 0.035);
         var color = mix(limb, center, smoothstep(0.05, 0.82, facing));
         color = color * (2.15 + granules * 1.95);
+        let prominence = fbm(rotate_y(n * 8.5, -time * 0.05) + vec3<f32>(0.0, time * 0.04, 0.0));
+        color = color + vec3<f32>(1.0, 0.26, 0.045) * fresnel * smoothstep(0.38, 0.76, prominence) * 0.72;
+        color = color + vec3<f32>(1.0, 0.58, 0.16) * pow(granules, 3.0) * 0.65;
         color = color + vec3<f32>(1.0, 0.52, 0.10) * fresnel * 1.25;
         return vec4<f32>(color, 1.0);
     }
@@ -248,6 +251,11 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     let diff_gain = select(1.18, 0.88, i.tint.w < 0.99);
     var color = surface.color * (ambient + diffuse * diff_gain) * cloud_shadow;
     color = mix(color, vec3<f32>(0.72, 0.80, 0.88) * (0.055 + diffuse * 0.82), clouds * 0.68);
+
+    if i.tint.w >= 0.01 {
+        let twilight = exp(-pow(ndotl_raw * 6.0, 2.0)) * (1.0 - clouds * 0.35);
+        color = color + vec3<f32>(0.55, 0.22, 0.06) * twilight * 0.16;
+    }
 
     let half_dir = normalize(sun_dir + view_dir);
     let specular = pow(max(dot(n, half_dir), 0.0), 96.0) * surface.ocean * day;
