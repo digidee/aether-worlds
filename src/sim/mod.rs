@@ -747,6 +747,8 @@ pub struct Colony {
     pub custom_strain_names: std::collections::BTreeMap<String, String>,
     /// M28: trait emphasized by tournament selection pressure.
     pub selection_pressure: SelectionPressure,
+    /// M63: player-renamed city names keyed by their persistent hub tile.
+    pub city_names: std::collections::BTreeMap<TileCoord, String>,
     /// M19 live energy-transfer arcs for the 3D beam FX (Pass B):
     /// `(source_tile, bot_tile, is_charger)` — true = Charger/CityHub
     /// recharge, false = teammate energy share. Cleared per tick,
@@ -1147,6 +1149,7 @@ impl Colony {
             rally_tile: None,
             favored_species: None,
             custom_strain_names: std::collections::BTreeMap::new(),
+            city_names: std::collections::BTreeMap::new(),
             energy_arcs: Vec::new(),
             sawmill_runs: 0,
             stonecutter_runs: 0,
@@ -2052,12 +2055,16 @@ impl Colony {
     }
 
     /// The colony's founded cities: Capital ("Prime Capital") + each
-    /// satellite `CityHub` named deterministically from the curated
-    /// frontier list (fallback `Outpost {i}`). M19: every entry carries
-    /// its `CitySpecialty` (satellites classify from local resources).
+    /// satellite `CityHub`, using M63 custom names when present and falling
+    /// back to deterministic frontier names. M19: every entry carries its
+    /// `CitySpecialty` (satellites classify from local resources).
     pub fn cities(&self) -> Vec<CityInfo> {
         let mut out = vec![CityInfo {
-            name: "Prime Capital".to_string(),
+            name: self
+                .city_names
+                .get(&self.core_tile)
+                .cloned()
+                .unwrap_or_else(|| "Prime Capital".to_string()),
             hub: self.core_tile,
             is_capital: true,
             specialty: CitySpecialty::Capital,
@@ -2069,13 +2076,37 @@ impl Colony {
             .enumerate()
         {
             out.push(CityInfo {
-                name: city_name_for(i),
+                name: self
+                    .city_names
+                    .get(&b.tile)
+                    .cloned()
+                    .unwrap_or_else(|| city_name_for(i)),
                 hub: b.tile,
                 is_capital: false,
                 specialty: classify_specialty(self, b.tile),
             });
         }
         out
+    }
+
+    /// M63: sanitize and persist a custom name for an existing city.
+    pub fn rename_city(&mut self, hub: TileCoord, raw_name: &str) -> Result<String, String> {
+        let clean: String = raw_name
+            .chars()
+            .filter(|c| c.is_ascii() && !c.is_ascii_control())
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(24)
+            .collect();
+        if clean.is_empty() {
+            return Err("City name cannot be empty".to_string());
+        }
+        if !self.cities().iter().any(|city| city.hub == hub) {
+            return Err("City not found".to_string());
+        }
+        self.city_names.insert(hub, clean.clone());
+        Ok(clean)
     }
 
     /// M22 Pass B: satellite cities whose hub shares the EXACT flat-walkable
@@ -3948,6 +3979,31 @@ mod tests {
         colony.discovered.fill(255);
         colony.stockpile.add(Resource::AetherCell, 12);
         colony
+    }
+
+    #[test]
+    fn rename_city_sanitizes_caps_rejects_empty_and_survives_save() {
+        let mut colony = Colony::new(63);
+        let hub = colony.core_tile;
+        assert_eq!(colony.rename_city(hub, "  A\0BéC  ").unwrap(), "ABC");
+        let clean = colony
+            .rename_city(hub, "  12345678901234567890123456789  ")
+            .unwrap();
+        assert_eq!(clean, "123456789012345678901234");
+        assert_eq!(clean.len(), 24);
+        assert_eq!(
+            colony.rename_city(hub, " \n é \0 ").unwrap_err(),
+            "City name cannot be empty"
+        );
+
+        let scratch = std::env::var_os("TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = scratch.join(format!("aether_m63_rename_{}.json", std::process::id()));
+        crate::sim::save::save_colony(&colony, &path).expect("save renamed city");
+        let loaded = crate::sim::save::load_colony(&path).expect("load renamed city");
+        let _ = std::fs::remove_file(path);
+        assert_eq!(loaded.cities()[0].name, clean);
     }
 
     #[test]

@@ -445,6 +445,10 @@ pub struct HudState {
     pub rename_strain_target: Option<String>,
     pub rename_strain_buf: String,
     pub rename_strain_request: Option<(String, String)>,
+    /// M63 custom city renaming controls consumed by the app.
+    pub editing_city_hub: Option<TileCoord>,
+    pub city_rename_buf: String,
+    pub city_rename_request: Option<(TileCoord, String)>,
     /// M28 Evolution Lab controls consumed by the app.
     pub selection_pressure_request: Option<crate::sim::SelectionPressure>,
     pub splice_parent_a: Option<u32>,
@@ -1508,16 +1512,7 @@ pub fn draw(
             egui::Label::new(RichText::new(era_txt).color(era_col).strong().size(11.5))
                 .sense(egui::Sense::click()),
         );
-        // Remaining era time: ERA_DURATION_TICKS = 1,440 ticks = 3 in-game
-        // days at 480 ticks/day; 20 ticks = 1 in-game hour.
-        let rem = crate::sim::ERA_DURATION_TICKS.saturating_sub(colony.era_ticks);
-        let era_resp = era_resp.on_hover_text(format!(
-            "{} era | {}d {}h remaining\n{}\nClick: rotate to the next era",
-            era.name(),
-            rem / 480,
-            (rem % 480) / 20,
-            era.effect_summary()
-        ));
+        let era_resp = era_resp.on_hover_text(era_forecast_tooltip(colony));
         if era_resp.clicked() {
             st.cycle_era_request = true;
         }
@@ -4690,6 +4685,29 @@ impl HudState {
     }
 }
 
+pub(super) fn era_forecast_tooltip(colony: &Colony) -> String {
+    let era_pct = ((colony.era_ticks as f32 / crate::sim::ERA_DURATION_TICKS.max(1) as f32)
+        * 100.0)
+        .clamp(0.0, 100.0)
+        .round() as u32;
+    let mut tooltip = format!(
+        "{} ({}% elapsed) -> Next: {}\n{}",
+        colony.era.name(),
+        era_pct,
+        colony.era.next().name(),
+        colony.era.effect_summary()
+    );
+    if matches!(
+        colony.era,
+        crate::sim::WorldEra::SolarFlare | crate::sim::WorldEra::DeepFrost
+    ) {
+        tooltip.push_str(
+            "\nShield Domes active | Tip: Cast Harmony (2 AetherCell) to calm into Bloom Rain",
+        );
+    }
+    tooltip
+}
+
 impl Default for HudState {
     fn default() -> Self {
         Self {
@@ -4739,6 +4757,9 @@ impl Default for HudState {
             rename_strain_target: None,
             rename_strain_buf: String::new(),
             rename_strain_request: None,
+            editing_city_hub: None,
+            city_rename_buf: String::new(),
+            city_rename_request: None,
             selection_pressure_request: None,
             splice_parent_a: None,
             splice_parent_b: None,
@@ -4841,6 +4862,40 @@ mod tests {
         for alert in [vault, starship, dyson] {
             assert!(alert.label.is_ascii());
             assert!(alert.tooltip.is_ascii());
+        }
+    }
+
+    #[test]
+    fn era_forecast_tooltip_is_ascii_and_conditional() {
+        let mut colony = Colony::new(63);
+        colony.era_ticks = crate::sim::ERA_DURATION_TICKS / 2;
+        for era in [
+            crate::sim::WorldEra::Temperate,
+            crate::sim::WorldEra::BloomRain,
+            crate::sim::WorldEra::SolarFlare,
+            crate::sim::WorldEra::DeepFrost,
+        ] {
+            colony.era = era;
+            let tooltip = era_forecast_tooltip(&colony);
+            let lines: Vec<_> = tooltip.lines().collect();
+            assert!(tooltip.is_ascii());
+            assert_eq!(
+                lines[0],
+                format!(
+                    "{} (50% elapsed) -> Next: {}",
+                    era.name(),
+                    era.next().name()
+                )
+            );
+            assert_eq!(lines[1], era.effect_summary());
+            let harsh = matches!(
+                era,
+                crate::sim::WorldEra::SolarFlare | crate::sim::WorldEra::DeepFrost
+            );
+            assert_eq!(lines.len() == 3, harsh);
+            if harsh {
+                assert!(lines[2].contains("Cast Harmony (2 AetherCell)"));
+            }
         }
     }
 

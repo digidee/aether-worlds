@@ -148,6 +148,8 @@ pub struct ColonySnapshot {
     #[serde(default)]
     pub custom_strain_names: std::collections::BTreeMap<String, String>,
     #[serde(default)]
+    pub city_names: Vec<(TileCoord, String)>,
+    #[serde(default)]
     pub selection_pressure: SelectionPressure,
     // ---- M21 space program (Age V) ----
     #[serde(default)]
@@ -243,6 +245,11 @@ impl ColonySnapshot {
             rally_tile: colony.rally_tile,
             favored_species: colony.favored_species.clone(),
             custom_strain_names: colony.custom_strain_names.clone(),
+            city_names: colony
+                .city_names
+                .iter()
+                .map(|(&hub, name)| (hub, name.clone()))
+                .collect(),
             selection_pressure: colony.selection_pressure,
             starship_stage: colony.starship_stage,
             recon_satellites: colony.recon_satellites,
@@ -404,6 +411,7 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         rally_tile: snap.rally_tile,
         favored_species: snap.favored_species,
         custom_strain_names: snap.custom_strain_names,
+        city_names: snap.city_names.into_iter().collect(),
         selection_pressure: snap.selection_pressure,
         // Per-tick FX state + counters start fresh on load.
         energy_arcs: Vec::new(),

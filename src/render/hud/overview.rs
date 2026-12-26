@@ -1305,6 +1305,19 @@ pub(super) fn overview_cities_world_tab(ui: &mut egui::Ui, colony: &Colony, st: 
                     st.jump_request = Some(city.hub);
                     st.overview_open = false;
                 }
+                if st.editing_city_hub == Some(city.hub) {
+                    ui.add(egui::TextEdit::singleline(&mut st.city_rename_buf).desired_width(120.0));
+                    if ui.button("[Save]").clicked() {
+                        st.city_rename_request = Some((city.hub, st.city_rename_buf.clone()));
+                        st.editing_city_hub = None;
+                    }
+                    if ui.button("[Cancel]").clicked() {
+                        st.editing_city_hub = None;
+                    }
+                } else if ui.button("[Rename]").clicked() {
+                    st.editing_city_hub = Some(city.hub);
+                    st.city_rename_buf = city.name.clone();
+                }
             });
             ui.label(
                 RichText::new(format!(

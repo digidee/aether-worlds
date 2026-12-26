@@ -1740,6 +1740,15 @@ impl App {
                 self.hud.inspecting_planet = None;
             }
         }
+        if let Some((hub, name)) = self.hud.city_rename_request.take() {
+            match self.colony.rename_city(hub, &name) {
+                Ok(clean) => {
+                    self.hud.active_toast = Some((format!("CITY RENAMED: {clean}"), 4.5));
+                    self.audio.trigger(audio::Sfx::DiscoveryChime);
+                }
+                Err(msg) => self.hud.build_reason = Some(msg),
+            }
+        }
         if let Some((raw, alias)) = self.hud.rename_strain_request.take() {
             self.colony.rename_strain(&raw, &alias);
             self.hud.rename_strain_target = None;
