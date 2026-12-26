@@ -692,8 +692,8 @@ impl RightHudLayout {
         let bottom_y = (hud_rect.bottom() - 68.0).max(top_y + 380.0);
         let avail_h = (bottom_y - top_y).max(380.0);
 
-        let col1_w = 296.0;
-        let col1_outer = 324.0;
+        let col1_w = 304.0;
+        let col1_outer = col1_w + 18.0;
         let col1_x = (hud_rect.right() - col1_outer - gap).max(hud_rect.left() + gap);
 
         let col2_w = 196.0;
@@ -1332,6 +1332,8 @@ pub fn draw(
         civ_win = civ_win.current_pos(egui::pos2(layout.col1_x, layout.top_y));
     }
     let civ_resp = civ_win.show(ctx, |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            ui.set_min_width(layout.col1_w);
             ui.set_max_width(layout.col1_w);
             let s = score::CivScore::compute(colony);
             ui.label(
@@ -3058,6 +3060,7 @@ fn bot_roster_card(
         roster_win = roster_win.current_pos(egui::pos2(layout.col1_x, layout.roster_y));
     }
     let roster_resp = roster_win.show(ctx, |ui| {
+            ui.set_min_width(layout.col1_w);
             ui.set_max_width(layout.col1_w);
             ui.horizontal(|ui| {
                     ui.label(
@@ -5039,6 +5042,10 @@ fn globe_minimap_card(
         w
     };
     win.show(ctx, |ui| {
+            if !st.minimap_fullscreen {
+                ui.set_min_width(layout.col1_w);
+                ui.set_max_width(layout.col1_w);
+            }
             ui.take_available_width();
             egui::ScrollArea::vertical()
                 .id_salt("globe_minimap_scroll")
@@ -5995,13 +6002,13 @@ mod tests {
             for &(name, rect) in &rects {
                 if name == "cities_card_float" {
                     assert!(
-                        rect.right() < w * 0.5,
-                        "[{w}x{h}] HUD window {name} should open on the left half: {rect:?}"
+                        rect.right() < w * 0.5 && (rect.left() - 8.0).abs() <= 4.0,
+                        "[{w}x{h}] HUD window {name} should align 8px from left edge: {rect:?}"
                     );
                 } else {
                     assert!(
-                        rect.left() > w * 0.5,
-                        "[{w}x{h}] HUD window {name} should open on the right half: {rect:?}"
+                        rect.left() > w * 0.5 && (rect.right() - (w - 8.0)).abs() <= 6.0,
+                        "[{w}x{h}] HUD window {name} should align ~8px from right edge: {rect:?}"
                     );
                 }
             }
