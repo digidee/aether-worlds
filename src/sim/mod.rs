@@ -40,6 +40,29 @@ pub const DISCOVERED_KNOWN_THRESHOLD: u8 = 128;
 /// Maximum number of local planetary Orbital Recon Satellites per planet.
 pub const MAX_RECON_SATELLITES: u8 = 3;
 
+/// M57 empire achievement definition; `bit` indexes the persistent mask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AchievementDef {
+    pub bit: u32,
+    pub name: &'static str,
+    pub desc: &'static str,
+}
+
+pub const ACHIEVEMENTS: [AchievementDef; 12] = [
+    AchievementDef { bit: 0, name: "First Spark", desc: "Operate both a Sawmill and a Stonecutter" },
+    AchievementDef { bit: 1, name: "Industrial Dawn", desc: "Forge an IronPick and operate a Smelter" },
+    AchievementDef { bit: 2, name: "Aether Awakened", desc: "Refine your first AetherCell" },
+    AchievementDef { bit: 3, name: "Grand Explorer", desc: "Chart 50% of a planet's surface" },
+    AchievementDef { bit: 4, name: "Cartographer Prime", desc: "Chart 95% of a planet's surface" },
+    AchievementDef { bit: 5, name: "Relic Hunter", desc: "Discover all 6 Ancient Landmarks on one world" },
+    AchievementDef { bit: 6, name: "Metropolis Architect", desc: "Grow a city to 12 or more local buildings" },
+    AchievementDef { bit: 7, name: "Apex Lineage", desc: "Evolve a Gen 5+ bot with 1.20+ speed or mining" },
+    AchievementDef { bit: 8, name: "Drone Fleet", desc: "Operate 2 or more Hover Engineer Drones" },
+    AchievementDef { bit: 9, name: "Starfarer", desc: "Launch a Colony Starship into the star system" },
+    AchievementDef { bit: 10, name: "Dyson Builder", desc: "Construct 6 or more Dyson Swarm collectors" },
+    AchievementDef { bit: 11, name: "Galactic Pioneer", desc: "Build the Aether Warp Gate or reach Sector #2" },
+];
+
 /// Hall of Fame size: the colony remembers its 8 fittest genomes ever lived.
 pub const GENE_POOL_MAX: usize = 8;
 
@@ -800,6 +823,8 @@ pub struct Colony {
     pub meteor_impacts_total: u32,
     /// M37 transient planetary discovery messages consumed by the HUD.
     pub discovery_toasts: Vec<String>,
+    /// M57 persistent empire achievement bitmask.
+    pub achievements_mask: u32,
 }
 
 #[allow(dead_code)]
@@ -1016,7 +1041,7 @@ impl Colony {
         }
     }
 
-    pub fn sync_dynasty_from(&mut self, other: &Colony) {
+    pub fn sync_empire_from(&mut self, other: &Colony) {
         self.custom_strain_names = other.custom_strain_names.clone();
         self.conquered_biomes = other.conquered_biomes.clone();
         self.planet_history = other.planet_history.clone();
@@ -1026,6 +1051,11 @@ impl Colony {
         self.sector_index = other.sector_index;
         self.warp_gate_built = other.warp_gate_built;
         self.planet_index = other.planet_index;
+        self.achievements_mask |= other.achievements_mask;
+    }
+
+    pub fn sync_dynasty_from(&mut self, other: &Colony) {
+        self.sync_empire_from(other);
     }
 
     /// Apply colony-wide relics to a newly spawned bot. Each bot is adjusted
@@ -1147,6 +1177,7 @@ impl Colony {
             active_dilemma: None,
             meteor_impacts_total: 0,
             discovery_toasts: Vec::new(),
+            achievements_mask: 0,
         };
         // Starter crew: 3 harvesters (2 Miner + 1 Hauler) + 1 Researcher,
         // each with slightly DIFFERENT starter genes so natural selection has
@@ -1913,6 +1944,7 @@ impl Colony {
         col.warp_gate_built = self.warp_gate_built;
         col.selection_pressure = self.selection_pressure;
         col.custom_strain_names = self.custom_strain_names.clone();
+        col.achievements_mask = self.achievements_mask;
         let has_cryo_cells = col.has_relic(PlanetTheme::FrozenAlpine);
         for bot in &mut col.bots {
             Self::apply_spawned_bot_relics(bot, has_cryo_cells);
@@ -2797,6 +2829,61 @@ impl Colony {
         }
     }
 
+    /// M57: evaluate empire achievements and emit each unlock exactly once.
+    pub fn check_achievements(&mut self) -> u32 {
+        let has_building = |kind: Building| self.buildings.iter().any(|b| b.kind == kind);
+        let metropolis = self.city_hubs().into_iter().any(|hub| {
+            self.buildings
+                .iter()
+                .filter(|b| pathfinding::heuristic(b.tile, hub) <= 14)
+                .count()
+                >= 12
+        }) || self
+            .buildings
+            .iter()
+            .filter(|b| pathfinding::heuristic(b.tile, self.core_tile) <= 14)
+            .count()
+            >= 18;
+        let conditions = [
+            (has_building(Building::Sawmill) || self.sawmill_runs > 0)
+                && (has_building(Building::Stonecutter) || self.stonecutter_runs > 0),
+            self.tools.crafted >= crate::voxel::block::TIER_IRON
+                && (has_building(Building::Smelter) || self.smelter_runs > 0),
+            self.refinery_runs > 0 || self.stockpile.get(Resource::AetherCell) > 0,
+            self.discovered_pct() >= 50.0,
+            self.discovered_pct() >= 95.0,
+            self.discovered_landmarks_mask & 0b0011_1111 == 0b0011_1111,
+            metropolis,
+            self.bots.iter().any(|bot| {
+                bot.generation >= 5
+                    && (bot.genome.speed >= 1.20 || bot.genome.mining_power >= 1.20)
+            }),
+            self.hover_drones.len() >= 2,
+            self.starship_launched,
+            self.dyson_nodes >= 6,
+            self.warp_gate_built || self.sector_index >= 2,
+        ];
+        let mut unlocked = 0;
+        for (def, condition) in ACHIEVEMENTS.iter().zip(conditions) {
+            let bit = 1u32 << def.bit;
+            if !condition || self.achievements_mask & bit != 0 {
+                continue;
+            }
+            self.achievements_mask |= bit;
+            self.discovery_toasts.push(format!(
+                "ACHIEVEMENT UNLOCKED: {} -- {}",
+                def.name, def.desc
+            ));
+            self.spawn_celebration(self.core_tile, [1.0, 0.86, 0.25]);
+            unlocked += 1;
+        }
+        unlocked
+    }
+
+    pub fn unlocked_achievement_count(&self) -> u32 {
+        (self.achievements_mask & ((1u32 << ACHIEVEMENTS.len()) - 1)).count_ones()
+    }
+
     pub fn tick(&mut self) {
         for celebration in &mut self.celebrations {
             celebration.age += 0.06;
@@ -2899,6 +2986,9 @@ impl Colony {
         }
         self.sim_seconds += Self::GAME_SECONDS_PER_TICK;
         quests::advance(self);
+        if self.tick_count.is_multiple_of(16) {
+            self.check_achievements();
+        }
     }
 
     /// Deterministically choose an open, discovered tile on the hub's
@@ -3827,6 +3917,42 @@ mod tests {
         colony.discovered.fill(255);
         colony.stockpile.add(Resource::AetherCell, 12);
         colony
+    }
+
+    #[test]
+    fn achievement_unlocks_are_idempotent_and_persist_through_empire_sync() {
+        let mut colony = Colony::new(57);
+        colony.buildings.extend([
+            Placed {
+                kind: Building::Sawmill,
+                tile: step_tile(colony.core_tile, 3, 0),
+            },
+            Placed {
+                kind: Building::Stonecutter,
+                tile: step_tile(colony.core_tile, 4, 0),
+            },
+        ]);
+        assert_eq!(colony.check_achievements(), 1);
+        assert_eq!(colony.unlocked_achievement_count(), 1);
+        assert_eq!(colony.discovery_toasts.len(), 1);
+        assert_eq!(colony.check_achievements(), 0);
+        assert_eq!(colony.discovery_toasts.len(), 1);
+        assert!(ACHIEVEMENTS
+            .iter()
+            .all(|def| def.name.is_ascii() && def.desc.is_ascii()));
+
+        let scratch = std::env::var_os("TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = scratch.join(format!("aether_m57_achievement_{}.json", std::process::id()));
+        crate::sim::save::save_colony(&colony, &path).expect("save achievement");
+        let mut loaded = crate::sim::save::load_colony(&path).expect("load achievement");
+        let _ = std::fs::remove_file(path);
+        assert_eq!(loaded.achievements_mask, colony.achievements_mask);
+        loaded.sync_empire_from(&Colony::new(58));
+        assert_eq!(loaded.achievements_mask, colony.achievements_mask);
+        let deployed = loaded.deploy_to_new_planet(59, PlanetTheme::VolcanicIron);
+        assert_eq!(deployed.achievements_mask, colony.achievements_mask);
     }
 
     #[test]

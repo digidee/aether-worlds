@@ -320,6 +320,45 @@ pub(super) fn overview_dynasty_tab(
         ui.add_space(6.0);
     }
     ui.group(|ui| {
+        use crate::sim::ACHIEVEMENTS;
+
+        let unlocked = colony.unlocked_achievement_count();
+        ui.label(
+            RichText::new(format!("EMPIRE ACHIEVEMENTS ({unlocked}/12)"))
+                .strong()
+                .color(Color32::from_rgb(255, 215, 90)),
+        );
+        ui.add(
+            egui::ProgressBar::new(unlocked as f32 / ACHIEVEMENTS.len() as f32)
+                .fill(Color32::from_rgb(255, 215, 90))
+                .text(format!("{unlocked}/12")),
+        );
+        ui.columns(2, |columns| {
+            for (index, def) in ACHIEVEMENTS.iter().enumerate() {
+                let unlocked = colony.achievements_mask & (1u32 << def.bit) != 0;
+                columns[index % 2].label(
+                    RichText::new(format!("[{}] {}", if unlocked { "X" } else { " " }, def.name))
+                        .color(if unlocked {
+                            Color32::from_rgb(255, 215, 90)
+                        } else {
+                            Color32::from_rgb(135, 148, 165)
+                        }),
+                );
+                columns[index % 2].label(
+                    RichText::new(def.desc)
+                        .color(if unlocked {
+                            Color32::from_rgb(205, 215, 230)
+                        } else {
+                            Color32::from_rgb(95, 105, 120)
+                        })
+                        .size(10.0),
+                );
+            }
+        });
+    });
+
+    ui.add_space(8.0);
+    ui.group(|ui| {
         ui.label(RichText::new("Dynasty Relics").strong().color(OV_AMBER));
         ui.add_space(4.0);
         for theme in PlanetTheme::ALL {

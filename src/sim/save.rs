@@ -181,6 +181,8 @@ pub struct ColonySnapshot {
     pub sector_index: u32,
     #[serde(default)]
     pub warp_gate_built: bool,
+    #[serde(default)]
+    pub achievements_mask: u32,
 }
 
 /// M22: legacy snapshots (pre-expedition) boot at Planet #1.
@@ -257,6 +259,7 @@ impl ColonySnapshot {
             exotics: colony.exotics,
             sector_index: colony.sector_index,
             warp_gate_built: colony.warp_gate_built,
+            achievements_mask: colony.achievements_mask,
         }
     }
 }
@@ -427,6 +430,7 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         exotics: snap.exotics,
         sector_index: snap.sector_index,
         warp_gate_built: snap.warp_gate_built,
+        achievements_mask: snap.achievements_mask,
         god_power_ready_tick: [0; 5],
         god_vfx: Vec::new(),
         // M30 orbital deliveries are transient and never serialized.
@@ -498,6 +502,7 @@ mod tests {
     #[test]
     fn save_and_load_colony_roundtrip_preserves_full_state() {
         let mut c = Colony::new(42);
+        c.achievements_mask = 0b101;
         // Exercise the sim so evolution history + counters are non-trivial.
         for _ in 0..200 {
             c.tick();
@@ -549,6 +554,7 @@ mod tests {
         assert_eq!(loaded.world.overlay.len(), c.world.overlay.len(), "overlay");
         // Colony scalars.
         assert_eq!(loaded.seed, c.seed);
+        assert_eq!(loaded.achievements_mask, c.achievements_mask);
         assert_eq!(loaded.tick_count, c.tick_count, "tick_count");
         assert_eq!(loaded.sim_seconds, c.sim_seconds);
         assert_eq!(loaded.sculpt_epoch, c.sculpt_epoch);
@@ -661,12 +667,16 @@ mod tests {
         json.as_object_mut()
             .expect("snapshot object")
             .remove("last_stone_mine_tick");
+        json.as_object_mut()
+            .expect("snapshot object")
+            .remove("achievements_mask");
         let path = temp_path("legacy_stone_mine_tick");
         std::fs::write(&path, serde_json::to_vec(&json).expect("legacy JSON"))
             .expect("write legacy snapshot");
         let loaded = load_colony(&path).expect("load legacy snapshot");
         let _ = std::fs::remove_file(&path);
         assert_eq!(loaded.last_stone_mine_tick, 0);
+        assert_eq!(loaded.achievements_mask, 0);
     }
 
     #[test]

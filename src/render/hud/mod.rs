@@ -5545,4 +5545,36 @@ mod tests {
         assert!(populated.contains("min 100  max 240"));
         assert!(populated.is_ascii());
     }
+
+    #[test]
+    fn dynasty_tab_renders_empire_achievements_trophy_hall_ascii() {
+        let ctx = egui::Context::default();
+        let mut colony = Colony::new(57);
+        colony.achievements_mask = 0b101;
+        let mut st = HudState::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let mut first = ctx.run_ui(input(), |ui| {
+            overview::overview_dynasty_tab(ui, &colony, &mut st, None);
+        });
+        first.textures_delta.clear();
+        let out = ctx.run_ui(input(), |ui| {
+            overview::overview_dynasty_tab(ui, &colony, &mut st, None);
+        });
+        let mut text = Vec::new();
+        for shape in &out.shapes {
+            collect_inspector_text(&shape.shape, &mut text);
+        }
+        let rendered = text.join("\n");
+        assert!(rendered.contains("EMPIRE ACHIEVEMENTS (2/12)"));
+        assert!(rendered.contains("[X] First Spark"));
+        assert!(rendered.contains("[ ] Industrial Dawn"));
+        assert!(rendered.contains("[X] Aether Awakened"));
+        assert!(rendered.is_ascii());
+    }
 }
