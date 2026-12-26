@@ -18,6 +18,8 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
+use rustc_hash::{FxHashMap, FxHashSet};
+
 use crate::voxel::block::Block;
 use crate::voxel::{Face, SEA_LEVEL, TileCoord, World, FACE_N, step_tile};
 
@@ -233,9 +235,9 @@ fn find_path_affine(
     }
     let w = h_weight(&pf, road_affinity);
     let mut open: BinaryHeap<Reverse<(usize, TileCoord)>> = BinaryHeap::new();
-    let mut gscore: HashMap<TileCoord, usize> = HashMap::new();
-    let mut came_from: HashMap<TileCoord, TileCoord> = HashMap::new();
-    let mut closed: HashSet<TileCoord> = HashSet::new();
+    let mut gscore: FxHashMap<TileCoord, usize> = FxHashMap::default();
+    let mut came_from: FxHashMap<TileCoord, TileCoord> = FxHashMap::default();
+    let mut closed: FxHashSet<TileCoord> = FxHashSet::default();
     gscore.insert(start, 0);
     open.push(Reverse((heuristic(start, goal) * w, start)));
 
@@ -346,9 +348,9 @@ impl Navigation for NavLayers<'_> {
 /// ramp, or tunnel key is copied into the planning snapshot.
 #[derive(Clone, Debug, Default)]
 pub struct KnowledgeNav {
-    road_decks: HashMap<TileCoord, u8>,
-    ramps: HashSet<TileCoord>,
-    tunnels: HashMap<TileCoord, u8>,
+    road_decks: FxHashMap<TileCoord, u8>,
+    ramps: FxHashSet<TileCoord>,
+    tunnels: FxHashMap<TileCoord, u8>,
 }
 
 impl KnowledgeNav {
@@ -566,9 +568,9 @@ fn astar_nav_once<S: Surface + ?Sized, N: Navigation + ?Sized>(
     reach: bool,
 ) -> Option<Vec<TileCoord>> {
     let mut open: BinaryHeap<Reverse<(usize, TileCoord)>> = BinaryHeap::new();
-    let mut gscore: HashMap<TileCoord, usize> = HashMap::new();
-    let mut came_from: HashMap<TileCoord, TileCoord> = HashMap::new();
-    let mut closed: HashSet<TileCoord> = HashSet::new();
+    let mut gscore: FxHashMap<TileCoord, usize> = FxHashMap::default();
+    let mut came_from: FxHashMap<TileCoord, TileCoord> = FxHashMap::default();
+    let mut closed: FxHashSet<TileCoord> = FxHashSet::default();
     gscore.insert(start, 0);
     open.push(Reverse((heuristic(start, goal) * w, start)));
     let mut reached: Option<TileCoord> = None;

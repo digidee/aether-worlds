@@ -123,8 +123,6 @@ pub struct Renderer {
     uniform_buf: wgpu::Buffer,
     shadow_view: wgpu::TextureView,
     fog_tex: wgpu::Texture,
-    fog_view: wgpu::TextureView,
-    fog_sampler: wgpu::Sampler,
     fog_uploaded: bool,
     fog_last_enabled: Option<bool>,
     last_height_epoch: u64,
@@ -132,9 +130,15 @@ pub struct Renderer {
     entity_vbuf: wgpu::Buffer,
     entity_ibuf: wgpu::Buffer,
     inst_buf: wgpu::Buffer,
+    inst_bg: wgpu::BindGroup,
+    models_bg: Option<wgpu::BindGroup>,
     entity_count: usize,
     model_lib: Option<models::ModelLibrary>,
     model_batches: Vec<(models::ModelId, std::ops::Range<u32>)>,
+    // Reusable per-frame scratch storage.
+    unified_bodies: Vec<pipelines::GalaxyBody>,
+    unified_orbit_vertices: Vec<galaxy::OrbitVertex>,
+    packed: Vec<EInst>,
     // UV sphere mesh (shared by the halo shell + cloud shell).
     globe_vbuf: wgpu::Buffer,
     globe_ibuf: wgpu::Buffer,
@@ -253,6 +257,53 @@ impl Renderer {
         let model_lib = models::ModelLibrary::load(&device);
         world.skip_wood_nodes = model_lib.is_some();
 
+        let inst_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("inst-bg-frame"),
+            layout: &pipes.inst_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: inst_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&fog_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&fog_sampler),
+                },
+            ],
+        });
+        let models_bg = model_lib.as_ref().map(|lib| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("models-bg-frame"),
+                layout: &pipes.inst_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: lib.inst_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&fog_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&fog_sampler),
+                    },
+                ],
+            })
+        });
+
         // UV sphere mesh (static; used for the halo + cloud shells).
         let (gv, gi) = uv_sphere_mesh();
         let globe_vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -286,8 +337,6 @@ impl Renderer {
             uniform_buf,
             shadow_view,
             fog_tex,
-            fog_view,
-            fog_sampler,
             fog_uploaded: false,
             fog_last_enabled: None,
             last_height_epoch: 0,
@@ -295,9 +344,14 @@ impl Renderer {
             entity_vbuf,
             entity_ibuf,
             inst_buf,
+            inst_bg,
+            models_bg,
             entity_count: 0,
             model_lib,
             model_batches: Vec::new(),
+            unified_bodies: Vec::new(),
+            unified_orbit_vertices: Vec::new(),
+            packed: Vec::new(),
             globe_vbuf,
             globe_ibuf,
             globe_icount: gi.len() as u32,
@@ -390,7 +444,8 @@ impl Renderer {
         let view_proj = cam.view_proj(aspect);
         let eye = cam.eye();
 
-        let mut bodies = Vec::with_capacity(system.planets.len() + 1);
+        self.unified_bodies.clear();
+        let bodies = &mut self.unified_bodies;
         bodies.push(pipelines::GalaxyBody {
             center_radius: [0.0, 0.0, 0.0, system.star_radius],
             params: [-1.0, 0.0, 0.0, 0.0],
@@ -447,9 +502,12 @@ impl Renderer {
             }]),
         );
         self.queue
-            .write_buffer(&self.pipes.galaxy_bodies_buf, 0, cast_slice(&bodies));
+            .write_buffer(&self.pipes.galaxy_bodies_buf, 0, cast_slice(bodies));
 
-        let mut orbit_vertices = system.build_orbit_lines(time, cam.selected_planet);
+        self.unified_orbit_vertices.clear();
+        self.unified_orbit_vertices
+            .extend(system.build_orbit_lines(time, cam.selected_planet));
+        let orbit_vertices = &mut self.unified_orbit_vertices;
         orbit_vertices.truncate(32 * 384);
         let preview_dest = if voyage.is_none()
             && (colony.can_launch_starship() || colony.starship_launched)
@@ -478,7 +536,7 @@ impl Renderer {
             });
         }
         self.queue
-            .write_buffer(&self.orbit_vbuf, 0, cast_slice(&orbit_vertices));
+            .write_buffer(&self.orbit_vbuf, 0, cast_slice(orbit_vertices));
 
         let (lights, light_colors) = build_lights(colony);
         self.queue.write_buffer(
@@ -516,12 +574,10 @@ impl Renderer {
         if let Some(lib) = self.model_lib.as_ref()
             && !ship_instances.is_empty()
         {
-            let packed: Vec<EInst> = ship_instances
-                .iter()
-                .map(|(_, instance)| *instance)
-                .collect();
+            self.packed.clear();
+            self.packed.extend(ship_instances.iter().map(|(_, instance)| *instance));
             self.queue
-                .write_buffer(&lib.inst_buf, 0, cast_slice(&packed));
+                .write_buffer(&lib.inst_buf, 0, cast_slice(&self.packed));
         }
 
         let mut encoder = self
@@ -579,30 +635,8 @@ impl Renderer {
             rp.draw_indexed(0..self.globe_icount, 0, 0..bodies.len() as u32);
 
             if !trail_instances.is_empty() {
-                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("galaxy-trail-bg"),
-                    layout: &self.pipes.inst_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.uniform_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: self.inst_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&self.fog_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::Sampler(&self.fog_sampler),
-                        },
-                    ],
-                });
                 rp.set_pipeline(&self.pipes.entity);
-                rp.set_bind_group(0, &bg, &[]);
+                rp.set_bind_group(0, &self.inst_bg, &[]);
                 rp.set_vertex_buffer(0, self.entity_vbuf.slice(..));
                 rp.set_index_buffer(self.entity_ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 rp.draw_indexed(0..CUBE_INDICES, 0, 0..trail_instances.len() as u32);
@@ -610,30 +644,8 @@ impl Renderer {
             if let Some(lib) = self.model_lib.as_ref()
                 && !ship_instances.is_empty()
             {
-                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("galaxy-ship-bg"),
-                    layout: &self.pipes.inst_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.uniform_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: lib.inst_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&self.fog_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::Sampler(&self.fog_sampler),
-                        },
-                    ],
-                });
                 rp.set_pipeline(&self.pipes.entity);
-                rp.set_bind_group(0, &bg, &[]);
+                rp.set_bind_group(0, self.models_bg.as_ref().expect("model bind group"), &[]);
                 rp.set_vertex_buffer(0, lib.vbuf.slice(..));
                 rp.set_index_buffer(lib.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 let slice =
@@ -810,8 +822,10 @@ impl Renderer {
         // (legacy) shader warp fully disabled.
         let curve = [0.0, 0.0, 0.0, 0.0];
 
-        let mut unified_bodies = Vec::new();
-        let mut unified_orbit_vertices = Vec::new();
+        self.unified_bodies.clear();
+        self.unified_orbit_vertices.clear();
+        let unified_bodies = &mut self.unified_bodies;
+        let unified_orbit_vertices = &mut self.unified_orbit_vertices;
         if !transit
             && (cam.dist >= 90.0 || cam.system_offset.length_squared() > 1.0)
             && let Some(system) = unified_system
@@ -888,15 +902,15 @@ impl Renderer {
                 }]),
             );
             self.queue
-                .write_buffer(&self.pipes.galaxy_bodies_buf, 0, cast_slice(&unified_bodies));
+                .write_buffer(&self.pipes.galaxy_bodies_buf, 0, cast_slice(unified_bodies));
 
             if cam.dist >= 160.0 {
-                unified_orbit_vertices = system.build_orbit_lines(time, None);
+                unified_orbit_vertices.extend(system.build_orbit_lines(time, None));
                 unified_orbit_vertices.extend(
                     system.build_trade_and_preview_lines(time, None, colony.dyson_nodes),
                 );
                 let orbit_alpha = camera::smoothstepf(160.0, 300.0, cam.dist);
-                for vertex in &mut unified_orbit_vertices {
+                for vertex in unified_orbit_vertices.iter_mut() {
                     let pos = Vec3::from_array(vertex.pos);
                     vertex.pos = ((pos - anchor) * scale).to_array();
                     vertex.color[3] *= orbit_alpha;
@@ -919,7 +933,7 @@ impl Renderer {
                     });
                 }
                 self.queue
-                    .write_buffer(&self.orbit_vbuf, 0, cast_slice(&unified_orbit_vertices));
+                    .write_buffer(&self.orbit_vbuf, 0, cast_slice(unified_orbit_vertices));
             }
         }
 
@@ -1079,7 +1093,9 @@ impl Renderer {
         {
             model_list.sort_by_key(|(id, _)| *id as usize);
             model_list.truncate(models::MAX_MODEL_INSTANCES);
-            let mut packed: Vec<EInst> = Vec::with_capacity(model_list.len());
+            self.packed.clear();
+            let packed = &mut self.packed;
+            packed.reserve(model_list.len());
             let mut cur_id: Option<models::ModelId> = None;
             let mut start = 0u32;
             for (id, inst) in model_list {
@@ -1106,7 +1122,7 @@ impl Renderer {
             }
             if !packed.is_empty() {
                 self.queue
-                    .write_buffer(&lib.inst_buf, 0, cast_slice(&packed));
+                    .write_buffer(&lib.inst_buf, 0, cast_slice(packed));
             }
         }
         if voyage.is_none() {
@@ -1351,30 +1367,8 @@ impl Renderer {
                 }
                 // Instanced entities (bots + buildings, surface-oriented).
                 if self.entity_count > 0 {
-                    let ibg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("inst-bg-frame"),
-                        layout: &self.pipes.inst_bgl,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: self.uniform_buf.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: self.inst_buf.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::TextureView(&self.fog_view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: wgpu::BindingResource::Sampler(&self.fog_sampler),
-                            },
-                        ],
-                    });
                     rp.set_pipeline(&self.pipes.entity);
-                    rp.set_bind_group(0, &ibg, &[]);
+                    rp.set_bind_group(0, &self.inst_bg, &[]);
                     rp.set_vertex_buffer(0, self.entity_vbuf.slice(..));
                     rp.set_index_buffer(self.entity_ibuf.slice(..), wgpu::IndexFormat::Uint32);
                     rp.draw_indexed(0..CUBE_INDICES, 0, 0..self.entity_count as u32);
@@ -1383,30 +1377,8 @@ impl Renderer {
                 if let Some(lib) = self.model_lib.as_ref()
                     && !self.model_batches.is_empty()
                 {
-                    let mbg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("models-bg-frame"),
-                        layout: &self.pipes.inst_bgl,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: self.uniform_buf.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: lib.inst_buf.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::TextureView(&self.fog_view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: wgpu::BindingResource::Sampler(&self.fog_sampler),
-                            },
-                        ],
-                    });
                     rp.set_pipeline(&self.pipes.entity);
-                    rp.set_bind_group(0, &mbg, &[]);
+                    rp.set_bind_group(0, self.models_bg.as_ref().expect("model bind group"), &[]);
                     rp.set_vertex_buffer(0, lib.vbuf.slice(..));
                     rp.set_index_buffer(lib.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                     for (id, range) in &self.model_batches {

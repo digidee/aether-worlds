@@ -118,7 +118,7 @@ fn cloud_shadow_factor(wpos : vec3<f32>, time : f32, sun_elev : f32) -> f32 {
 
 const HAZE_DAY : vec3<f32> = vec3<f32>(0.30, 0.50, 0.82);
 
-fn shadow_factor(uv : vec2<f32>, depth : f32) -> f32 {
+fn shadow_factor(uv : vec2<f32>, depth : f32, ndl : f32) -> f32 {
     // Outside the shadow frustum => lit (no hard bisecting seam).
     if uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 {
         return 1.0;
@@ -127,14 +127,27 @@ fn shadow_factor(uv : vec2<f32>, depth : f32) -> f32 {
     if depth > 1.0 {
         return 1.0;
     }
-    let tex = vec2<i32>(vec2<f32>(uv * vec2<f32>(2048.0, 2048.0)));
-    let d = textureLoad(shadow_map, tex, 0);
-    // 3x3 PCF with depth bias.
+    let base = vec2<f32>(uv * 2048.0);
+    let angle = hash13(vec3<f32>(floor(base), 0.0)) * 6.283185307179586;
+    let rotation = mat2x2<f32>(cos(angle), -sin(angle), sin(angle), cos(angle));
+    let disk = array<vec2<f32>, 9>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.45, 0.25),
+        vec2<f32>(-1.45, -0.25),
+        vec2<f32>(-0.25, 1.45),
+        vec2<f32>(0.25, -1.45),
+        vec2<f32>(1.05, 1.05),
+        vec2<f32>(-1.05, 1.05),
+        vec2<f32>(1.05, -1.05),
+        vec2<f32>(-1.05, -1.05)
+    );
+    let bias = max(0.0008, 0.0020 * (1.0 - ndl));
     var occ = 0.0;
-    for (var dy = -1; dy <= 1; dy = dy + 1) {
-        for (var dx = -1; dx <= 1; dx = dx + 1) {
-            let dd = textureLoad(shadow_map, tex + vec2<i32>(dx, dy), 0);
-            if depth > dd + 0.0015 { occ = occ + 1.0; }
+    for (var k = 0; k < 9; k = k + 1) {
+        let texel = vec2<i32>(clamp(floor(base + rotation * disk[k]), vec2<f32>(0.0), vec2<f32>(2047.0)));
+        let dd = textureLoad(shadow_map, texel, 0);
+        if depth > dd + bias {
+            occ = occ + 1.0;
         }
     }
     return 1.0 - 0.72 * (occ / 9.0);
@@ -345,7 +358,7 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     var col : vec3<f32> = albedo * (amb + sun_col * ndl * sun_i);
     if g.params.w < 0.5 {
         let uv = vec2<f32>(i.lp.x / i.lp.w * 0.5 + 0.5, 0.5 - i.lp.y / i.lp.w * 0.5);
-        let shadow_map_factor = shadow_factor(uv, i.lp.z / i.lp.w * 0.5 + 0.5);
+        let shadow_map_factor = shadow_factor(uv, i.lp.z / i.lp.w * 0.5 + 0.5, ndl);
         let voxel_ray_shadow = ray_march_voxel_shadow(i.wpos, n, sun);
         let shadow = min(shadow_map_factor, mix(0.32, 1.0, voxel_ray_shadow));
         col = col * shadow;

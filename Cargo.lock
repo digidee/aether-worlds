@@ -46,6 +46,8 @@ dependencies = [
  "noise",
  "pollster",
  "rand 0.10.5",
+ "rayon",
+ "rustc-hash 2.1.5",
  "serde",
  "serde_json",
  "wgpu",

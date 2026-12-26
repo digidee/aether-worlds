@@ -19,6 +19,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
+use rayon::prelude::*;
 
 use super::{
     CHUNK, FACE_N, LAYER_H, MAX_H, PLANET_R, SEA_LEVEL, TileCoord, World, cube_to_sphere, step_tile,
@@ -596,7 +597,7 @@ fn remesh_dirty_impl(
     w: &mut World,
     discovered: Option<&[u8]>,
 ) -> Vec<(super::Face, u32, u32, ChunkMesh, ChunkMesh)> {
-    let mut out = Vec::new();
+    let mut dirty = Vec::new();
     for fi in 0..6 {
         let face = [
             super::Face::PosY,
@@ -608,15 +609,28 @@ fn remesh_dirty_impl(
         ][fi];
         for cx in 0..crate::voxel::FACE_CHUNKS {
             for cy in 0..crate::voxel::FACE_CHUNKS {
-                if !w.is_dirty(face, cx, cy) {
-                    continue;
+                if w.is_dirty(face, cx, cy) {
+                    dirty.push((face, cx, cy));
                 }
-                let opaque = mesh_face_chunk_impl(&*w, discovered, face, cx, cy, MeshMode::Opaque);
-                let water = mesh_face_chunk_impl(&*w, discovered, face, cx, cy, MeshMode::Water);
-                out.push((face, cx, cy, opaque, water));
-                w.clear_dirty(face, cx, cy);
             }
         }
+    }
+    let mesh = |(face, cx, cy)| {
+        (
+            face,
+            cx,
+            cy,
+            mesh_face_chunk_impl(&*w, discovered, face, cx, cy, MeshMode::Opaque),
+            mesh_face_chunk_impl(&*w, discovered, face, cx, cy, MeshMode::Water),
+        )
+    };
+    let out: Vec<_> = if dirty.len() == 1 {
+        dirty.into_iter().map(mesh).collect()
+    } else {
+        dirty.into_par_iter().map(mesh).collect()
+    };
+    for (face, cx, cy, _, _) in &out {
+        w.clear_dirty(*face, *cx, *cy);
     }
     out
 }

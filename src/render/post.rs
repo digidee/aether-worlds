@@ -422,7 +422,12 @@ impl PostFx {
                 },
             ],
         });
-        self.write_params([0.0, 0.0, BLOOM_INTENSITY, EXPOSURE]);
+        self.write_params([
+            1.0 / self.size[0].max(1) as f32,
+            1.0 / self.size[1].max(1) as f32,
+            BLOOM_INTENSITY,
+            EXPOSURE,
+        ]);
         rp.set_pipeline(&self.composite_pipeline);
         rp.set_bind_group(0, &bg, &[]);
         rp.draw(0..3, 0..1);
