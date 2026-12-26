@@ -500,6 +500,34 @@ fn bot_visual_frame(
     offset: Vec3,
     roads: &std::collections::HashSet<TileCoord>,
 ) -> Mat4 {
+    if b.depth >= 1 {
+        let underground_pos = |tile: TileCoord, depth: u8| {
+            if depth >= 1 {
+                crate::voxel::World::underground_pos(tile, depth)
+                    + tile_normal(tile) * 0.45
+                    + offset
+            } else {
+                crate::voxel::surface_pos_for(tile, colony.world.height(tile))
+                    + tile_normal(tile) * 0.45
+                    + offset
+            }
+        };
+        let cur_pos = underground_pos(b.tile, b.depth);
+        let pos = if (b.prev_tile != b.tile || b.prev_depth != b.depth)
+            && b.step_t < 0.999
+        {
+            let t = b.step_t.clamp(0.0, 1.0);
+            let s = t * t * (3.0 - 2.0 * t);
+            underground_pos(b.prev_tile, b.prev_depth).lerp(cur_pos, s)
+        } else {
+            cur_pos
+        };
+        return Mat4::from_translation(pos)
+            * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(
+                Vec3::Y,
+                tile_normal(b.tile),
+            )));
+    }
     if b.prev_tile == b.tile || b.step_t >= 0.999 || !colony.is_tile_discovered(b.prev_tile) {
         return bot_frame(colony, b.tile, 0.45, offset, roads);
     }
@@ -1897,6 +1925,69 @@ fn building_visuals(out: &mut Vec<EInst>, frame: Mat4, kind: Building, time: f32
                 0.12,
             );
         }
+        Building::MineShaft => {
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.10, 0.0],
+                [1.10, 0.20, 1.10],
+                [0.22, 0.24, 0.28],
+                [0.0; 3],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.21, 0.0],
+                [0.62, 0.05, 0.62],
+                [0.06, 0.07, 0.09],
+                [0.0; 3],
+                0.0,
+            );
+            for [x, z] in [
+                [-0.42, -0.42],
+                [-0.42, 0.42],
+                [0.42, -0.42],
+                [0.42, 0.42],
+            ] {
+                push_box_local(
+                    out,
+                    frame,
+                    [x, 0.95, z],
+                    [0.12, 1.70, 0.12],
+                    [0.78, 0.56, 0.18],
+                    [0.0; 3],
+                    0.0,
+                );
+            }
+            push_box_local(
+                out,
+                frame,
+                [0.0, 1.82, 0.0],
+                [1.05, 0.16, 0.42],
+                [0.48, 0.52, 0.58],
+                [0.0; 3],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.95, 0.0],
+                [0.08, 1.65, 0.08],
+                [0.35, 0.38, 0.42],
+                [0.0; 3],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 2.02, 0.0],
+                [0.22, 0.18, 0.22],
+                [1.0, 0.78, 0.22],
+                [1.0, 0.72, 0.18],
+                1.5 * pulse,
+            );
+        }
     }
 }
 
@@ -2318,12 +2409,28 @@ fn carried_look(res: crate::sim::economy::Resource) -> ([f32; 3], [f32; 3], f32,
     }
 }
 
+fn deep_mineral_look(
+    dm: crate::sim::economy::DeepMineral,
+) -> ([f32; 3], [f32; 3], f32, [f32; 3]) {
+    use crate::sim::economy::DeepMineral as D;
+    const BLOCK: [f32; 3] = [0.24, 0.24, 0.24];
+    match dm {
+        D::Coal => ([0.16, 0.16, 0.20], [0.0; 3], 0.0, BLOCK),
+        D::Copper => ([0.88, 0.48, 0.20], [0.95, 0.55, 0.24], 0.25, BLOCK),
+        D::Quartz => ([0.82, 0.92, 1.0], [0.85, 0.95, 1.0], 0.65, BLOCK),
+        D::Titanium => ([0.42, 0.68, 0.86], [0.50, 0.78, 0.95], 0.40, BLOCK),
+        D::Obsidian => ([0.22, 0.16, 0.30], [0.45, 0.25, 0.65], 0.35, BLOCK),
+        D::Uranium => ([0.28, 0.96, 0.44], [0.30, 1.0, 0.45], 1.50, BLOCK),
+    }
+}
+
 /// Equipped pickaxe head color by tool tier (Tier 0 = bare hands).
 fn pick_head(tier: u8) -> Option<[f32; 3]> {
     match tier {
         1 => Some([0.5, 0.35, 0.18]),  // WoodPick
         2 => Some([0.55, 0.55, 0.58]), // StonePick
         3 => Some([0.85, 0.88, 0.92]), // IronPick
+        4 => Some([0.22, 0.96, 1.0]),  // AetherBore
         _ => None,                     // BareHands
     }
 }
@@ -2336,7 +2443,53 @@ fn bot_visual(kind: BotKind) -> ([f32; 3], [f32; 3]) {
         BotKind::Miner => ([1.0, 0.72, 0.12], [1.0, 0.9, 0.3]),
         BotKind::Hauler => ([0.90, 0.28, 0.10], [1.0, 0.6, 0.2]),
         BotKind::Researcher => ([0.20, 0.45, 1.0], [0.6, 0.7, 1.0]),
+        BotKind::DeepMiner => ([0.92, 0.56, 0.14], [1.0, 0.96, 0.72]),
     }
+}
+
+fn push_deep_miner_attachments(out: &mut Vec<EInst>, frame: Mat4, tier: u8, time: f32) {
+    for x in [-0.36, 0.36] {
+        push_box_local(
+            out,
+            frame,
+            [x, 0.28, 0.0],
+            [0.16, 0.28, 0.44],
+            [0.34, 0.38, 0.44],
+            [0.0; 3],
+            0.0,
+        );
+    }
+
+    let spin = Mat4::from_rotation_z(time * 2.0);
+    let drill_frame = frame * Mat4::from_translation(Vec3::new(0.0, 0.24, 0.34)) * spin;
+    push_box_local(
+        out,
+        drill_frame,
+        [0.0; 3],
+        [0.24, 0.24, 0.22],
+        [0.48, 0.52, 0.58],
+        [0.0; 3],
+        0.0,
+    );
+    let tip_frame = frame * Mat4::from_translation(Vec3::new(0.0, 0.24, 0.52)) * spin;
+    push_box_local(
+        out,
+        tip_frame,
+        [0.0; 3],
+        [0.13, 0.13, 0.24],
+        pick_head(tier).unwrap_or([0.75, 0.78, 0.82]),
+        [0.0; 3],
+        0.0,
+    );
+    push_box_local(
+        out,
+        frame,
+        [0.0, 0.62, 0.24],
+        [0.16, 0.10, 0.12],
+        [1.0, 0.97, 0.86],
+        [1.0, 0.94, 0.74],
+        2.0,
+    );
 }
 
 /// M42 fiery meteor core, four plasma tail segments, and impact shock ring.
@@ -2948,6 +3101,9 @@ pub fn build_entity_instances(colony: &Colony, offset: Vec3) -> Vec<EInst> {
                     0.7,
                 );
             }
+            BotKind::DeepMiner => {
+                push_deep_miner_attachments(&mut insts, frame, b.tier, time);
+            }
         }
         // Carried resource blocks overhead (ANY bot with loot in hand),
         // color-coded by resource (M19 Pass B palette; AetherCrystal glows
@@ -2956,6 +3112,26 @@ pub fn build_entity_instances(colony: &Colony, offset: Vec3) -> Vec<EInst> {
         // multi-unit hauls (amt >= 2) render slightly scaled UP.
         if let Some((res, amt)) = b.carrying {
             let (col, em, ems, base_scale) = carried_look(res);
+            let grow = if amt >= 2 { 1.15 } else { 1.0 };
+            let scale = [
+                base_scale[0] * grow,
+                base_scale[1] * grow,
+                base_scale[2] * grow,
+            ];
+            for i in 0..amt.max(1) {
+                push_box_local(
+                    &mut insts,
+                    frame,
+                    [0.0, 0.78 + i as f32 * 0.32, 0.0],
+                    scale,
+                    col,
+                    em,
+                    ems,
+                );
+            }
+        }
+        if b.carrying.is_none() && let Some((dm, amt)) = b.carrying_deep {
+            let (col, em, ems, base_scale) = deep_mineral_look(dm);
             let grow = if amt >= 2 { 1.15 } else { 1.0 };
             let scale = [
                 base_scale[0] * grow,
@@ -3153,7 +3329,15 @@ pub fn build_scene_instances(
             continue;
         }
         let frame = tile_frame(colony, p.tile, 0.0, offset);
-        if p.kind == Building::Launchpad {
+        if p.kind == Building::MineShaft {
+            building_visuals(
+                &mut insts,
+                frame,
+                p.kind,
+                time,
+                building_phase(p.tile),
+            );
+        } else if p.kind == Building::Launchpad {
             let pad_mat = frame * Mat4::from_scale(Vec3::splat(1.90));
             push_model(&mut models, ModelId::Launchpad, pad_mat, [1.0; 3], [0.0; 3]);
             let lift = rocket_lift(colony.launch_anim);
@@ -3342,6 +3526,9 @@ pub fn build_scene_instances(
             }
         }
         push_evolved_bot_visuals(&mut insts, b, frame);
+        if b.kind == BotKind::DeepMiner {
+            push_deep_miner_attachments(&mut insts, frame, b.tier, time);
+        }
 
         if b.mining_accum > 0.01
             && let Some(target) = b.target
@@ -3381,6 +3568,26 @@ pub fn build_scene_instances(
         // Carried resource blocks stacked overhead.
         if let Some((res, amt)) = b.carrying {
             let (col, em_c, ems, base_scale) = carried_look(res);
+            let grow = if amt >= 2 { 1.15 } else { 1.0 };
+            let scale = [
+                base_scale[0] * grow,
+                base_scale[1] * grow,
+                base_scale[2] * grow,
+            ];
+            for i in 0..amt.max(1) {
+                push_box_local(
+                    &mut insts,
+                    frame,
+                    [0.0, 0.62 + i as f32 * 0.30, 0.0],
+                    scale,
+                    col,
+                    em_c,
+                    ems,
+                );
+            }
+        }
+        if b.carrying.is_none() && let Some((dm, amt)) = b.carrying_deep {
+            let (col, em_c, ems, base_scale) = deep_mineral_look(dm);
             let grow = if amt >= 2 { 1.15 } else { 1.0 };
             let scale = [
                 base_scale[0] * grow,
@@ -5001,7 +5208,7 @@ mod tests {
     #[test]
     fn bots_have_visor_pack_and_tool() {
         let mut c = Colony::new(7);
-        for (i, kind) in [BotKind::Miner, BotKind::Hauler, BotKind::Researcher]
+        for (i, kind) in [BotKind::Miner, BotKind::Hauler, BotKind::Researcher, BotKind::DeepMiner]
             .iter()
             .enumerate()
         {

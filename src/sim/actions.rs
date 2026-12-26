@@ -235,6 +235,11 @@ pub fn recruit_cost(kind: BotKind) -> Vec<(Resource, u32)> {
         BotKind::Researcher => {
             vec![(Resource::Planks, 4), (Resource::StoneBrick, 4)]
         }
+        BotKind::DeepMiner => vec![
+            (Resource::Planks, 4),
+            (Resource::StoneBrick, 4),
+            (Resource::IronIngot, 2),
+        ],
     }
 }
 

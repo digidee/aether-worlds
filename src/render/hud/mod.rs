@@ -1860,6 +1860,7 @@ pub fn draw(
                     BotKind::Miner => "Chops Wood, mines Stone/Ore/Crystal",
                     BotKind::Hauler => "Hauls deposits to storage + refiners",
                     BotKind::Researcher => "Patrols + generates Science",
+                    BotKind::DeepMiner => "Rides MineShafts, mines deep strata & tunnels",
                 };
                 let mut tip = format!(
                     "{} | Cost: {}\nRole: {role}",
@@ -4096,6 +4097,7 @@ fn bot_roster_card(
                                 BotKind::Miner => 'M',
                                 BotKind::Hauler => 'H',
                                 BotKind::Researcher => 'R',
+                                BotKind::DeepMiner => 'D',
                             };
                             let rgb = crate::sim::bot::BotGenome::strain_rgb(g.strain_hue);
                             let swatch = Color32::from_rgb(

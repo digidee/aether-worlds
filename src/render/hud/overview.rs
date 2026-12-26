@@ -969,6 +969,7 @@ pub(super) fn overview_bots_evo_tab(ui: &mut egui::Ui, colony: &Colony, st: &mut
             BotKind::Miner => "Chops Wood, mines Stone/Ore/Crystal",
             BotKind::Hauler => "Hauls deposits to storage + refiners",
             BotKind::Researcher => "Patrols + generates Science",
+            BotKind::DeepMiner => "Rides MineShafts, mines deep strata & tunnels",
         };
         ui.group(|ui| {
             ui.horizontal(|ui| {

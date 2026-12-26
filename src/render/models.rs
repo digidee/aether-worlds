@@ -147,7 +147,7 @@ impl ModelId {
             Building::ResearchLab => Some(ModelId::ResearchLab),
             Building::ChargingStation => Some(ModelId::ChargingStation),
             Building::Launchpad => Some(ModelId::Launchpad),
-            Building::Road | Building::Ramp => None,
+            Building::Road | Building::Ramp | Building::MineShaft => None,
         }
     }
 
@@ -165,6 +165,7 @@ impl ModelId {
         use crate::sim::bot::BotKind;
         match kind {
             BotKind::Miner => ModelId::BotMiner,
+            BotKind::DeepMiner => ModelId::BotMiner,
             BotKind::Hauler => ModelId::BotHauler,
             BotKind::Researcher => ModelId::BotResearcher,
         }

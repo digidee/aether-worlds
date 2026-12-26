@@ -25,6 +25,7 @@ pub fn structure_weight(b: Building) -> u64 {
         Building::ColonyCore => 100,
         Building::CityHub => 160,
         Building::Launchpad => 300,
+        Building::MineShaft => 90,
     }
 }
 

@@ -142,6 +142,8 @@ pub struct ColonySnapshot {
     pub road_decks: Vec<(TileCoord, u8)>,
     pub tunnels: Vec<(TileCoord, u8)>,
     pub blueprints: Vec<Blueprint>,
+    #[serde(default)]
+    pub dig_orders: Vec<crate::sim::buildings::DigOrder>,
     // ---- M19 planetary eras + god-game controls ----
     pub era: WorldEra,
     pub era_ticks: u64,
@@ -253,6 +255,7 @@ impl ColonySnapshot {
                 .collect(),
             tunnels: colony.tunnels.iter().map(|(&t, &h)| (t, h)).collect(),
             blueprints: colony.blueprints.clone(),
+            dig_orders: colony.dig_orders.clone(),
             era: colony.era,
             era_ticks: colony.era_ticks,
             rally_tile: colony.rally_tile,
@@ -419,6 +422,7 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         road_decks: snap.road_decks.into_iter().collect(),
         tunnels: snap.tunnels.into_iter().collect(),
         blueprints: snap.blueprints,
+        dig_orders: snap.dig_orders,
         filled_tiles: std::collections::HashSet::new(),
         era: snap.era,
         era_ticks: snap.era_ticks,
@@ -489,6 +493,7 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
     // their saved tile so nothing slides across the planet on load.
     for b in &mut col.bots {
         b.prev_tile = b.tile;
+        b.prev_depth = b.depth;
         b.step_t = 1.0;
     }
     Ok(col)
@@ -896,5 +901,90 @@ mod tests {
         let legacy = load_colony(&legacy_path).expect("load legacy snapshot");
         let _ = std::fs::remove_file(legacy_path);
         assert_eq!(legacy.dyson_nodes, 0);
+    }
+
+    #[test]
+    fn phase2_mine_shaft_deep_miner_and_dig_orders_roundtrip() {
+        use crate::sim::bot::BotKind;
+        use crate::sim::economy::DeepMineral;
+
+        let mut c = Colony::new(3301);
+        let shaft = crate::voxel::step_tile(c.core_tile, 2, 0);
+        c.buildings.push(Placed {
+            kind: Building::MineShaft,
+            tile: shaft,
+        });
+        let bot = &mut c.bots[0];
+        bot.kind = BotKind::DeepMiner;
+        bot.depth = 3;
+        bot.carrying_deep = Some((DeepMineral::Titanium, 2));
+        bot.path_3d = vec![(shaft, 2), (shaft, 3)];
+        bot.target = Some(shaft);
+        bot.target_depth = Some(3);
+        c.dig_orders = vec![
+            crate::sim::buildings::DigOrder { tile: shaft, depth: 3 },
+            crate::sim::buildings::DigOrder {
+                tile: crate::voxel::step_tile(shaft, 1, 0),
+                depth: 6,
+            },
+        ];
+
+        let path = temp_path("phase2_deep_miner");
+        save_colony(&c, &path).expect("save phase2 state");
+        let loaded = load_colony(&path).expect("load phase2 state");
+        let _ = std::fs::remove_file(path);
+
+        assert!(loaded.buildings.iter().any(|b| {
+            b.kind == Building::MineShaft && b.tile == shaft
+        }));
+        let loaded_bot = &loaded.bots[0];
+        assert_eq!(loaded_bot.kind, BotKind::DeepMiner);
+        assert_eq!(loaded_bot.depth, 3);
+        assert_eq!(loaded_bot.prev_depth, 3);
+        assert_eq!(
+            loaded_bot.carrying_deep,
+            Some((DeepMineral::Titanium, 2))
+        );
+        assert_eq!(loaded_bot.path_3d, vec![(shaft, 2), (shaft, 3)]);
+        assert_eq!(loaded_bot.target_depth, Some(3));
+        assert_eq!(loaded.dig_orders, c.dig_orders);
+    }
+
+    #[test]
+    fn legacy_save_without_bot_depth_or_dig_orders_loads_cleanly() {
+        let mut c = Colony::new(3302);
+        let bot = &mut c.bots[0];
+        bot.depth = 4;
+        bot.path_3d = vec![(c.core_tile, 2)];
+        bot.target_depth = Some(4);
+        bot.carrying_deep = Some((crate::sim::economy::DeepMineral::Uranium, 1));
+        c.dig_orders.push(crate::sim::buildings::DigOrder {
+            tile: c.core_tile,
+            depth: 4,
+        });
+        let mut json = serde_json::to_value(ColonySnapshot::capture(&c)).expect("snapshot JSON");
+        json.as_object_mut()
+            .expect("snapshot object")
+            .remove("dig_orders");
+        for bot in json["bots"].as_array_mut().expect("bot array") {
+            let object = bot.as_object_mut().expect("bot object");
+            for field in ["depth", "path_3d", "target_depth", "carrying_deep"] {
+                object.remove(field);
+            }
+        }
+
+        let path = temp_path("legacy_phase2_bot_fields");
+        std::fs::write(&path, serde_json::to_vec(&json).expect("legacy JSON"))
+            .expect("write legacy snapshot");
+        let loaded = load_colony(&path).expect("load legacy snapshot");
+        let _ = std::fs::remove_file(path);
+
+        assert!(loaded.dig_orders.is_empty());
+        for bot in loaded.bots {
+            assert_eq!(bot.depth, 0);
+            assert!(bot.path_3d.is_empty());
+            assert_eq!(bot.target_depth, None);
+            assert_eq!(bot.carrying_deep, None);
+        }
     }
 }

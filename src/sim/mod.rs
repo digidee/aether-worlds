@@ -730,6 +730,7 @@ pub struct Colony {
     pub tunnels: std::collections::HashMap<TileCoord, u8>,
     /// Queued physical blueprints awaiting bot construction (M17 2A).
     pub blueprints: Vec<Blueprint>,
+    pub dig_orders: Vec<buildings::DigOrder>,
     pub filled_tiles: std::collections::HashSet<TileCoord>,
     // ---- M19 living planetary eras + god-game controls ----
     /// Live planetary era (rotates deterministically every
@@ -1172,6 +1173,7 @@ impl Colony {
             road_decks: std::collections::HashMap::new(),
             tunnels: std::collections::HashMap::new(),
             blueprints: Vec::new(),
+            dig_orders: Vec::new(),
             filled_tiles: std::collections::HashSet::new(),
             era: WorldEra::default(),
             era_ticks: 0,
@@ -1753,24 +1755,121 @@ impl Colony {
         self.tech.researched.contains(&Tech::DeepCoreBoring)
     }
 
-    pub fn mine_underground(
+    pub fn mine_shafts(&self) -> Vec<TileCoord> {
+        self.buildings
+            .iter()
+            .filter(|b| b.kind == Building::MineShaft)
+            .map(|b| b.tile)
+            .collect()
+    }
+
+    pub fn mine_shaft_tiles(&self) -> std::collections::HashSet<TileCoord> {
+        self.buildings
+            .iter()
+            .filter(|b| b.kind == Building::MineShaft)
+            .map(|b| b.tile)
+            .collect()
+    }
+
+    pub fn add_dig_order(&mut self, tile: TileCoord, depth: u8) -> bool {
+        if depth == 0 || depth > crate::voxel::MAX_UNDERGROUND_DEPTH {
+            return false;
+        }
+        if self.world.is_underground_excavated(tile, depth)
+            || self.world.underground_block(tile, depth) == crate::voxel::block::Block::Bedrock
+        {
+            return false;
+        }
+        let order = buildings::DigOrder { tile, depth };
+        if self.dig_orders.contains(&order) {
+            return false;
+        }
+        self.dig_orders.push(order);
+        true
+    }
+
+    pub fn add_dig_zone(&mut self, center: TileCoord, radius: i32, depth: u8) -> usize {
+        let mut added = 0;
+        for du in -radius..=radius {
+            for dv in -radius..=radius {
+                let t = step_tile(step_tile(center, du, 0), 0, dv);
+                added += usize::from(self.add_dig_order(t, depth));
+            }
+        }
+        added
+    }
+
+    pub fn remove_dig_order(&mut self, tile: TileCoord, depth: u8) -> bool {
+        let Some(index) = self
+            .dig_orders
+            .iter()
+            .position(|order| order.tile == tile && order.depth == depth)
+        else {
+            return false;
+        };
+        self.dig_orders.remove(index);
+        true
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn mine_underground_for_haul(
         &mut self,
         tile: TileCoord,
         depth: u8,
-    ) -> Result<crate::voxel::block::Block, crate::voxel::UndergroundMineError> {
-        let block = self
-            .world
-            .excavate_underground(tile, depth, self.tools.effective())?;
-        if let Some(resource) = block.yields() {
+        tool_tier: u8,
+    ) -> Result<
+        (
+            crate::voxel::block::Block,
+            Option<(Resource, u32)>,
+            Option<(economy::DeepMineral, u32)>,
+        ),
+        crate::voxel::UndergroundMineError,
+    > {
+        if depth == 0 || depth > crate::voxel::MAX_UNDERGROUND_DEPTH {
+            return Err(crate::voxel::UndergroundMineError::InvalidDepth);
+        }
+        let block = self.world.underground_block(tile, depth);
+        if block == crate::voxel::block::Block::Air {
+            return Err(crate::voxel::UndergroundMineError::AlreadyExcavated);
+        }
+        let required = block.min_tool_tier_at_depth(depth);
+        if required == crate::voxel::block::TIER_UNMINABLE {
+            return Err(crate::voxel::UndergroundMineError::Unmineable);
+        }
+        if tool_tier < required {
+            return Err(crate::voxel::UndergroundMineError::ToolTierTooLow {
+                required,
+                have: tool_tier,
+            });
+        }
+        self.world.excavate_underground(tile, depth, tool_tier)?;
+        if self.world.underground_excavated_count().is_multiple_of(3) {
+            self.world.set_underground_lantern(tile, depth, true);
+        }
+        let res_yield = block.yields().map(|resource| {
             let amount = if depth == 6 && block == crate::voxel::block::Block::AetherCore {
                 2
             } else {
                 1
             };
+            (resource, amount)
+        });
+        let deep_yield = block.deep_mineral().map(|mineral| (mineral, 1));
+        Ok((block, res_yield, deep_yield))
+    }
+
+    pub fn mine_underground(
+        &mut self,
+        tile: TileCoord,
+        depth: u8,
+    ) -> Result<crate::voxel::block::Block, crate::voxel::UndergroundMineError> {
+        let (block, res_yield, deep_yield) =
+            self.mine_underground_for_haul(tile, depth, self.tools.effective())?;
+        if let Some((resource, amount)) = res_yield {
             self.stockpile.add(resource, amount);
         }
-        if let Some(mineral) = block.deep_mineral() {
-            self.stockpile.add_deep(mineral, 1);
+        if let Some((mineral, amount)) = deep_yield {
+            self.stockpile.add_deep(mineral, amount);
         }
         self.mined_total += 1;
         self.mineral_mined_total += 1;
@@ -3089,7 +3188,10 @@ impl Colony {
             .map(|b| b.tile)
             .collect();
         for (i, bot) in bots.iter_mut().enumerate() {
-            if bot.kind.harvests() {
+            if bot.kind == bot::BotKind::DeepMiner {
+                bot::deep_miner_tick(self, bot, i);
+                crew.update(i, bot);
+            } else if bot.kind.harvests() {
                 // M17: harvesters double as civil engineers — awake, empty-
                 // handed harvesters work the colony's queued blueprints.
                 bot::harvest_tick_with_roads_and_crew(self, bot, i, &stranded, &crew);

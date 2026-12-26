@@ -43,6 +43,8 @@ pub enum Building {
     /// gated on `Tech::OrbitalRocketry`). The 4-stage Colony Starship is
     /// physically assembled on top of it via `BlueprintKind::RocketStage`.
     Launchpad,
+    /// Vertical elevator linking the surface to underground strata.
+    MineShaft,
 }
 
 impl Building {
@@ -67,10 +69,11 @@ impl Building {
             Building::Road => [0.50, 0.52, 0.56],
             Building::Ramp => [0.60, 0.63, 0.68],
             Building::Launchpad => [0.92, 0.36, 0.16],
+            Building::MineShaft => [0.78, 0.56, 0.18],
         }
     }
     #[allow(dead_code)] // spec catalogue surface; exercised by tests.
-    pub const ALL: [Building; 16] = [
+    pub const ALL: [Building; 17] = [
         Building::ColonyCore,
         Building::CityHub,
         Building::WoodStorage,
@@ -87,6 +90,7 @@ impl Building {
         Building::Road,
         Building::Ramp,
         Building::Launchpad,
+        Building::MineShaft,
     ];
 
     #[allow(dead_code)] // spec catalogue surface; exercised by tests.
@@ -108,6 +112,7 @@ impl Building {
             Building::Road => "Road",
             Building::Ramp => "Ramp",
             Building::Launchpad => "Launchpad",
+            Building::MineShaft => "MineShaft",
         }
     }
 
@@ -145,6 +150,11 @@ impl Building {
             Building::Launchpad => vec![
                 (Resource::StoneBrick, 16),
                 (Resource::IronIngot, 8),
+            ],
+            Building::MineShaft => vec![
+                (Resource::Planks, 6),
+                (Resource::StoneBrick, 6),
+                (Resource::IronIngot, 2),
             ],
         }
     }
@@ -193,6 +203,7 @@ impl Building {
             Building::ChargingStation => "Energy",
             Building::Road | Building::Ramp => "Infrastructure",
             Building::Launchpad => "Spaceport",
+            Building::MineShaft => "Mining",
         }
     }
 
@@ -237,6 +248,9 @@ impl Building {
             Building::Launchpad => {
                 "Heavy orbital launchpad & gantry (max 1). Builds the 4-stage Colony Starship."
             }
+            Building::MineShaft => {
+                "Vertical mine elevator linking surface (depth 0) to underground strata (depths 1-6)."
+            }
         }
     }
 
@@ -257,9 +271,16 @@ impl Building {
             Building::ColonyCore => "Pre-built (free)",
             Building::CityHub => "+12 Bot Cap | Local Bot Spawn | Satellite City Anchor",
             Building::Launchpad => "4-Stage Colony Starship Assembly | Age V Space Program",
+            Building::MineShaft => "Vertical transit: depth 0 <-> 1..6 | DeepMiner access",
             _ => "Stores harvested resources",
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+pub struct DigOrder {
+    pub tile: TileCoord,
+    pub depth: u8,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -513,7 +534,18 @@ mod tests {
             Building::Launchpad.description(),
             "Heavy orbital launchpad & gantry (max 1). Builds the 4-stage Colony Starship."
         );
-        assert_eq!(Building::ALL.len(), 16);
+        assert_eq!(Building::ALL.len(), 17);
+        assert_eq!(Building::MineShaft.name(), "MineShaft");
+        assert_eq!(
+            Building::MineShaft.cost(),
+            vec![
+                (Resource::Planks, 6),
+                (Resource::StoneBrick, 6),
+                (Resource::IronIngot, 2)
+            ]
+        );
+        assert_eq!(Building::MineShaft.category(), "Mining");
+        assert_eq!(Building::MineShaft.storage_resource(), None);
     }
 
     /// M21: 4-stage Colony Starship blueprint helpers.

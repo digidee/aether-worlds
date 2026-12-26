@@ -23,7 +23,8 @@ use crate::sim::buildings::{BlueprintKind, Building};
 use crate::sim::economy::Resource;
 use crate::sim::pathfinding::{
     KnowledgeNav, KnowledgeWorld, Navigation, Surface, can_step, find_path_to_reach_nav,
-    greedy_step_toward_nav, is_paved, nav_passable, neighbors_raw, tile_move_speed,
+    find_path_3d, find_path_to_reach_3d, greedy_step_toward_nav, in_reach_3d, is_paved,
+    nav_passable, neighbors_raw, tile_move_speed,
 };
 use crate::sim::tools::ToolInventory;
 use crate::voxel::TileCoord;
@@ -33,6 +34,7 @@ pub enum BotKind {
     Miner,
     Hauler,
     Researcher,
+    DeepMiner,
 }
 
 impl BotKind {
@@ -41,12 +43,13 @@ impl BotKind {
             BotKind::Miner => "Miner",
             BotKind::Hauler => "Hauler",
             BotKind::Researcher => "Researcher",
+            BotKind::DeepMiner => "DeepMiner",
         }
     }
 
     /// Kinds that harvest surface nodes.
     pub fn harvests(self) -> bool {
-        matches!(self, BotKind::Miner | BotKind::Hauler)
+        matches!(self, BotKind::Miner | BotKind::Hauler | BotKind::DeepMiner)
     }
 }
 
@@ -370,6 +373,16 @@ pub struct Bot {
     /// Raw resource in hand (mined, NOT yet stockpiled): deposit at the
     /// matching storage unit. The amount is capped by `genome.carry_cap()`.
     pub carrying: Option<(Resource, u32)>,
+    #[serde(default)]
+    pub depth: u8,
+    #[serde(default)]
+    pub path_3d: Vec<(TileCoord, u8)>,
+    #[serde(default)]
+    pub target_depth: Option<u8>,
+    #[serde(default)]
+    pub carrying_deep: Option<(crate::sim::economy::DeepMineral, u32)>,
+    #[serde(skip, default)]
+    pub prev_depth: u8,
     /// M14: mining progress as a FLOAT accumulator (mining spark FX anchor);
     /// each tick adds `genome.mining_power`, so strong-arming genes mine
     /// faster. Breaks at `ToolInventory::mining_duration`.
@@ -448,6 +461,11 @@ impl Bot {
             path: Vec::new(),
             target: None,
             carrying: None,
+            depth: 0,
+            path_3d: Vec::new(),
+            target_depth: None,
+            carrying_deep: None,
+            prev_depth: 0,
             mining_accum: 0.0,
             mineral_yield_accum: 0,
             move_accum: 0.0,
@@ -464,6 +482,15 @@ impl Bot {
             prev_tile: tile,
             step_t: 1.0,
         }
+    }
+
+    pub fn has_cargo(&self) -> bool {
+        self.carrying.is_some() || self.carrying_deep.is_some()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_underground(&self) -> bool {
+        self.depth >= 1
     }
 
     /// Base metabolic energy burn per tick before terrain scaling.
@@ -492,7 +519,7 @@ impl Bot {
         if base <= 0.0 {
             return 0.0;
         }
-        let mult = if on_road {
+        let mult = if self.depth >= 1 || on_road {
             0.45
         } else {
             world.surface_block(self.tile).energy_drain_mult()
@@ -500,7 +527,7 @@ impl Bot {
                 * world.theme.offroad_drain_mult()
         };
         let burn = base * mult;
-        if on_road && self.genome.niche() == EvoNiche::BridgeRunner {
+        if self.depth == 0 && on_road && self.genome.niche() == EvoNiche::BridgeRunner {
             burn * 0.65
         } else {
             burn
@@ -516,6 +543,9 @@ impl Bot {
         era: crate::sim::WorldEra,
         geothermal_shelter: bool,
     ) -> f32 {
+        if self.depth >= 1 {
+            return self.metabolic_burn_on(world, false, 1.0);
+        }
         let offroad_drain_mult = match era {
             crate::sim::WorldEra::SolarFlare => {
                 1.0 + (era.offroad_drain_mult() - 1.0) * 1.20
@@ -567,6 +597,41 @@ impl Bot {
     }
 }
 
+pub fn move_speed_for_bot(
+    colony: &crate::sim::Colony,
+    bot: &Bot,
+    paved: bool,
+) -> f32 {
+    if bot.depth >= 1 {
+        let mut base_speed = crate::sim::pathfinding::UNDERGROUND_SPEED;
+        if bot.genome.niche() == EvoNiche::TunnelDriller {
+            base_speed *= 1.25;
+        }
+        return base_speed * bot.genome.speed * colony.landmark_speed_mult();
+    }
+    let mut base_speed = tile_move_speed(&colony.world, bot.tile, paved);
+    if paved && bot.genome.niche() == EvoNiche::BridgeRunner {
+        base_speed *= 1.30;
+    }
+    let surface = colony.world.surface_block(bot.tile);
+    let rocky = matches!(
+        surface,
+        crate::voxel::block::Block::Stone
+            | crate::voxel::block::Block::Snow
+            | crate::voxel::block::Block::Ice
+    ) || colony.tunnels.contains_key(&bot.tile);
+    if rocky && bot.genome.niche() == EvoNiche::TunnelDriller {
+        base_speed *= 1.25;
+    }
+    if paved {
+        base_speed *= colony.world.theme.paved_speed_mult();
+    } else {
+        base_speed *= colony.era.offroad_speed_mult()
+            * colony.world.theme.offroad_speed_mult();
+    }
+    base_speed * bot.genome.speed * colony.landmark_speed_mult()
+}
+
 /// Discovery-only planning state. The snapshot owns its data, so it can be
 /// reused during a tick without borrowing the mutable physical colony.
 pub struct PlanningKnowledge {
@@ -585,7 +650,8 @@ impl PlanningKnowledge {
             &colony.road_decks,
             &ramps,
             &colony.tunnels,
-        );
+        )
+        .with_mine_shafts(&world, &colony.mine_shaft_tiles());
         let hubs = colony
             .city_hubs()
             .into_iter()
@@ -731,6 +797,32 @@ impl PlanningKnowledge {
             road_affinity,
             max_nodes,
         )
+    }
+
+    pub fn path_3d(
+        &self,
+        start: (TileCoord, u8),
+        goal: (TileCoord, u8),
+        road_affinity: f32,
+        max_nodes: usize,
+    ) -> Option<Vec<(TileCoord, u8)>> {
+        if !self.world.is_known(start.0) || !self.world.is_known(goal.0) {
+            return None;
+        }
+        find_path_3d(&self.world, start, goal, &self.nav, road_affinity, max_nodes)
+    }
+
+    pub fn path_to_reach_3d(
+        &self,
+        start: (TileCoord, u8),
+        goal: (TileCoord, u8),
+        road_affinity: f32,
+        max_nodes: usize,
+    ) -> Option<Vec<(TileCoord, u8)>> {
+        if !self.world.is_known(start.0) || !self.world.is_known(goal.0) {
+            return None;
+        }
+        find_path_to_reach_3d(&self.world, start, goal, &self.nav, road_affinity, max_nodes)
     }
 
     pub fn greedy_step(&self, from: TileCoord, goal: TileCoord) -> Option<TileCoord> {
@@ -1440,6 +1532,8 @@ impl EngineeringCrew {
                         harvests: bot.kind.harvests(),
                         target: bot.target,
                         scout_eligible: bot.kind.harvests()
+                            && bot.kind != BotKind::DeepMiner
+                            && bot.depth == 0
                             && bot.carrying.is_none()
                             && bot.energy >= 80.0,
                         roam_range: bot.genome.roam_range,
@@ -1461,6 +1555,8 @@ impl EngineeringCrew {
             harvests: bot.kind.harvests(),
             target: bot.target,
             scout_eligible: bot.kind.harvests()
+                && bot.kind != BotKind::DeepMiner
+                && bot.depth == 0
                 && bot.carrying.is_none()
                 && bot.energy >= 80.0,
             roam_range: bot.genome.roam_range,
@@ -1792,6 +1888,9 @@ fn recharge_tick(colony: &mut crate::sim::Colony) {
     // M28: the complete solar-surge output, also used by Dyson collectors.
     let charger_rate = (30.0 + colony.era.charger_bonus()) * colony.era.charger_surge_mult();
     for bot in &mut colony.bots {
+        if bot.depth > 0 {
+            continue;
+        }
         let mut charge = 0.0f32;
         let mut arc_src: Option<(TileCoord, bool)> = None; // (source, from_charger)
         for &st in &chargers {
@@ -1856,7 +1955,10 @@ fn share_energy_tick(colony: &mut crate::sim::Colony) {
         };
         let range = if medic { 3 } else { 2 };
         for ri in 0..colony.bots.len() {
-            if ri == di || !colony.bots[ri].kind.harvests() {
+            if ri == di
+                || colony.bots[di].depth != colony.bots[ri].depth
+                || !colony.bots[ri].kind.harvests()
+            {
                 continue;
             }
             if colony.bots[ri].energy >= SHARE_NEED_MAX {
@@ -2276,6 +2378,348 @@ pub fn harvest_tick_with_roads_and_crew(
         bot.target = None;
         bot.path.clear();
         return true;
+    }
+    false
+}
+
+fn walk_toward_3d(
+    colony: &crate::sim::Colony,
+    knowledge: &PlanningKnowledge,
+    bot: &mut Bot,
+    goal: (TileCoord, u8),
+    reach: bool,
+) -> bool {
+    if !knowledge.is_known(goal.0) {
+        bot.path_3d.clear();
+        bot.target = None;
+        bot.target_depth = None;
+        return false;
+    }
+    if bot.path_3d.is_empty() {
+        let path = if reach {
+            knowledge.path_to_reach_3d(
+                (bot.tile, bot.depth),
+                goal,
+                bot.genome.road_affinity,
+                4_000,
+            )
+        } else {
+            knowledge.path_3d(
+                (bot.tile, bot.depth),
+                goal,
+                bot.genome.road_affinity,
+                4_000,
+            )
+        };
+        match path {
+            Some(p) => bot.path_3d = p.into_iter().skip(1).collect(),
+            None => {
+                bot.target = None;
+                bot.target_depth = None;
+                return false;
+            }
+        }
+    }
+    let paved = bot.depth == 0 && is_paved(bot.tile, &knowledge.nav);
+    let speed = move_speed_for_bot(colony, bot, paved);
+    let start_tile = bot.tile;
+    let start_depth = bot.depth;
+    bot.move_accum += speed;
+    while bot.move_accum >= 1.0 {
+        let Some(next @ (nt, nd)) = bot.path_3d.first().copied() else {
+            break;
+        };
+        if !crate::sim::pathfinding::can_step_3d(
+            &knowledge.world,
+            (bot.tile, bot.depth),
+            next,
+            &knowledge.nav,
+        ) {
+            bot.path_3d.clear();
+            break;
+        }
+        bot.tile = nt;
+        bot.depth = nd;
+        bot.path_3d.remove(0);
+        bot.move_accum -= 1.0;
+    }
+    if bot.tile != start_tile || bot.depth != start_depth {
+        bot.prev_tile = start_tile;
+        bot.prev_depth = start_depth;
+        bot.step_t = 0.0;
+    }
+    true
+}
+
+pub fn deep_miner_tick(
+    colony: &mut crate::sim::Colony,
+    bot: &mut Bot,
+    bot_idx: usize,
+) -> bool {
+    bot.tier = colony.tools.effective();
+    if bot.path_epoch != colony.sculpt_epoch {
+        bot.path_epoch = colony.sculpt_epoch;
+        bot.path.clear();
+        if bot.depth == 0 {
+            bot.path_3d.clear();
+        }
+    }
+    if bot.is_depleted() {
+        bot.mining_accum = 0.0;
+        return false;
+    }
+    let knowledge = PlanningKnowledge::new(colony);
+
+    if !bot.has_cargo() && bot.energy < CHARGED_RESUME {
+        let mut pad = colony
+            .buildings
+            .iter()
+            .filter(|b| {
+                b.kind == Building::ChargingStation && knowledge.is_known(b.tile)
+            })
+            .map(|b| b.tile)
+            .min_by_key(|&tile| crate::sim::pathfinding::heuristic(bot.tile, tile));
+        if pad.is_none() {
+            pad = colony
+                .city_hubs()
+                .into_iter()
+                .filter(|&tile| knowledge.is_known(tile))
+                .min_by_key(|&tile| crate::sim::pathfinding::heuristic(bot.tile, tile));
+        }
+        if let Some(pad) = pad {
+            let distance = crate::sim::pathfinding::heuristic(bot.tile, pad);
+            if bot.energy < LOW_ENERGY_SEEK
+                || (bot.depth == 0 && distance <= 2 && bot.energy < CHARGED_RESUME)
+            {
+                bot.mining_accum = 0.0;
+                if bot.depth > 0 || distance > 2 {
+                    if bot.target != Some(pad) || bot.target_depth != Some(0) {
+                        bot.target = Some(pad);
+                        bot.target_depth = Some(0);
+                        bot.path_3d.clear();
+                    }
+                    walk_toward_3d(colony, &knowledge, bot, (pad, 0), true);
+                }
+                return false;
+            }
+        }
+    }
+
+    if bot.has_cargo() {
+        let dropoff = if let Some((res, _)) = bot.carrying {
+            colony
+                .buildings
+                .iter()
+                .filter(|b| {
+                    b.kind.storage_resource() == Some(res) && knowledge.is_known(b.tile)
+                })
+                .map(|b| b.tile)
+                .min_by_key(|&tile| crate::sim::pathfinding::heuristic(bot.tile, tile))
+                .or_else(|| {
+                    colony
+                        .city_hubs()
+                        .into_iter()
+                        .filter(|&tile| knowledge.is_known(tile))
+                        .min_by_key(|&tile| {
+                            crate::sim::pathfinding::heuristic(bot.tile, tile)
+                        })
+                })
+        } else {
+            colony
+                .buildings
+                .iter()
+                .filter(|b| {
+                    matches!(
+                        b.kind,
+                        Building::OreStorage
+                            | Building::CrystalStorage
+                            | Building::CityHub
+                            | Building::ColonyCore
+                    ) && knowledge.is_known(b.tile)
+                })
+                .map(|b| b.tile)
+                .min_by_key(|&tile| crate::sim::pathfinding::heuristic(bot.tile, tile))
+        }
+        .unwrap_or(colony.core_tile);
+
+        if bot.depth == 0 && in_reach(bot.tile, dropoff) {
+            if let Some((res, amt)) = bot.carrying {
+                colony.stockpile.add(res, amt);
+                colony.mined_total += amt;
+                colony.mineral_mined_total += amt;
+                colony.last_mine_tick = colony.tick_count;
+                if res == Resource::Stone {
+                    colony.last_stone_mine_tick = colony.tick_count;
+                }
+                bot.gathered_count += amt;
+                bot.gathered_value += amt * resource_gather_value(res);
+                let gain = amt as f32 * (28.0 + resource_gather_value(res) as f32 * 8.0);
+                bot.energy = (bot.energy + gain).min(bot.max_energy);
+            }
+            if let Some((dm, amt)) = bot.carrying_deep {
+                colony.stockpile.add_deep(dm, amt);
+                colony.mined_total += amt;
+                colony.mineral_mined_total += amt;
+                colony.last_mine_tick = colony.tick_count;
+                bot.gathered_count += amt;
+                bot.gathered_value += amt * (dm.tier() as u32 * 2).max(2);
+                let gain = amt as f32 * (28.0 + dm.tier() as f32 * 10.0);
+                bot.energy = (bot.energy + gain).min(bot.max_energy);
+            }
+            bot.carrying = None;
+            bot.carrying_deep = None;
+            bot.target = None;
+            bot.target_depth = None;
+            bot.path_3d.clear();
+            bot.path.clear();
+            return true;
+        }
+
+        if bot.target != Some(dropoff) || bot.target_depth != Some(0) {
+            bot.target = Some(dropoff);
+            bot.target_depth = Some(0);
+            bot.path_3d.clear();
+        }
+        walk_toward_3d(colony, &knowledge, bot, (dropoff, 0), true);
+        return false;
+    }
+
+    colony
+        .dig_orders
+        .retain(|o| !colony.world.is_underground_excavated(o.tile, o.depth));
+    let current_valid = match (bot.target, bot.target_depth) {
+        (Some(tile), Some(depth)) => {
+            colony.dig_orders.iter().any(|o| o.tile == tile && o.depth == depth)
+                && matches!(
+                    colony.world.underground_cell(tile, depth),
+                    crate::voxel::UndergroundCell::Solid(_)
+                )
+                && ToolInventory::can_mine_at_depth(
+                    bot.tier,
+                    colony.world.underground_block(tile, depth),
+                    depth,
+                )
+        }
+        _ => false,
+    };
+    if !current_valid {
+        bot.target = None;
+        bot.target_depth = None;
+        bot.path_3d.clear();
+        bot.mining_accum = 0.0;
+    }
+
+    if bot.target.is_none() || bot.target_depth.is_none() {
+        let mut candidates: Vec<crate::sim::buildings::DigOrder> = colony
+            .dig_orders
+            .iter()
+            .copied()
+            .filter(|o| {
+                knowledge.is_known(o.tile)
+                    && !colony.world.is_underground_excavated(o.tile, o.depth)
+                    && ToolInventory::can_mine_at_depth(
+                        bot.tier,
+                        colony.world.underground_block(o.tile, o.depth),
+                        o.depth,
+                    )
+            })
+            .collect();
+        candidates.sort_by_key(|o| {
+            (
+                crate::sim::pathfinding::heuristic_3d(
+                    (bot.tile, bot.depth),
+                    (o.tile, o.depth),
+                ),
+                o.depth,
+                o.tile.index().wrapping_add(bot_idx * 17),
+            )
+        });
+        for o in candidates.into_iter().take(16) {
+            if in_reach_3d((bot.tile, bot.depth), (o.tile, o.depth)) {
+                bot.target = Some(o.tile);
+                bot.target_depth = Some(o.depth);
+                bot.path_3d.clear();
+                break;
+            }
+            if let Some(p) = knowledge.path_to_reach_3d(
+                (bot.tile, bot.depth),
+                (o.tile, o.depth),
+                bot.genome.road_affinity,
+                4_000,
+            ) {
+                bot.target = Some(o.tile);
+                bot.target_depth = Some(o.depth);
+                bot.path_3d = p.into_iter().skip(1).collect();
+                break;
+            }
+        }
+    }
+
+    if bot.target.is_none() || bot.target_depth.is_none() {
+        if bot.depth > 0 {
+            walk_toward_3d(colony, &knowledge, bot, (colony.core_tile, 0), true);
+        }
+        return false;
+    }
+
+    let (Some(target_tile), Some(target_depth)) = (bot.target, bot.target_depth) else {
+        return false;
+    };
+    if !in_reach_3d((bot.tile, bot.depth), (target_tile, target_depth)) {
+        bot.mining_accum = 0.0;
+        walk_toward_3d(colony, &knowledge, bot, (target_tile, target_depth), true);
+        return false;
+    }
+    let block = colony.world.underground_block(target_tile, target_depth);
+    if colony.world.is_underground_excavated(target_tile, target_depth)
+        || !ToolInventory::can_mine_at_depth(bot.tier, block, target_depth)
+    {
+        bot.target = None;
+        bot.target_depth = None;
+        bot.path_3d.clear();
+        bot.mining_accum = 0.0;
+        return false;
+    }
+    bot.mining_accum += bot.genome.mining_power
+        * (if bot.genome.niche() == EvoNiche::TunnelDriller {
+            1.35
+        } else {
+            1.0
+        })
+        * colony.landmark_speed_mult();
+    colony.last_harvest = Some(target_tile);
+    let needed = ToolInventory::mining_duration_at_depth(bot.tier, block, target_depth) as f32;
+    if bot.mining_accum >= needed {
+        match colony.mine_underground_for_haul(target_tile, target_depth, bot.tier) {
+            Ok((_block, res_yield, deep_yield)) => {
+                colony.remove_dig_order(target_tile, target_depth);
+                let cap = bot.genome.carry_cap();
+                if let Some((res, amt)) = res_yield {
+                    bot.carrying = match bot.carrying {
+                        Some((r, a)) if r == res => Some((r, (a + amt).min(cap))),
+                        _ => Some((res, amt.min(cap))),
+                    };
+                }
+                if let Some((dm, amt)) = deep_yield {
+                    bot.carrying_deep = match bot.carrying_deep {
+                        Some((m, a)) if m == dm => Some((m, (a + amt).min(cap))),
+                        _ => Some((dm, amt.min(cap))),
+                    };
+                }
+                bot.mining_accum = 0.0;
+                bot.target = None;
+                bot.target_depth = None;
+                bot.path_3d.clear();
+                return true;
+            }
+            Err(_) => {
+                bot.mining_accum = 0.0;
+                bot.target = None;
+                bot.target_depth = None;
+                bot.path_3d.clear();
+                return false;
+            }
+        }
     }
     false
 }
@@ -4010,5 +4454,167 @@ mod tests {
         assert!(close(col.bots[1].energy, 45.0));
         assert!(close(col.bots[0].energy, 65.0));
         assert_eq!(col.energy_shares_total, 1);
+    }
+
+    #[test]
+    fn underground_weather_immunity_bypasses_solar_flare_and_deep_frost() {
+        let mut col = crate::sim::Colony::new(1201);
+        let eras = [
+            crate::sim::WorldEra::Temperate,
+            crate::sim::WorldEra::SolarFlare,
+            crate::sim::WorldEra::DeepFrost,
+        ];
+        let surface = Bot::spawn(
+            1,
+            BotKind::DeepMiner,
+            col.core_tile,
+            0,
+            1,
+            g1(),
+            col.sculpt_epoch,
+        );
+        let mut underground = surface.clone();
+        underground.depth = 2;
+        let mut surface_burn = Vec::new();
+        let mut surface_speed = Vec::new();
+        let mut underground_burn = Vec::new();
+        let mut underground_speed = Vec::new();
+        for era in eras {
+            col.era = era;
+            surface_burn.push(surface.metabolic_burn_on_era(&col.world, false, era, false));
+            surface_speed.push(move_speed_for_bot(&col, &surface, false));
+            underground_burn.push(underground.metabolic_burn_on_era(&col.world, false, era, false));
+            underground_speed.push(move_speed_for_bot(&col, &underground, false));
+        }
+        assert!(surface_burn.windows(2).any(|pair| pair[0] != pair[1]));
+        assert!(surface_speed.windows(2).any(|pair| pair[0] != pair[1]));
+        assert!(underground_burn.windows(2).all(|pair| pair[0] == pair[1]));
+        assert!(underground_speed.windows(2).all(|pair| pair[0] == pair[1]));
+        assert_eq!(
+            underground_burn[0],
+            underground.metabolic_burn_on(&col.world, false, 1.0)
+        );
+    }
+
+    #[test]
+    fn deep_miner_rides_shaft_enforces_tool_tier_excavates_places_lantern_and_hauls() {
+        use crate::sim::economy::DeepMineral;
+        use crate::sim::tools::{TIER0, TIER1, TIER4};
+        use crate::voxel::UndergroundCell;
+
+        let mut col = crate::sim::Colony::new(1202);
+        let core = col.core_tile;
+        let shaft = step_tile(core, 1, 0);
+        let tiles = [shaft, step_tile(shaft, 1, 0), step_tile(shaft, 0, 1)];
+        let height = col.world.height(core);
+        for tile in std::iter::once(core).chain(tiles) {
+            col.world.set_height(tile, height);
+        }
+        col.world.sync_solid_from_heights();
+        col.world.overlay.clear();
+        col.world.nodes.clear();
+        col.blueprints.clear();
+        col.discovered.fill(255);
+        col.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::MineShaft,
+            tile: shaft,
+        });
+
+        let blocks = [Block::Coal, Block::CopperOre, Block::Stone];
+        for (&tile, block) in tiles.iter().zip(blocks) {
+            col.world
+                .underground
+                .overrides
+                .insert((tile, 1), UndergroundCell::Solid(block));
+            assert!(col.add_dig_order(tile, 1));
+        }
+        col.world
+            .underground
+            .overrides
+            .insert((shaft, 6), UndergroundCell::Solid(Block::Uranium));
+        assert!(col.add_dig_order(shaft, 6));
+
+        let mut bot = Bot::spawn(
+            col.next_bot_id,
+            BotKind::DeepMiner,
+            core,
+            TIER0,
+            1,
+            g1(),
+            col.sculpt_epoch,
+        );
+        bot.energy = bot.max_energy;
+        bot.repro_cooldown = 1_000_000;
+        col.bots = vec![bot];
+        col.tools.crafted = TIER0;
+        col.tick();
+        for (&tile, block) in tiles.iter().zip(blocks) {
+            assert_eq!(
+                col.world.underground_cell(tile, 1),
+                UndergroundCell::Solid(block)
+            );
+        }
+        assert_eq!(
+            col.world.underground_cell(shaft, 6),
+            UndergroundCell::Solid(Block::Uranium)
+        );
+
+        col.tools.crafted = TIER1;
+        let coal0 = col.stockpile.get_deep(DeepMineral::Coal);
+        let copper0 = col.stockpile.get_deep(DeepMineral::Copper);
+        let stone0 = col.stockpile.get(Resource::Stone);
+        let mut saw_depth1 = false;
+        for _ in 0..400 {
+            let delivered = col.stockpile.get_deep(DeepMineral::Coal) == coal0 + 1
+                && col.stockpile.get_deep(DeepMineral::Copper) == copper0 + 1
+                && col.stockpile.get(Resource::Stone) == stone0 + 1;
+            if delivered && col.bots[0].depth == 0 {
+                break;
+            }
+            col.tick();
+            saw_depth1 |= col.bots[0].depth == 1;
+            if tiles.iter().any(|&tile| col.world.is_underground_excavated(tile, 1))
+                && col.bots[0].depth > 0
+                && col.bots[0].gathered_count == 0
+            {
+                assert_eq!(col.stockpile.get_deep(DeepMineral::Coal), coal0);
+                assert_eq!(col.stockpile.get_deep(DeepMineral::Copper), copper0);
+                assert_eq!(col.stockpile.get(Resource::Stone), stone0);
+            }
+        }
+        assert!(saw_depth1, "DeepMiner never descended the shaft");
+        for &tile in &tiles {
+            assert!(col.world.is_underground_excavated(tile, 1));
+        }
+        assert!(col.world.underground.overrides.values().any(|cell| matches!(
+            cell,
+            UndergroundCell::Excavated { lantern: true }
+        )));
+        assert_eq!(
+            col.world.underground_cell(shaft, 6),
+            UndergroundCell::Solid(Block::Uranium)
+        );
+        assert_eq!(col.bots[0].depth, 0);
+        assert!(!col.bots[0].has_cargo());
+
+        col.tools.unlock_tier(TIER4);
+        col.tools.crafted = TIER4;
+        let uranium0 = col.stockpile.get_deep(DeepMineral::Uranium);
+        let mut saw_depth6 = false;
+        for _ in 0..400 {
+            if col.world.is_underground_excavated(shaft, 6)
+                && col.stockpile.get_deep(DeepMineral::Uranium) == uranium0 + 1
+                && col.bots[0].depth == 0
+            {
+                break;
+            }
+            col.tick();
+            saw_depth6 |= col.bots[0].depth == 6;
+        }
+        assert!(saw_depth6, "DeepMiner never reached depth 6");
+        assert!(col.world.is_underground_excavated(shaft, 6));
+        assert_eq!(col.stockpile.get_deep(DeepMineral::Uranium), uranium0 + 1);
+        assert_eq!(col.bots[0].depth, 0);
+        assert!(!col.bots[0].has_cargo());
     }
 }
