@@ -138,6 +138,25 @@ fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
     let diffuse = max(ndl_raw, 0.0) * (1.0 - night * 0.85);
     let fresnel = pow(1.0 - max(dot(nrm, view_dir), 0.0), 3.0);
 
+    // Concave dark subterranean interior bowl for Crust/Mantle cutaway modes:
+    // replaces bright daytime sky behind the cutaway opening with deep shadowed
+    // bedrock and subtle glowing magma fissures so shafts and core pop cleanly.
+    if g.params.x < -1.5 {
+        let swirl = fbm_cloud(nrm * 4.6 + vec3<f32>(0.0, time * 0.006, 0.0));
+        let vein = smoothstep(0.56, 0.78, swirl);
+        var deep = vec3<f32>(0.024, 0.028, 0.044);
+        var magma = vec3<f32>(0.13, 0.042, 0.018);
+        if theme >= 1.5 && theme < 2.5 {
+            deep = vec3<f32>(0.022, 0.034, 0.056);
+            magma = vec3<f32>(0.05, 0.15, 0.22);
+        } else if theme >= 2.5 && theme < 3.5 {
+            deep = vec3<f32>(0.042, 0.018, 0.015);
+            magma = vec3<f32>(0.24, 0.068, 0.018);
+        }
+        let col = mix(deep, magma, vein);
+        return vec4<f32>(col, 1.0);
+    }
+
     // Solid opaque inner planet crust sphere (params.x < 0): never discards,
     // sealing the entire planet interior against starry space or far-side bleed.
     if g.params.x < 0.0 {

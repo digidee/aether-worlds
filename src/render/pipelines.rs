@@ -31,6 +31,7 @@ pub struct ScenePipelines {
     // Opaque fog backing sphere, drawn before terrain. It has its own uniform
     // buffer/bind group so later halo/cloud writes cannot alter this draw.
     pub fog_shell: wgpu::RenderPipeline,
+    pub cutaway_interior: wgpu::RenderPipeline,
     pub fog_shell_bg: wgpu::BindGroup,
     pub fog_shell_uniform_buf: wgpu::Buffer,
     /// Solid inner planet crust sphere (PLANET_R - 0.10) drawn before terrain so
@@ -573,6 +574,51 @@ pub fn create(
         };
         device.create_render_pipeline(&desc)
     };
+    let cutaway_interior = {
+        let desc = wgpu::RenderPipelineDescriptor {
+            label: Some("cutaway-interior"),
+            layout: Some(
+                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("fog-shell-layout"),
+                    bind_group_layouts: &[Some(&fog_shell_bgl)],
+                    immediate_size: 0,
+                }),
+            ),
+            vertex: wgpu::VertexState {
+                module: &fog_src,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(globe_vertex_layout.clone())],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Front),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_fmt,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &fog_src,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        };
+        device.create_render_pipeline(&desc)
+    };
     let fog_shell_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("fog-shell-uniforms"),
         size: std::mem::size_of::<crate::render::HaloUniforms>() as u64,
@@ -792,6 +838,7 @@ pub fn create(
         cloud_bg,
         cloud_uniform_buf,
         fog_shell,
+        cutaway_interior,
         fog_shell_bg,
         fog_shell_uniform_buf,
         planet_backing_bg,

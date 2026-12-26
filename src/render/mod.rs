@@ -1096,6 +1096,14 @@ impl Renderer {
         } else {
             entities::build_scene_instances(colony, Vec3::ZERO, use_models)
         };
+        if !transit && cutaway_mode.is_active() {
+            entities::push_cutaway_strata_cross_section(
+                &mut insts,
+                colony,
+                cam.focus_dir,
+                Vec3::ZERO,
+            );
+        }
         if let Some(v) = voyage {
             match v.act() {
                 VoyageAct::Transit => {
@@ -1439,6 +1447,29 @@ impl Renderer {
                     rp.set_bind_group(0, &self.pipes.fog_shell_bg, &[]);
                     rp.draw_indexed(0..self.globe_icount, 0, 0..1);
                 }
+            } else if !transit
+                && matches!(
+                    cutaway_mode,
+                    crate::voxel::CutawayMode::Crust | crate::voxel::CutawayMode::Mantle
+                )
+            {
+                let iu = HaloUniforms {
+                    view_proj: cam.view_proj(aspect),
+                    center: [0.0, 0.0, 0.0, PLANET_R - 0.15],
+                    sun_dir: [sun.x, sun.y, sun.z, 1.0],
+                    params: [-2.0, night, time, theme_id],
+                    cam_pos: [eye.x, eye.y, eye.z, 1.0],
+                };
+                self.queue.write_buffer(
+                    &self.pipes.planet_backing_uniform_buf,
+                    0,
+                    cast_slice(&[iu]),
+                );
+                rp.set_pipeline(&self.pipes.cutaway_interior);
+                rp.set_bind_group(0, &self.pipes.planet_backing_bg, &[]);
+                rp.set_vertex_buffer(0, self.globe_vbuf.slice(..));
+                rp.set_index_buffer(self.globe_ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                rp.draw_indexed(0..self.globe_icount, 0, 0..1);
             }
 
             // ---- Planet: opaque greedy-meshed voxel cube-sphere ----

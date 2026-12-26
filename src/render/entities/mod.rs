@@ -987,6 +987,124 @@ fn push_box_interior(
     });
 }
 
+/// Thick stepped geological strata lining the active cutaway rim.
+pub fn push_cutaway_strata_cross_section(
+    out: &mut Vec<EInst>,
+    colony: &Colony,
+    slice_dir: Vec3,
+    offset: Vec3,
+) {
+    if !colony.world.cutaway_mode.is_active() {
+        return;
+    }
+    let axis = slice_dir.normalize_or(Vec3::Y);
+    let ref_v = if axis.y.abs() < 0.9 {
+        Vec3::Y
+    } else {
+        Vec3::X
+    };
+    let t1 = axis.cross(ref_v).normalize();
+    let t2 = axis.cross(t1).normalize();
+    let (cut_cos, seg_count) = match colony.world.cutaway_mode {
+        crate::voxel::CutawayMode::Crust => (0.985_f32, 28usize),
+        crate::voxel::CutawayMode::Mantle => (0.948_f32, 42usize),
+        crate::voxel::CutawayMode::CoreXRay => (0.32_f32, 56usize),
+        crate::voxel::CutawayMode::Off => return,
+    };
+    let base_theta = cut_cos.acos();
+    let max_depth = colony
+        .world
+        .cutaway_mode
+        .max_visible_depth()
+        .clamp(1, crate::voxel::MAX_UNDERGROUND_DEPTH);
+    for depth in 1..=max_depth {
+        let outer_r = if depth == 1 {
+            crate::voxel::PLANET_R
+                + (crate::voxel::SEA_LEVEL as f32 - 0.15) * crate::voxel::LAYER_H
+        } else {
+            crate::voxel::PLANET_R
+                - (depth - 1) as f32 * crate::voxel::LAYER_H * 2.0
+        };
+        let inner_r =
+            crate::voxel::PLANET_R - depth as f32 * crate::voxel::LAYER_H * 2.0;
+        let mid_r = 0.5 * (outer_r + inner_r);
+        let radial_h = (outer_r - inner_r).max(1.2) * 1.12;
+        let theta = base_theta.max(0.06);
+        let ring_r = mid_r * theta.sin();
+        let arc_w = (std::f32::consts::TAU * ring_r / seg_count as f32).max(1.1) * 1.16;
+        let wall_thick = if matches!(
+            colony.world.cutaway_mode,
+            crate::voxel::CutawayMode::CoreXRay
+        ) {
+            2.15
+        } else {
+            2.45
+        };
+        let (col, em, ems) = match depth {
+            1 => {
+                let col = match colony.world.theme {
+                    crate::voxel::PlanetTheme::FrozenAlpine => [0.34, 0.40, 0.48],
+                    crate::voxel::PlanetTheme::VolcanicIron => [0.20, 0.16, 0.15],
+                    crate::voxel::PlanetTheme::AetherDesert => [0.50, 0.36, 0.22],
+                    _ => [0.36, 0.28, 0.20],
+                };
+                (col, [0.0; 3], 0.0)
+            }
+            2 => ([0.34, 0.36, 0.41], [0.38, 0.20, 0.08], 0.04),
+            3 => ([0.23, 0.25, 0.31], [0.22, 0.40, 0.56], 0.06),
+            4 => ([0.15, 0.14, 0.22], [0.20, 0.38, 0.62], 0.10),
+            5 => ([0.20, 0.11, 0.10], [0.75, 0.26, 0.06], 0.22),
+            _ => ([0.28, 0.12, 0.08], [0.95, 0.42, 0.10], 0.45),
+        };
+        for seg in 0..seg_count {
+            let phi = (seg as f32 + 0.5) * std::f32::consts::TAU / seg_count as f32;
+            let radial_dir = (t1 * phi.cos() + t2 * phi.sin()).normalize();
+            let dir = (axis * theta.cos() + radial_dir * theta.sin()).normalize();
+            let h = colony
+                .seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add((depth as u64) * 131 + (seg as u64) * 997);
+            let jitter = 0.85 + (h & 0xffff) as f32 / 65535.0 * 0.30;
+            let col = [
+                col[0] * jitter,
+                col[1] * jitter,
+                col[2] * jitter,
+            ];
+            let em = [em[0] * jitter, em[1] * jitter, em[2] * jitter];
+            let mut block_ems = ems;
+            let vein_em = if depth >= 2 && h.is_multiple_of(8) {
+                let vein = match depth {
+                    2 => [0.90, 0.48, 0.14],
+                    3 => [0.30, 0.68, 0.98],
+                    4 => [0.58, 0.86, 1.0],
+                    _ if h & 1 == 0 => [0.50, 0.95, 0.22],
+                    _ => [0.16, 0.82, 1.0],
+                };
+                block_ems = 0.42 + ((h >> 8) & 0xff) as f32 / 255.0 * 0.38;
+                Some(vein)
+            } else {
+                None
+            };
+            let tang = axis.cross(radial_dir).normalize();
+            let up = dir;
+            let right = tang;
+            let fwd = right.cross(up).normalize();
+            let rot = Mat4::from_mat3(Mat3::from_cols(right, up, fwd));
+            let radial_nudge = (jitter - 1.0) * 0.55;
+            let pos = dir * mid_r + radial_dir * radial_nudge + offset;
+            push_box_interior(
+                out,
+                Mat4::from_translation(pos) * rot,
+                [0.0; 3],
+                [arc_w, radial_h, wall_thick],
+                col,
+                vein_em.unwrap_or(em),
+                block_ems,
+            );
+        }
+    }
+}
+
 /// Underground cutaway entities: shafts, chambers, dig markers, and core aura.
 pub fn push_underground_cutaway(
     out: &mut Vec<EInst>,
@@ -5235,6 +5353,28 @@ mod tests {
             "CoreXRay: {core:?} > {crust:?}"
         );
         assert_eq!(CutawayMode::ALL.len(), 4);
+    }
+
+    #[test]
+    fn cutaway_strata_cross_section_emits_layered_blocks_when_active() {
+        use crate::voxel::CutawayMode;
+
+        let mut c = Colony::new(7);
+        let mut counts = |mode| {
+            c.world.cutaway_mode = mode;
+            let mut insts = Vec::new();
+            push_cutaway_strata_cross_section(&mut insts, &c, Vec3::ZERO, Vec3::ZERO);
+            for instance in &insts {
+                assert!(instance.model.to_cols_array().iter().all(|v| v.is_finite()));
+            }
+            insts.len()
+        };
+
+        assert_eq!(counts(CutawayMode::Off), 0);
+        let crust = counts(CutawayMode::Crust);
+        let mantle = counts(CutawayMode::Mantle);
+        let core = counts(CutawayMode::CoreXRay);
+        assert!(crust < mantle && mantle < core, "{crust}, {mantle}, {core}");
     }
 
     #[test]
