@@ -795,40 +795,43 @@ pub fn pick_fog_frontier_target(
     ];
     let sector = sector_dirs[bot_idx % sector_dirs.len()];
     let mut scored = Vec::new();
-    for face in crate::voxel::Face::ALL {
-        for u in 0..crate::voxel::FACE_N {
-            for v in 0..crate::voxel::FACE_N {
-                let tile = TileCoord::new(face, u, v);
-                if !colony.is_tile_discovered(tile)
-                    || !knowledge.same_component(bot_tile, tile)
-                    || ![(1i32, 0i32), (-1, 0), (0, 1), (0, -1)]
-                        .iter()
-                        .any(|&(du, dv)| {
-                            !colony.is_tile_discovered(crate::voxel::step_tile(tile, du, dv))
-                        })
-                {
-                    continue;
+    let mut consider = |tile| {
+        if !colony.is_tile_discovered(tile)
+            || !knowledge.same_component(bot_tile, tile)
+            || !is_fog_frontier(colony, tile)
+        {
+            return;
+        }
+        let distance = crate::sim::pathfinding::heuristic(bot_tile, tile) as i64;
+        let new_face_bonus = if tile.face == colony.core_tile.face { 0 } else { 24 };
+        let outward_bonus = if crate::sim::pathfinding::heuristic(
+            colony.core_tile,
+            tile,
+        ) > crate::sim::pathfinding::heuristic(colony.core_tile, bot_tile)
+        {
+            14
+        } else {
+            0
+        };
+        let sector_bonus = (crate::voxel::tile_normal(tile).dot(sector) * 18.0) as i64;
+        let jitter = ((tile.index().wrapping_add(bot_idx * 17)) % 7) as i64;
+        scored.push((
+            distance - new_face_bonus - outward_bonus - sector_bonus + jitter,
+            tile.index(),
+            tile,
+        ));
+    };
+    if colony.fog_frontier_dirty {
+        for face in crate::voxel::Face::ALL {
+            for u in 0..crate::voxel::FACE_N {
+                for v in 0..crate::voxel::FACE_N {
+                    consider(TileCoord::new(face, u, v));
                 }
-                let distance = crate::sim::pathfinding::heuristic(bot_tile, tile) as i64;
-                let new_face_bonus =
-                    if tile.face == colony.core_tile.face { 0 } else { 24 };
-                let outward_bonus = if crate::sim::pathfinding::heuristic(
-                    colony.core_tile,
-                    tile,
-                ) > crate::sim::pathfinding::heuristic(colony.core_tile, bot_tile)
-                {
-                    14
-                } else {
-                    0
-                };
-                let sector_bonus = (crate::voxel::tile_normal(tile).dot(sector) * 18.0) as i64;
-                let jitter = ((tile.index().wrapping_add(bot_idx * 17)) % 7) as i64;
-                scored.push((
-                    distance - new_face_bonus - outward_bonus - sector_bonus + jitter,
-                    tile.index(),
-                    tile,
-                ));
             }
+        }
+    } else {
+        for &tile in &colony.fog_frontier_cache {
+            consider(tile);
         }
     }
     scored.sort_by_key(|&(score, index, _)| (score, index));

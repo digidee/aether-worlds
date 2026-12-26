@@ -1,0 +1,741 @@
+use super::*;
+use crate::voxel::{sphere_to_tile, tile_normal};
+
+/// Equirectangular projection centered on `ColonyCore` (`+Y` = `(0.5, 0.5)`),
+/// so the starting continent sits cleanly at the center of the minimap with
+/// zero polar stretching while the entire 360-degree globe remains visible.
+pub fn dir_to_map_uv(dir: glam::Vec3) -> (f32, f32) {
+    let d = dir.normalize_or_zero();
+    let lon = d.x.atan2(d.y); // -PI..=PI, 0 at +Y (capital)
+    let lat = (-d.z).clamp(-1.0, 1.0).asin(); // -PI/2..=PI/2, 0 at +Y
+    let u = (lon / std::f32::consts::TAU + 0.5).rem_euclid(1.0);
+    let v = (0.5 - lat / std::f32::consts::PI).clamp(0.0, 1.0);
+    (u, v)
+}
+
+/// Exact inverse of [`dir_to_map_uv`]: converts a minimap `(u, v)` in
+/// `0..=1 x 0..=1` back to a unit surface normal on the 360-degree globe.
+pub fn map_uv_to_dir(u: f32, v: f32) -> glam::Vec3 {
+    let lon = (u.clamp(0.0, 1.0) - 0.5) * std::f32::consts::TAU;
+    let lat = (0.5 - v.clamp(0.0, 1.0)) * std::f32::consts::PI;
+    let c = lat.cos();
+    glam::Vec3::new(c * lon.sin(), c * lon.cos(), -lat.sin()).normalize()
+}
+
+/// A known tile on the frontier of the currently known map. The caller still
+/// checks the bot and target tiles separately before drawing a scout tether.
+fn is_map_fog_frontier(colony: &Colony, tile: TileCoord) -> bool {
+    colony.is_tile_discovered(tile)
+        && [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)]
+            .iter()
+            .any(|&(du, dv)| !colony.is_tile_discovered(step_tile(tile, du, dv)))
+}
+
+/// Cached 160x80 RGBA terrain texture for the bottom-right globe minimap.
+/// Rebuilt only when `(seed, sculpt_epoch, planet theme)` changes (~0.3 ms)
+/// so rendering the minimap costs a single textured quad per frame at
+/// 144 FPS. M22: liquid + terrain palette follows the planet class.
+#[derive(Default)]
+pub struct MinimapCache {
+    key: (u64, u64, u8, u64, bool),
+    tex: Option<egui::TextureHandle>,
+}
+
+/// M22: minimap liquid (ocean / lava) colors per planet class —
+/// `(coastal shelf, deep basin)`.
+fn minimap_water(theme: PlanetTheme, coastal: bool) -> [u8; 3] {
+    match theme {
+        PlanetTheme::Terran => {
+            if coastal { [30, 86, 122] } else { [18, 48, 84] }
+        }
+        PlanetTheme::Archipelago => {
+            if coastal { [46, 178, 168] } else { [16, 96, 106] }
+        }
+        PlanetTheme::FrozenAlpine => {
+            if coastal { [128, 168, 208] } else { [58, 92, 138] }
+        }
+        // Molten orange lava seas.
+        PlanetTheme::VolcanicIron => {
+            if coastal { [242, 128, 24] } else { [178, 56, 10] }
+        }
+        PlanetTheme::AetherDesert => {
+            if coastal { [42, 158, 158] } else { [16, 88, 100] }
+        }
+    }
+}
+
+/// M22: minimap terrain colors per planet class for one surface block.
+fn minimap_terrain(theme: PlanetTheme, surf: Block) -> [u8; 3] {
+    match theme {
+        PlanetTheme::Terran => match surf {
+            Block::Sand => [146, 130, 92],
+            Block::Grass | Block::Dirt => [54, 108, 66],
+            Block::Wood => [38, 88, 48],
+            Block::Stone => [96, 104, 114],
+            Block::IronOre => [130, 92, 68],
+            Block::AetherCore => [68, 152, 178],
+            Block::Snow | Block::Ice => [168, 184, 202],
+            _ => [84, 88, 96],
+        },
+        PlanetTheme::Archipelago => match surf {
+            // Lush tropical islands + pale beaches.
+            Block::Sand => [196, 182, 138],
+            Block::Grass | Block::Dirt => [62, 148, 78],
+            Block::Wood => [44, 116, 58],
+            Block::Stone => [102, 112, 118],
+            Block::IronOre => [136, 96, 70],
+            Block::AetherCore => [70, 156, 180],
+            _ => [88, 92, 100],
+        },
+        PlanetTheme::FrozenAlpine => match surf {
+            // Bright ice-white highlands + cold blue-grey rock.
+            Block::Sand => [172, 176, 180],
+            Block::Grass | Block::Dirt => [86, 116, 104],
+            Block::Wood => [56, 92, 78],
+            Block::Stone => [88, 100, 122],
+            Block::IronOre => [116, 96, 92],
+            Block::AetherCore => [96, 158, 190],
+            Block::Snow | Block::Ice => [214, 228, 242],
+            _ => [92, 100, 116],
+        },
+        PlanetTheme::VolcanicIron => match surf {
+            // Charcoal basalt + smoky rust + hot ore.
+            Block::Sand => [74, 60, 48],
+            Block::Grass | Block::Dirt => [52, 44, 38],
+            Block::Wood => [60, 52, 40],
+            Block::Stone => [58, 50, 48],
+            Block::Obsidian => [34, 30, 38],
+            Block::IronOre => [158, 92, 48],
+            Block::AetherCore => [92, 148, 176],
+            Block::Snow | Block::Ice => [120, 116, 120],
+            _ => [48, 44, 46],
+        },
+        PlanetTheme::AetherDesert => match surf {
+            // Warm golden dunes + sun-baked terracotta ridges.
+            Block::Sand => [204, 162, 76],
+            Block::Grass | Block::Dirt => [122, 128, 66],
+            Block::Wood => [96, 110, 56],
+            Block::Stone => [158, 92, 56],
+            Block::IronOre => [168, 100, 56],
+            Block::AetherCore => [86, 160, 178],
+            Block::Snow | Block::Ice => [196, 190, 168],
+            _ => [120, 96, 66],
+        },
+    }
+}
+
+const MINIMAP_MIST_RGB: [u8; 3] = [25, 38, 58];
+
+/// Returns terrain colors only for tiles the colony has discovered. Unknown
+/// tiles return before reading any world terrain data.
+pub(super) fn minimap_tile_color(colony: &Colony, tile: TileCoord) -> [u8; 3] {
+    if !colony.is_tile_discovered(tile) {
+        return MINIMAP_MIST_RGB;
+    }
+
+    let theme = colony.world.theme;
+    let h = colony.world.height(tile);
+    if colony.world.is_water(tile) {
+        minimap_water(theme, h + 1 >= SEA_LEVEL)
+    } else {
+        let elev = ((h as i32 - SEA_LEVEL as i32).clamp(-2, 10)) as f32;
+        let shade = (0.86 + elev * 0.032).clamp(0.75, 1.25);
+        let base: [f32; 3] =
+            minimap_terrain(theme, colony.world.surface_block(tile)).map(|c| c as f32);
+        [
+            (base[0] * shade).clamp(0.0, 255.0) as u8,
+            (base[1] * shade).clamp(0.0, 255.0) as u8,
+            (base[2] * shade).clamp(0.0, 255.0) as u8,
+        ]
+    }
+}
+
+impl MinimapCache {
+    const W: usize = 160;
+    const H: usize = 80;
+
+    fn ensure(
+        &mut self,
+        ctx: &egui::Context,
+        colony: &Colony,
+        fog_enabled: bool,
+    ) -> &egui::TextureHandle {
+        let key = (
+            colony.seed,
+            colony.sculpt_epoch,
+            colony.world.theme as u8,
+            colony.fog_epoch,
+            fog_enabled,
+        );
+        if self.tex.is_none() || self.key != key {
+            let mut rgba = vec![0u8; Self::W * Self::H * 4];
+            for py in 0..Self::H {
+                let v = (py as f32 + 0.5) / Self::H as f32;
+                for px in 0..Self::W {
+                    let u = (px as f32 + 0.5) / Self::W as f32;
+                    let tile = sphere_to_tile(map_uv_to_dir(u, v));
+                    let rgb = minimap_tile_color(colony, tile);
+                    let idx = (py * Self::W + px) * 4;
+                    rgba[idx] = rgb[0];
+                    rgba[idx + 1] = rgb[1];
+                    rgba[idx + 2] = rgb[2];
+                    rgba[idx + 3] = 255;
+                }
+            }
+            let img = egui::ColorImage::from_rgba_unmultiplied([Self::W, Self::H], &rgba);
+            self.tex = Some(ctx.load_texture(
+                "globe_minimap_tex",
+                img,
+                egui::TextureOptions::LINEAR,
+            ));
+            self.key = key;
+        }
+        self.tex.as_ref().expect("minimap texture initialized")
+    }
+}
+
+
+/// Bottom-right clickable 360-degree globe minimap showing terrain, paved
+/// highways, cities, camera reticle, and every living bot (strain-colored;
+/// red-amber ring if stopped/depleted; gold ring if selected). Clicking or
+/// dragging anywhere smoothly rotates the 3D globe camera to that location;
+/// clicking near a bot snaps right onto that bot and selects it.
+pub(super) fn globe_minimap_card(
+    ctx: &egui::Context,
+    colony: &Colony,
+    st: &mut HudState,
+    cam_focus_dir: glam::Vec3,
+) {
+    let screen_rect = ctx.content_rect();
+    let layout = RightHudLayout::compute(screen_rect);
+    let globe_id = egui::Id::unique("globe_minimap_card");
+    let custom_globe = !st.minimap_fullscreen && st.window_rects.contains_key(&globe_id);
+    let mut win = egui::Window::new("GLOBE MAP")
+        .id(globe_id)
+        .resizable(false)
+        .movable(true)
+        .collapsible(true)
+        .frame(panel())
+        .min_size(egui::vec2(220.0, 140.0))
+        .order(egui::Order::Foreground)
+        .fade_in(false);
+    win = if st.minimap_fullscreen {
+        let map_w = (screen_rect.width() * 0.82).clamp(160.0, 1100.0);
+        let map_h = map_w * 0.5;
+        win.pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(screen_rect.center())
+            .default_size(egui::vec2(map_w + 56.0, map_h + 138.0))
+    } else {
+        let mut w = win
+            .default_pos(egui::pos2(layout.col1_x, layout.globe_y))
+            .default_size(egui::vec2(layout.col1_w, layout.globe_h));
+        if !custom_globe {
+            w = w
+                .min_width(layout.col1_w)
+                .max_width(layout.col1_w)
+                .max_height(layout.globe_h);
+        }
+        w = apply_custom_window_rect(w, globe_id, st, None);
+        if st.hud_reflow_frame {
+            w = w.current_pos(egui::pos2(layout.col1_x, layout.globe_y));
+        }
+        w
+    };
+    let globe_resp = win.show(ctx, |ui| {
+            if !st.minimap_fullscreen && !custom_globe {
+                ui.set_min_width(layout.col1_w);
+                ui.set_max_width(layout.col1_w);
+            }
+            let outer_avail = ui.available_size();
+            ui.take_available_width();
+            egui::ScrollArea::vertical()
+                .id_salt("globe_minimap_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                let depleted = colony.bots.iter().filter(|b| b.is_depleted()).count();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("GLOBE MAP")
+                            .color(Color32::from_rgb(130, 215, 255))
+                            .strong()
+                            .size(11.0),
+                    );
+                    ui.label(
+                        RichText::new(format!("Explored: {:.0}%", colony.discovered_pct()))
+                            .color(Color32::from_rgb(165, 195, 215))
+                            .size(10.0),
+                    );
+                    let relics = colony.discovered_landmark_count();
+                    let relic_color = if relics > 0 {
+                        Color32::from_rgb(255, 190, 65)
+                    } else {
+                        Color32::from_rgb(120, 120, 120)
+                    };
+                    ui.label(
+                        RichText::new(format!("Relics: {}/{}", relics, 6))
+                            .color(relic_color)
+                            .size(10.0),
+                    )
+                    .on_hover_text(format!(
+                        "+{}% bot speed & mining from discovered Ancient Landmarks across all 6 faces",
+                        relics * 5
+                    ));
+                    let badge = if depleted > 0 {
+                        format!("{} bots ({} low)", colony.bots.len(), depleted)
+                    } else {
+                        format!("{} bots", colony.bots.len())
+                    };
+                    let badge_col = if depleted > 0 {
+                        Color32::from_rgb(255, 145, 95)
+                    } else {
+                        Color32::from_rgb(165, 215, 185)
+                    };
+                    ui.label(RichText::new(badge).color(badge_col).size(10.0));
+                    ui.with_layout(egui::Layout::right_to_left(Align::RIGHT), |ui| {
+                        let lbl = if st.minimap_open { "[-]" } else { "[+]" };
+                        if ui.small_button(lbl).clicked() {
+                            if st.minimap_fullscreen {
+                                st.minimap_fullscreen = false;
+                                st.minimap_open = true;
+                            } else {
+                                st.minimap_open = !st.minimap_open;
+                            }
+                        }
+                    });
+                });
+                if !st.minimap_open {
+                    return;
+                }
+                let tex_id = st.minimap_cache.ensure(ctx, colony, st.fog_of_war).id();
+                // Fit a 2:1 globe into the outer window's available width &
+                // height (captured before ScrollArea) so resizing the window
+                // in either axis scales the minimap smoothly.
+                let max_map_w = (outer_avail.x - 4.0).max(160.0);
+                let max_map_h = (outer_avail.y - 76.0).max(80.0);
+                let map_w = max_map_w.min(max_map_h * 2.0).max(160.0);
+                let map_h = map_w * 0.5;
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(map_w, map_h), egui::Sense::click_and_drag());
+                let painter = ui.painter_at(rect);
+                let uv_rect = egui::Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
+                painter.image(tex_id, rect, uv_rect, Color32::WHITE);
+
+                // Subtle graticule (equator + capital meridian) + crisp border.
+                let grid_col = Color32::from_rgba_unmultiplied(180, 210, 240, 28);
+                let cx = rect.center().x;
+                let cy = rect.center().y;
+                painter.line_segment(
+                    [Pos2::new(rect.left(), cy), Pos2::new(rect.right(), cy)],
+                    Stroke::new(1.0, grid_col),
+                );
+                painter.line_segment(
+                    [Pos2::new(cx, rect.top()), Pos2::new(cx, rect.bottom())],
+                    Stroke::new(1.0, grid_col),
+                );
+
+                let to_pos = |dir: glam::Vec3| -> Pos2 {
+                    let (u, v) = dir_to_map_uv(dir);
+                    Pos2::new(rect.left() + u * rect.width(), rect.top() + v * rect.height())
+                };
+
+                // Paved highways (Roads / Ramps / Tunnels) as subtle light-silver dots.
+                let road_col = Color32::from_rgba_unmultiplied(205, 218, 232, 165);
+                for &t in colony.road_decks.keys().chain(colony.tunnels.keys()) {
+                    let p = to_pos(tile_normal(t));
+                    painter.rect_filled(
+                        egui::Rect::from_center_size(p, Vec2::splat(1.8)),
+                        0.0,
+                        road_col,
+                    );
+                }
+
+                // ---- M19 Pass B: resource node overlays ----
+                if st.map_show_ores {
+                    // IronOre: copper-orange 2.4px dots; AetherCore: vivid
+                    // glowing cyan 3px dots.
+                    for n in colony.known_nodes().filter(|n| {
+                        matches!(n.kind, Block::IronOre | Block::AetherCore)
+                    }) {
+                        let p = to_pos(tile_normal(n.tile));
+                        let (col, r) = if n.kind == Block::AetherCore {
+                            (Color32::from_rgb(80, 240, 255), 1.5f32)
+                        } else {
+                            (Color32::from_rgb(245, 145, 65), 1.2f32)
+                        };
+                        painter.circle_filled(p, r, col);
+                    }
+                }
+                if st.map_show_forests {
+                    // Forest (Wood) nodes: crisp bright-green 2px dots.
+                    let forest_col = Color32::from_rgb(75, 225, 95);
+                    for n in colony.known_nodes().filter(|n| n.kind == Block::Wood) {
+                        painter.rect_filled(
+                            egui::Rect::from_center_size(to_pos(tile_normal(n.tile)), Vec2::splat(2.0)),
+                            0.0,
+                            forest_col,
+                        );
+                    }
+                }
+
+                // Cities: cyan-white diamond for Capital, emerald-gold diamond for satellites.
+                for (i, hub) in colony.city_hubs().into_iter().enumerate() {
+                    let p = to_pos(tile_normal(hub));
+                    let fill = if i == 0 {
+                        Color32::from_rgb(130, 235, 255)
+                    } else {
+                        Color32::from_rgb(255, 215, 95)
+                    };
+                    let r = if i == 0 { 4.2 } else { 3.5 };
+                    let pts = vec![
+                        Pos2::new(p.x, p.y - r),
+                        Pos2::new(p.x + r, p.y),
+                        Pos2::new(p.x, p.y + r),
+                        Pos2::new(p.x - r, p.y),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(
+                        pts,
+                        fill,
+                        Stroke::new(1.0, Color32::from_rgb(10, 14, 22)),
+                    ));
+                }
+
+                // M19 Pass B: the Rally Banner — bright magenta-gold diamond
+                // with a white outline + gold halo so it pops on the map.
+                let rally_pos = colony.rally_tile.map(|r| to_pos(tile_normal(r)));
+                if let Some(p) = rally_pos {
+                    let r = 4.5;
+                    let pts = vec![
+                        Pos2::new(p.x, p.y - r),
+                        Pos2::new(p.x + r, p.y),
+                        Pos2::new(p.x, p.y + r),
+                        Pos2::new(p.x - r, p.y),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(
+                        pts,
+                        Color32::from_rgb(255, 95, 215),
+                        Stroke::new(1.2, Color32::WHITE),
+                    ));
+                    painter.circle_stroke(
+                        p,
+                        r + 1.6,
+                        Stroke::new(1.0, Color32::from_rgb(255, 200, 90)),
+                    );
+                }
+
+                // Phase 5: discovered biome landmarks are magenta/gold stars,
+                // deliberately distinct from cyan city diamonds and the rally.
+                for landmark in colony
+                    .world
+                    .landmarks
+                    .iter()
+                    .filter(|lm| colony.is_tile_discovered(lm.tile))
+                {
+                    let p = to_pos(tile_normal(landmark.tile));
+                    let r = 5.2;
+                    let pts = vec![
+                        Pos2::new(p.x, p.y - r),
+                        Pos2::new(p.x + r, p.y),
+                        Pos2::new(p.x, p.y + r),
+                        Pos2::new(p.x - r, p.y),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(
+                        pts,
+                        Color32::from_rgb(255, 75, 205),
+                        Stroke::new(1.4, Color32::from_rgb(255, 215, 90)),
+                    ));
+                    painter.circle_filled(p, 1.35, Color32::from_rgb(255, 235, 145));
+                }
+
+                // Hover detection against live bot positions so clicking a bot dot
+                // snaps cleanly onto that bot and selects it.
+                let hover_pos = resp.hover_pos();
+                let mut hovered_bot: Option<(usize, Pos2)> = None;
+                let mut bot_positions: Vec<(usize, Pos2)> = Vec::with_capacity(colony.bots.len());
+                for (idx, b) in colony.bots.iter().enumerate() {
+                    let p = to_pos(tile_normal(b.tile));
+                    bot_positions.push((idx, p));
+                    if let Some(hp) = hover_pos {
+                        let d = hp.distance(p);
+                        if d <= 8.0
+                            && hovered_bot.is_none_or(|(_, bp)| d < hp.distance(bp))
+                        {
+                            hovered_bot = Some((idx, p));
+                        }
+                    }
+                }
+
+                // Active Frontier Scouts: a gold ring on the known bot tile and
+                // a restrained tether to its known frontier target. Neither the
+                // ring nor the line is allowed to disclose an unknown tile.
+                for &(idx, p) in &bot_positions {
+                    let bot = &colony.bots[idx];
+                    let Some(target) = bot.target else {
+                        continue;
+                    };
+                    if !colony.is_tile_discovered(bot.tile)
+                        || !colony.is_tile_discovered(target)
+                        || !is_map_fog_frontier(colony, target)
+                    {
+                        continue;
+                    }
+                    let target_p = to_pos(tile_normal(target));
+                    painter.line_segment(
+                        [p, target_p],
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 215, 90, 105)),
+                    );
+                    painter.circle_stroke(
+                        p,
+                        6.2,
+                        Stroke::new(1.5, Color32::from_rgb(255, 225, 105)),
+                    );
+                }
+
+                // Draw every living bot (dark outline + vivid strain dot; red-amber
+                // ring if stopped/depleted; gold ring if selected or hovered).
+                // M19 Pass B: gated by the [Bots] map overlay toggle.
+                if st.map_show_bots {
+                    for &(idx, p) in &bot_positions {
+                        let b = &colony.bots[idx];
+                        let stopped = b.is_depleted();
+                        let col = if stopped {
+                            Color32::from_rgb(255, 95, 60)
+                        } else {
+                            let rgb = crate::sim::bot::BotGenome::strain_rgb(b.genome.strain_hue);
+                            Color32::from_rgb(
+                                (rgb[0] * 255.0).clamp(80.0, 255.0) as u8,
+                                (rgb[1] * 255.0).clamp(80.0, 255.0) as u8,
+                                (rgb[2] * 255.0).clamp(80.0, 255.0) as u8,
+                            )
+                        };
+                        painter.circle_filled(p, 3.6, Color32::from_rgb(8, 12, 18));
+                        painter.circle_filled(p, 2.5, col);
+                        if stopped {
+                            painter.circle_stroke(p, 4.8, Stroke::new(1.1, Color32::from_rgb(255, 110, 65)));
+                        }
+                        if st.selected_bot == Some(b.id)
+                            || hovered_bot.is_some_and(|(hi, _)| hi == idx)
+                        {
+                            painter.circle_stroke(
+                                p,
+                                5.2,
+                                Stroke::new(1.3, Color32::from_rgb(255, 225, 105)),
+                            );
+                        }
+                    }
+                }
+
+                // Current camera focus reticle (white crosshair + subtle box).
+                let cam_p = to_pos(cam_focus_dir);
+                let ret_col = Color32::from_rgba_unmultiplied(245, 250, 255, 220);
+                painter.rect_stroke(
+                    egui::Rect::from_center_size(cam_p, Vec2::new(12.0, 8.0)),
+                    1.0,
+                    Stroke::new(1.0, ret_col),
+                    egui::StrokeKind::Middle,
+                );
+                painter.line_segment(
+                    [Pos2::new(cam_p.x - 3.0, cam_p.y), Pos2::new(cam_p.x + 3.0, cam_p.y)],
+                    Stroke::new(1.0, ret_col),
+                );
+                painter.line_segment(
+                    [Pos2::new(cam_p.x, cam_p.y - 3.0), Pos2::new(cam_p.x, cam_p.y + 3.0)],
+                    Stroke::new(1.0, ret_col),
+                );
+
+                // Local Orbital Recon Satellites on the minimap with fading
+                // 12-segment ground tracks. Date-line wraps are not stroked.
+                for sat in 0..colony.recon_satellites {
+                    let track: [Pos2; 13] = std::array::from_fn(|k| {
+                        to_pos(crate::sim::Colony::recon_satellite_dir(
+                            sat,
+                            (colony.sim_seconds - k as f64 * 1.1).max(0.0),
+                        ))
+                    });
+                    for (k, segment) in track.windows(2).enumerate() {
+                        let p0 = segment[0];
+                        let p1 = segment[1];
+                        if (p1.x - p0.x).abs() > rect.width() * 0.45 {
+                            continue;
+                        }
+                        let fade = 1.0 - k as f32 / 12.0;
+                        painter.line_segment(
+                            [p0, p1],
+                            Stroke::new(
+                                0.8 + fade,
+                                Color32::from_rgba_unmultiplied(70, 235, 255, (165.0 * fade) as u8),
+                            ),
+                        );
+                    }
+                    let sdir = crate::sim::Colony::recon_satellite_dir(sat, colony.sim_seconds);
+                    let sp = to_pos(sdir);
+                    painter.circle_stroke(
+                        sp,
+                        7.5,
+                        Stroke::new(1.2, Color32::from_rgba_unmultiplied(70, 235, 255, 175)),
+                    );
+                    painter.circle_filled(sp, 3.0, Color32::from_rgb(120, 245, 255));
+                }
+
+                // Crisp frame border.
+                painter.rect_stroke(
+                    rect,
+                    3.0,
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 155, 195, 165)),
+                    egui::StrokeKind::Inside,
+                );
+
+                // Click or drag to rotate the globe smoothly to the clicked spot / bot!
+                if resp.clicked() {
+                    if let Some((bidx, _)) = hovered_bot {
+                        let b = &colony.bots[bidx];
+                        st.minimap_dir_request = Some(tile_normal(b.tile));
+                        st.selected_bot = Some(b.id);
+                        st.selected_building = None;
+                        st.selected_tile = None;
+                    } else if let Some(pos) = resp.interact_pointer_pos() {
+                        let u = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                        let v = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+                        st.minimap_dir_request = Some(map_uv_to_dir(u, v));
+                    }
+                } else if resp.dragged()
+                    && let Some(pos) = resp.interact_pointer_pos()
+                {
+                    let u = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                    let v = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+                    st.minimap_dir_request = Some(map_uv_to_dir(u, v));
+                }
+
+                // M19 Pass B: RMB on the map drops the Rally Banner on that
+                // tile — clicking within 10px of the existing rally diamond
+                // clears it instead.
+                if resp.secondary_clicked()
+                    && let Some(pos) = resp.interact_pointer_pos()
+                {
+                    let near_rally = rally_pos.is_some_and(|rp| rp.distance(pos) <= 10.0);
+                    let u = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                    let v = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+                    st.rally_request = Some(if near_rally {
+                        None
+                    } else {
+                        Some(sphere_to_tile(map_uv_to_dir(u, v)))
+                    });
+                }
+
+                // Helpful hover tooltip (bot summary or map navigation hint).
+                if let Some((bidx, _)) = hovered_bot {
+                    let b = &colony.bots[bidx];
+                    let eng_pct = ((b.energy / b.max_energy.max(1.0)) * 100.0).round() as u32;
+                    let status = if b.is_depleted() {
+                        "STOP (0%)".to_string()
+                    } else {
+                        format!("{eng_pct}% eng")
+                    };
+                    resp.on_hover_text(format!(
+                        "Bot #{} ({}) - Gen {} - {} | {}\nClick to rotate globe to bot",
+                        b.id,
+                        b.kind.name(),
+                        b.generation,
+                        b.genome.species_name(),
+                        status
+                    ));
+                } else {
+                    resp.on_hover_text(
+                        "360-deg Globe Minimap (Capital centered)\nLMB click/drag: rotate globe | RMB: drop/clear Rally Banner\nDots = bots, Diamonds = cities",
+                    );
+                }
+
+                // ---- M19 Pass B: compact overlay toggles + rally clear ----
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Map:")
+                            .color(Color32::from_rgb(145, 162, 185))
+                            .size(9.5),
+                    );
+                    for (label, on) in [
+                        ("[Bots]", st.map_show_bots),
+                        ("[Ores]", st.map_show_ores),
+                        ("[Forests]", st.map_show_forests),
+                    ] {
+                        let resp = if on {
+                            ui.add(
+                                egui::Button::new(
+                                    RichText::new(label)
+                                        .color(Color32::from_rgb(10, 14, 22))
+                                        .strong()
+                                        .size(9.5),
+                                )
+                                .fill(Color32::from_rgb(110, 195, 255)),
+                            )
+                        } else {
+                            ui.add(egui::Button::new(RichText::new(label).size(9.5)))
+                        };
+                        if resp.clicked() {
+                            match label {
+                                "[Bots]" => st.map_show_bots = !st.map_show_bots,
+                                "[Ores]" => st.map_show_ores = !st.map_show_ores,
+                                _ => st.map_show_forests = !st.map_show_forests,
+                            }
+                        }
+                    }
+                    if colony.rally_tile.is_some() {
+                        let clear = ui
+                            .button(
+                                RichText::new("[Clear Rally]")
+                                    .color(Color32::from_rgb(255, 150, 220))
+                                    .size(9.5),
+                            )
+                            .on_hover_text("Remove the Rally Banner");
+                        if clear.clicked() {
+                            st.rally_request = Some(None);
+                        }
+                    }
+                    let sat_count = colony.recon_satellites;
+                    let max_sats = crate::sim::MAX_RECON_SATELLITES;
+                    let can_sat = sat_count < max_sats && colony.can_launch_observer().is_ok();
+                    let sat_lbl = format!("[Observer {sat_count}/{max_sats}]");
+                    let sat_tip = if sat_count >= max_sats {
+                        "All 3 Orbital Recon Satellites are actively scanning this world"
+                    } else if can_sat {
+                        "Launch an Orbital Observer Rocket (4 IronIngot + 4 StoneBrick) into polar orbit to scan this planet's fog"
+                    } else {
+                        "Needs Metallurgy + ResearchLab + 4 IronIngot + 4 StoneBrick"
+                    };
+                    if ui
+                        .add_enabled(
+                            can_sat,
+                            egui::Button::new(
+                                RichText::new(sat_lbl)
+                                    .color(if can_sat {
+                                        Color32::from_rgb(120, 240, 255)
+                                    } else {
+                                        Color32::from_rgb(130, 145, 165)
+                                    })
+                                    .size(9.5),
+                            ),
+                        )
+                        .on_hover_text(sat_tip)
+                        .clicked()
+                    {
+                        st.launch_recon_satellite_request = true;
+                    }
+                });
+                ui.label(
+                    RichText::new("LMB: rotate globe - RMB: rally banner")
+                        .color(Color32::from_rgb(145, 162, 185))
+                        .size(9.5),
+                );
+            });
+        });
+    if !st.minimap_fullscreen {
+        all_edge_resize_handles(
+            ctx,
+            globe_id,
+            globe_resp.as_ref(),
+            egui::Order::Foreground,
+            egui::vec2(220.0, 140.0),
+            screen_rect.size(),
+            st,
+        );
+    }
+}
+

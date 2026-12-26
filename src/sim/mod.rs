@@ -593,6 +593,9 @@ pub struct Colony {
     pub discovered: Vec<u8>,
     /// Set when discovery changes so the renderer uploads the atlas once.
     pub fog_dirty: bool,
+    /// Cached discovered tiles bordering undiscovered cardinal neighbors.
+    pub fog_frontier_cache: Vec<TileCoord>,
+    pub fog_frontier_dirty: bool,
     /// Monotonic revision used by the CPU minimap cache.
     pub fog_epoch: u64,
     /// Cube faces whose first discovered tile has already paid exploration science.
@@ -863,6 +866,8 @@ impl Colony {
             world,
             discovered: vec![0u8; 6 * FACE_TILES],
             fog_dirty: true,
+            fog_frontier_cache: Vec::new(),
+            fog_frontier_dirty: true,
             fog_epoch: 0,
             explored_faces_rewarded: 1 << (core_tile.face as u8),
             discovered_landmarks_mask: 0,
@@ -964,6 +969,7 @@ impl Colony {
             col.next_bot_id += 1;
         }
         col.reveal_disc(core_tile, 20, 255);
+        col.refresh_fog_frontier_cache();
         col
     }
 
@@ -1086,6 +1092,31 @@ impl Colony {
             .filter(|node| self.is_tile_discovered(node.tile))
     }
 
+    /// Rebuild the scouting frontier only after discovery has changed.
+    pub fn refresh_fog_frontier_cache(&mut self) {
+        if !self.fog_frontier_dirty {
+            return;
+        }
+        self.fog_frontier_cache.clear();
+        for face in crate::voxel::Face::ALL {
+            for u in 0..crate::voxel::FACE_N {
+                for v in 0..crate::voxel::FACE_N {
+                    let tile = TileCoord::new(face, u, v);
+                    if self.is_tile_discovered(tile)
+                        && [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)]
+                            .iter()
+                            .any(|&(du, dv)| {
+                                !self.is_tile_discovered(step_tile(tile, du, dv))
+                            })
+                    {
+                        self.fog_frontier_cache.push(tile);
+                    }
+                }
+            }
+        }
+        self.fog_frontier_dirty = false;
+    }
+
     /// Gradually reveal a circular patch, including across cube-face seams.
     pub fn reveal_disc(&mut self, center: TileCoord, radius: i32, step_amount: u8) {
         let radius = radius.max(0);
@@ -1107,6 +1138,7 @@ impl Colony {
                 if new != old {
                     self.discovered[tile.index()] = new;
                     self.fog_dirty = true;
+                    self.fog_frontier_dirty = true;
                     self.fog_epoch = self.fog_epoch.wrapping_add(1);
                 }
             }
@@ -1229,6 +1261,7 @@ impl Colony {
                 }
             }
         }
+        self.refresh_fog_frontier_cache();
     }
 
     /// Place a building if affordable + tech-gated. Returns the placed record.

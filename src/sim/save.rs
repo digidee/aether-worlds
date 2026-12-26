@@ -300,6 +300,8 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         world,
         discovered,
         fog_dirty: true,
+        fog_frontier_cache: Vec::new(),
+        fog_frontier_dirty: true,
         fog_epoch,
         explored_faces_rewarded: snap.explored_faces_rewarded,
         discovered_landmarks_mask: snap.discovered_landmarks_mask,
