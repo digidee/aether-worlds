@@ -2952,6 +2952,45 @@ pub fn build_scene_instances(
         };
         push_model(&mut models, ModelId::for_bot(b.kind), bot_mat, tint, em);
 
+        // M28 visual speciation: high physical genes add readable anatomy.
+        if b.genome.strength >= 1.25 {
+            for side in [-1.0, 1.0] {
+                push_box_local(
+                    &mut insts,
+                    frame,
+                    [side * 0.34, 0.24, 0.0],
+                    [0.20, 0.30, 0.42],
+                    [0.88, 0.58, 0.18],
+                    [0.0; 3],
+                    0.0,
+                );
+            }
+        }
+        if b.genome.speed >= 1.25 {
+            let cyan = [0.18, 0.95, 1.25];
+            push_box_local(
+                &mut insts,
+                frame,
+                [0.0, 0.10, -0.46],
+                [0.12, 0.48, 0.24],
+                cyan,
+                cyan,
+                1.2,
+            );
+        }
+        if b.genome.mining_power >= 1.25 {
+            let amber = [1.35, 0.72, 0.15];
+            push_box_local(
+                &mut insts,
+                frame,
+                [0.36, 0.44, 0.08],
+                [0.30, 0.10, 0.12],
+                amber,
+                amber,
+                1.2,
+            );
+        }
+
         if b.mining_accum > 0.01
             && let Some(target) = b.target
         {
@@ -4962,6 +5001,31 @@ mod tests {
                     && (i.emissive[1] - 0.42 * 0.25).abs() < 1e-3
             }),
             "smelter ember glow missing"
+        );
+    }
+
+    #[test]
+    fn visual_speciation_adds_chassis_accents_for_evolved_traits() {
+        let mut base = Colony::new(28);
+        base.bots.truncate(1);
+        base.bots[0].genome = crate::sim::bot::BotGenome::random_starter(28, 0);
+        base.bots[0].genome.speed = 1.0;
+        base.bots[0].genome.mining_power = 1.0;
+        base.bots[0].genome.strength = 1.0;
+        base.bots[0].genome.longevity = 1.0;
+        let (base_insts, _) = build_scene_instances(&base, Vec3::ZERO, true);
+
+        let mut evolved = base.clone();
+        evolved.bots[0].genome.strength = 1.4;
+        evolved.bots[0].genome.speed = 1.4;
+        evolved.bots[0].genome.mining_power = 1.4;
+        let (evolved_insts, _) = build_scene_instances(&evolved, Vec3::ZERO, true);
+
+        assert!(
+            evolved_insts.len() > base_insts.len(),
+            "evolved bot should emit speciation armor/thruster/drill accents ({} vs {})",
+            evolved_insts.len(),
+            base_insts.len()
         );
     }
 }

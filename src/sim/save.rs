@@ -21,7 +21,7 @@ use crate::sim::bot::Bot;
 use crate::sim::buildings::{Blueprint, Placed};
 use crate::sim::economy::Stockpile;
 use crate::sim::tools::ToolInventory;
-use crate::sim::{Colony, EvoSample, PlanetRecord, WorldEra};
+use crate::sim::{Colony, EvoSample, PlanetRecord, SelectionPressure, WorldEra};
 use crate::sim::tech::TechTree;
 use crate::voxel::{BiomeLandmark, FACE_TILES, PlanetTheme, TileCoord, World, block::Block};
 
@@ -107,6 +107,8 @@ pub struct ColonySnapshot {
     pub era_ticks: u64,
     pub rally_tile: Option<TileCoord>,
     pub favored_species: Option<String>,
+    #[serde(default)]
+    pub selection_pressure: SelectionPressure,
     // ---- M21 space program (Age V) ----
     #[serde(default)]
     pub starship_stage: u8,
@@ -184,6 +186,7 @@ impl ColonySnapshot {
             era_ticks: colony.era_ticks,
             rally_tile: colony.rally_tile,
             favored_species: colony.favored_species.clone(),
+            selection_pressure: colony.selection_pressure,
             starship_stage: colony.starship_stage,
             starship_launched: colony.starship_launched,
             starship_crew: colony.starship_crew.clone(),
@@ -298,6 +301,7 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         era_ticks: snap.era_ticks,
         rally_tile: snap.rally_tile,
         favored_species: snap.favored_species,
+        selection_pressure: snap.selection_pressure,
         // Per-tick FX state + counters start fresh on load.
         energy_arcs: Vec::new(),
         sawmill_runs: 0,

@@ -183,6 +183,15 @@ impl WorldEra {
         }
     }
 
+    /// M28: solar surge multiplies the complete Charger output, including
+    /// the dynasty Dyson multiplier applied by the caller.
+    pub fn charger_surge_mult(self) -> f32 {
+        match self {
+            WorldEra::SolarFlare => 1.40,
+            _ => 1.0,
+        }
+    }
+
     /// Ecology regrowth attempts multiplier (BloomRain: forests boom).
     pub fn regrowth_mult(self) -> u32 {
         match self {
@@ -206,6 +215,47 @@ impl WorldEra {
             .position(|&e| e == self)
             .unwrap_or(0);
         ERA_ORDER[(i + 1) % ERA_ORDER.len()]
+    }
+}
+
+/// M28: heritable trait favored by the Evolution Lab's breeding pressure.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum SelectionPressure {
+    #[default]
+    Balanced,
+    Speed,
+    Mining,
+    Hauling,
+    Longevity,
+}
+
+impl SelectionPressure {
+    pub const ALL: [Self; 5] = [
+        Self::Balanced,
+        Self::Speed,
+        Self::Mining,
+        Self::Hauling,
+        Self::Longevity,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Balanced => "Balanced",
+            Self::Speed => "Speed",
+            Self::Mining => "Mining",
+            Self::Hauling => "Hauling",
+            Self::Longevity => "Longevity",
+        }
+    }
+
+    pub fn fitness_weight(self, g: &BotGenome) -> f32 {
+        match self {
+            Self::Balanced => 1.0,
+            Self::Speed => 0.6 + g.speed * 0.85,
+            Self::Mining => 0.6 + g.mining_power * 0.85,
+            Self::Hauling => 0.6 + g.strength * 0.85,
+            Self::Longevity => 0.6 + g.longevity * 0.85,
+        }
     }
 }
 
@@ -542,6 +592,8 @@ pub struct Colony {
     /// M19 selective breeding: favored lineage (`BotGenome::species_name`);
     /// parents of that species get TRIPLE-weighted in `breed_offspring`.
     pub favored_species: Option<String>,
+    /// M28: trait emphasized by tournament selection pressure.
+    pub selection_pressure: SelectionPressure,
     /// M19 live energy-transfer arcs for the 3D beam FX (Pass B):
     /// `(source_tile, bot_tile, is_charger)` — true = Charger/CityHub
     /// recharge, false = teammate energy share. Cleared per tick,
@@ -599,6 +651,7 @@ pub struct Colony {
 
 #[allow(dead_code)]
 impl Colony {
+    pub const SPLICE_COST: [(Resource, u32); 2] = [(Resource::Planks, 6), (Resource::IronIngot, 2)];
     pub const DYSON_MAX_NODES: u32 = 24;
     pub const DYSON_NODE_COST: [(Resource, u32); 2] =
         [(Resource::IronIngot, 6), (Resource::AetherCell, 4)];
@@ -740,6 +793,7 @@ impl Colony {
             filled_tiles: std::collections::HashSet::new(),
             era: WorldEra::default(),
             era_ticks: 0,
+            selection_pressure: SelectionPressure::Balanced,
             rally_tile: None,
             favored_species: None,
             energy_arcs: Vec::new(),
@@ -1308,6 +1362,7 @@ impl Colony {
         col.conquered_biomes = conquered_biomes;
         col.planet_history = planet_history;
         col.dyson_nodes = self.dyson_nodes;
+        col.selection_pressure = self.selection_pressure;
         let has_cryo_cells = col.has_relic(PlanetTheme::FrozenAlpine);
         for bot in &mut col.bots {
             Self::apply_spawned_bot_relics(bot, has_cryo_cells);
@@ -1607,6 +1662,80 @@ impl Colony {
         self.bots.push(baby);
         self.births_total += 1;
         self.max_generation = self.max_generation.max(parent_generation + 1);
+        Ok(id)
+    }
+
+    /// M28: spend resources to splice two living parents into a hybrid with
+    /// a small vigor bonus on their strongest physical trait.
+    pub fn splice_bots(&mut self, parent_a_id: u32, parent_b_id: u32) -> Result<u32, String> {
+        if parent_a_id == parent_b_id {
+            return Err("Splice requires two distinct parents".to_string());
+        }
+        if self.bots.len() >= crate::sim::actions::BOT_CAP {
+            return Err(format!(
+                "Splice requires available bot capacity ({})",
+                crate::sim::actions::BOT_CAP
+            ));
+        }
+        if !Self::SPLICE_COST
+            .iter()
+            .all(|&(resource, amount)| self.stockpile.has(resource, amount))
+        {
+            return Err("Splice needs 6 Planks + 2 IronIngot".to_string());
+        }
+        let parent_a = self
+            .bots
+            .iter()
+            .find(|bot| bot.id == parent_a_id)
+            .ok_or_else(|| format!("Parent A {parent_a_id} not found"))?;
+        let parent_b = self
+            .bots
+            .iter()
+            .find(|bot| bot.id == parent_b_id)
+            .ok_or_else(|| format!("Parent B {parent_b_id} not found"))?;
+        let (genome_a, genome_b) = (parent_a.genome, parent_b.genome);
+        let generation = parent_a.generation.max(parent_b.generation) + 1;
+        for &(resource, amount) in &Self::SPLICE_COST {
+            self.stockpile.remove(resource, amount);
+        }
+        let id = self.next_bot_id;
+        self.next_bot_id += 1;
+        let mut genome = BotGenome::breed(
+            genome_a,
+            genome_b,
+            self.seed ^ (self.tick_count << 3) ^ id as u64 ^ 0x5A1CE,
+        );
+        let strongest = [
+            (0, genome_a.speed.max(genome_b.speed)),
+            (1, genome_a.mining_power.max(genome_b.mining_power)),
+            (2, genome_a.strength.max(genome_b.strength)),
+            (3, genome_a.longevity.max(genome_b.longevity)),
+        ]
+        .into_iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+        match strongest {
+            0 => genome.speed += 0.04,
+            1 => genome.mining_power += 0.04,
+            2 => genome.strength += 0.04,
+            _ => genome.longevity += 0.04,
+        }
+        genome.sanitize();
+        let tile = self.bot_spawn_tile_near(self.core_tile, id as usize);
+        let mut hybrid = Bot::spawn(
+            id,
+            BotKind::Miner,
+            tile,
+            self.tools.effective(),
+            generation,
+            genome,
+            self.sculpt_epoch,
+        );
+        Self::apply_spawned_bot_relics(&mut hybrid, self.has_relic(PlanetTheme::FrozenAlpine));
+        self.bots.push(hybrid);
+        self.births_total += 1;
+        self.max_generation = self.max_generation.max(generation);
         Ok(id)
     }
 
@@ -1925,6 +2054,7 @@ impl Colony {
         // M26: collectors accelerate ChargingStation output by the same
         // dynasty-wide multiplier exposed to the HUD.
         let dyson_charge = (30.0 + self.era.charger_bonus())
+            * self.era.charger_surge_mult()
             * (self.dyson_speed_bonus() - 1.0);
         if dyson_charge > 0.0 {
             let chargers: Vec<TileCoord> = self
@@ -2302,10 +2432,11 @@ impl Colony {
             let fav = self.favored_species.clone();
             let weight = |(f, _, g): &(f32, u32, BotGenome)| -> f32 {
                 let base = f.max(0.0) + 1.0;
+                let pressure = self.selection_pressure.fitness_weight(g);
                 if fav.as_deref().is_some_and(|s| g.species_name() == s) {
-                    base * 3.0
+                    base * pressure * 3.0
                 } else {
-                    base
+                    base * pressure
                 }
             };
             let total: f32 = pool.iter().map(weight).sum();
@@ -2500,6 +2631,13 @@ impl Colony {
         let mut hit_zero = 0u32;
         let bio_eng = self.tech.researched.contains(&Tech::BioEngineering);
         let burn_mult = if bio_eng { 0.75 } else { 1.0 };
+        let geothermal_vents: Vec<TileCoord> = self
+            .world
+            .landmarks
+            .iter()
+            .filter(|landmark| landmark.kind == crate::voxel::LandmarkKind::GeothermalVent)
+            .map(|landmark| landmark.tile)
+            .collect();
         for bot in &mut self.bots {
             bot.age = bot.age.saturating_add(1);
             bot.repro_cooldown = bot.repro_cooldown.saturating_sub(1);
@@ -2507,7 +2645,15 @@ impl Colony {
             let on_road = roads.contains(&bot.tile)
                 || ramps.contains(&bot.tile)
                 || self.tunnels.contains_key(&bot.tile);
-            let burn = bot.metabolic_burn_on(&self.world, on_road, self.era.offroad_drain_mult())
+            let burn = bot
+                .metabolic_burn_on_era(
+                    &self.world,
+                    on_road,
+                    self.era,
+                    geothermal_vents
+                        .iter()
+                        .any(|&vent| bot.tile.face_dist(vent) <= 5),
+                )
                 * burn_mult;
             bot.energy = (bot.energy - burn).max(0.0);
             if bot.kind.harvests() && before > 0.0 && bot.energy <= 0.0 {
@@ -5092,5 +5238,35 @@ mod tests {
         assert_eq!(colony.planet_history, current.planet_history);
         assert_eq!(colony.dynasty, current.dynasty);
         assert_eq!(current.deploy_to_new_planet(28, PlanetTheme::Archipelago).dyson_nodes, 7);
+    }
+
+    #[test]
+    fn selection_pressure_and_gene_splicing_work_with_real_costs() {
+        let mut colony = Colony::new(28);
+        let mut fast = BotGenome::random_starter(28, 0);
+        fast.speed = 1.5;
+        fast.mining_power = 0.9;
+        let mut slow = BotGenome::random_starter(28, 1);
+        slow.speed = 0.75;
+        slow.mining_power = 1.5;
+        assert!(SelectionPressure::Speed.fitness_weight(&fast) > SelectionPressure::Speed.fitness_weight(&slow));
+        assert!(SelectionPressure::Mining.fitness_weight(&slow) > SelectionPressure::Mining.fitness_weight(&fast));
+
+        let id_a = colony.bots[0].id;
+        let id_b = colony.bots[1].id;
+        // Same parent rejected.
+        assert!(colony.splice_bots(id_a, id_a).is_err());
+        // Missing resources rejected.
+        assert!(colony.splice_bots(id_a, id_b).is_err());
+
+        colony.stockpile.add(Resource::Planks, 6);
+        colony.stockpile.add(Resource::IronIngot, 2);
+        let before_bots = colony.bots.len();
+        let new_id = colony.splice_bots(id_a, id_b).expect("splice hybrid");
+        assert_eq!(colony.bots.len(), before_bots + 1);
+        assert_eq!(colony.stockpile.get(Resource::Planks), 0);
+        assert_eq!(colony.stockpile.get(Resource::IronIngot), 0);
+        let hybrid = colony.bots.iter().find(|b| b.id == new_id).expect("hybrid present");
+        assert!(hybrid.generation >= 2);
     }
 }

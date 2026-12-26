@@ -589,6 +589,11 @@ pub struct HudState {
     // ---- M15 evolution lab & bot roster ----
     /// Evolution Lab window toggle (live trait chart + active strains).
     pub evo_graph_open: bool,
+    /// M28 Evolution Lab controls consumed by the app.
+    pub selection_pressure_request: Option<crate::sim::SelectionPressure>,
+    pub splice_parent_a: Option<u32>,
+    pub splice_parent_b: Option<u32>,
+    pub splice_request: Option<(u32, u32)>,
     /// Right-hand Bot Roster overview panel toggle (expanded by default).
     pub roster_open: bool,
     /// Active sort column for the right-hand Bot Roster.
@@ -2741,6 +2746,64 @@ fn evo_lab_window(ctx: &egui::Context, colony: &Colony, st: &mut HudState) {
                 if fb.clicked() {
                     st.favor_species_request = Some(name.to_string());
                 }
+            }
+
+            // ---- M28 selection pressure + two-parent gene splicer ----
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Selection Pressure");
+                for pressure in crate::sim::SelectionPressure::ALL {
+                    if toggle_btn(ui, colony.selection_pressure == pressure, pressure.name())
+                        .clicked()
+                    {
+                        st.selection_pressure_request = Some(pressure);
+                    }
+                }
+            });
+            ui.label("Gene Splicer");
+            let mut candidates: Vec<_> = colony.bots.iter().collect();
+            candidates.sort_by(|a, b| b.fitness().total_cmp(&a.fitness()));
+            for bot in candidates.into_iter().take(6) {
+                ui.horizontal(|ui| {
+                    ui.label(format!("#{} G{} fit {}", bot.id, bot.generation, bot.fitness() as u32));
+                    if ui.small_button("[A]").clicked() {
+                        st.splice_parent_a = Some(bot.id);
+                    }
+                    if ui.small_button("[B]").clicked() {
+                        st.splice_parent_b = Some(bot.id);
+                    }
+                });
+            }
+            ui.label(format!(
+                "Parent A: {} | Parent B: {}",
+                st.splice_parent_a
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                st.splice_parent_b
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "-".to_string())
+            ));
+            let distinct_living_parents = match (st.splice_parent_a, st.splice_parent_b) {
+                (Some(a), Some(b)) => {
+                    a != b
+                        && colony.bots.iter().any(|bot| bot.id == a)
+                        && colony.bots.iter().any(|bot| bot.id == b)
+                }
+                _ => false,
+            };
+            let can_splice = distinct_living_parents
+                && crate::sim::Colony::SPLICE_COST
+                    .iter()
+                    .all(|&(resource, amount)| colony.stockpile.has(resource, amount));
+            if ui
+                .add_enabled(
+                    can_splice,
+                    egui::Button::new("[Splice Hybrid (6 Planks + 2 IronIngot)]"),
+                )
+                .clicked()
+                && let (Some(a), Some(b)) = (st.splice_parent_a, st.splice_parent_b)
+            {
+                st.splice_request = Some((a, b));
             }
         });
     all_edge_resize_handles(
@@ -6175,6 +6238,10 @@ impl Default for HudState {
             selected_tile: None,
             selected_bot: None,
             evo_graph_open: false,
+            selection_pressure_request: None,
+            splice_parent_a: None,
+            splice_parent_b: None,
+            splice_request: None,
             roster_open: true,
             roster_sort: BotSort::Score,
             insights_cache: InsightsCache::default(),

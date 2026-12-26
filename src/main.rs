@@ -1156,6 +1156,51 @@ impl App {
                 "[Manual]",
             );
         }
+        if let Some(pressure) = std::mem::take(&mut self.hud.selection_pressure_request) {
+            self.colony.selection_pressure = pressure;
+            self.note_action(
+                &ActionResult {
+                    executed: true,
+                    label: format!("Selection pressure: {}", pressure.name()),
+                    tile: Some(self.colony.core_tile),
+                    feed: Some(FeedKind::Bot),
+                },
+                "[Manual]",
+            );
+        }
+        if let Some((parent_a, parent_b)) = std::mem::take(&mut self.hud.splice_request) {
+            match self.colony.splice_bots(parent_a, parent_b) {
+                Ok(new_id) => {
+                    self.audio.trigger(audio::Sfx::TechUnlock);
+                    let hybrid = self
+                        .colony
+                        .bots
+                        .iter()
+                        .find(|bot| bot.id == new_id)
+                        .expect("spliced hybrid exists");
+                    self.note_action(
+                        &ActionResult {
+                            executed: true,
+                            label: format!(
+                                "Spliced #{parent_a} + #{parent_b} -> #{new_id} (Gen {})",
+                                hybrid.generation
+                            ),
+                            tile: Some(hybrid.tile),
+                            feed: Some(FeedKind::Bot),
+                        },
+                        "[Manual]",
+                    );
+                    self.hud.splice_parent_a = None;
+                    self.hud.splice_parent_b = None;
+                }
+                Err(reason) => self.hud.build_reason = Some(reason),
+            }
+        }
+        for pin in [&mut self.hud.splice_parent_a, &mut self.hud.splice_parent_b] {
+            if pin.is_some_and(|id| !self.colony.bots.iter().any(|bot| bot.id == id)) {
+                *pin = None;
+            }
+        }
         if std::mem::take(&mut self.hud.save_request) {
             let path = sim::save::default_save_path();
             match sim::save::save_colony(&self.colony, &path) {

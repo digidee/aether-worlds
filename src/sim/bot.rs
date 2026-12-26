@@ -507,6 +507,31 @@ impl Bot {
         }
     }
 
+    /// M28 era hazards: flare adds 20% to its existing off-road penalty;
+    /// DeepFrost adds a 30% cold penalty, halved by roads or vent shelter.
+    pub fn metabolic_burn_on_era(
+        &self,
+        world: &crate::voxel::World,
+        on_road: bool,
+        era: crate::sim::WorldEra,
+        geothermal_shelter: bool,
+    ) -> f32 {
+        let offroad_drain_mult = match era {
+            crate::sim::WorldEra::SolarFlare => {
+                1.0 + (era.offroad_drain_mult() - 1.0) * 1.20
+            }
+            crate::sim::WorldEra::DeepFrost => {
+                if on_road || geothermal_shelter {
+                    1.15
+                } else {
+                    1.30
+                }
+            }
+            _ => 1.0,
+        };
+        self.metabolic_burn_on(world, on_road, offroad_drain_mult)
+    }
+
     /// M14 delivered value per tick alive (age floored at 25 so a freshly
     /// spawned bot is not rewarded for one lucky deposit).
     pub fn efficiency(&self) -> f32 {
@@ -1735,8 +1760,8 @@ fn recharge_tick(colony: &mut crate::sim::Colony) {
     if chargers.is_empty() && hubs.is_empty() {
         return;
     }
-    // M19: era-scaled Charger output (SolarFlare: 30 + 10 = +40/tick).
-    let charger_rate = 30.0 + colony.era.charger_bonus();
+    // M28: the complete solar-surge output, also used by Dyson collectors.
+    let charger_rate = (30.0 + colony.era.charger_bonus()) * colony.era.charger_surge_mult();
     for bot in &mut colony.bots {
         let mut charge = 0.0f32;
         let mut arc_src: Option<(TileCoord, bool)> = None; // (source, from_charger)
