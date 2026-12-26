@@ -703,14 +703,14 @@ impl RightHudLayout {
         let globe_y = bottom_y - globe_h;
 
         let remaining_h = (globe_y - gap - top_y).max(200.0);
-        let civ_outer_h = (remaining_h * 0.50).clamp(155.0, 390.0);
+        let civ_outer_h = (remaining_h * 0.50).clamp(155.0, 560.0);
         let civ_total_h = (civ_outer_h - 44.0).max(110.0);
-        let civ_scroll_max_h = (civ_outer_h - 140.0).max(52.0);
+        let civ_scroll_max_h = (civ_outer_h - 136.0).max(52.0);
 
         let roster_y = top_y + civ_outer_h + gap;
         let roster_outer_h = (globe_y - gap - roster_y).max(110.0);
-        let roster_total_h = (roster_outer_h - 48.0).max(64.0);
-        let roster_scroll_max_h = (roster_outer_h - 144.0).max(28.0);
+        let roster_total_h = (roster_outer_h - 56.0).max(56.0);
+        let roster_scroll_max_h = (roster_outer_h - 148.0).max(28.0);
 
         Self {
             top_y,
@@ -1317,15 +1317,13 @@ pub fn draw(
     let layout = RightHudLayout::compute(hud_rect);
     let mut civ_win = egui::Window::new("CIV SCORE")
         .id(egui::Id::unique("civ_score_card"))
-        .resizable(true)
+        .resizable(false)
         .movable(true)
         .collapsible(true)
         .frame(panel())
         .default_pos(egui::pos2(layout.col1_x, layout.top_y))
         .default_width(layout.col1_w)
-        .min_width(layout.col1_w)
-        .max_width(layout.col1_w)
-        .max_height(layout.civ_total_h)
+        .fixed_size(egui::vec2(layout.col1_w, layout.civ_total_h))
         .order(egui::Order::Foreground)
         .fade_in(false);
     if st.hud_reflow_frame {
@@ -3045,15 +3043,13 @@ fn bot_roster_card(
 
     let mut roster_win = egui::Window::new("BOT ROSTER")
         .id(egui::Id::unique("bot_roster_card"))
-        .resizable(true)
+        .resizable(false)
         .movable(true)
         .collapsible(true)
         .frame(panel())
         .default_pos(egui::pos2(layout.col1_x, layout.roster_y))
         .default_width(layout.col1_w)
-        .min_width(layout.col1_w)
-        .max_width(layout.col1_w)
-        .max_height(layout.roster_total_h)
+        .fixed_size(egui::vec2(layout.col1_w, layout.roster_total_h))
         .order(egui::Order::Foreground)
         .fade_in(false);
     if st.hud_reflow_frame {
@@ -6045,11 +6041,23 @@ mod tests {
             draw(&ctx, &colony, &mut st, 10.0, glam::Vec3::Y);
             let _ = ctx.end_pass();
         }
+        let civ_h_720 = ctx
+            .memory(|mem| mem.area_rect(egui::Id::unique("civ_score_card")))
+            .expect("civ_score_card rect at 720p")
+            .height();
         for _ in 0..3 {
             ctx.begin_pass(make_input(1920.0, 1080.0));
             draw(&ctx, &colony, &mut st, 10.0, glam::Vec3::Y);
             let _ = ctx.end_pass();
         }
+        let civ_h_1080 = ctx
+            .memory(|mem| mem.area_rect(egui::Id::unique("civ_score_card")))
+            .expect("civ_score_card rect at 1080p")
+            .height();
+        assert!(
+            civ_h_1080 > civ_h_720 + 60.0,
+            "CIV SCORE should auto-expand in height on 1080p: 720p={civ_h_720}, 1080p={civ_h_1080}"
+        );
         let names = [
             "civ_score_card",
             "bot_roster_card",
