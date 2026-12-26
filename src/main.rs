@@ -333,10 +333,12 @@ impl App {
         let time = render::scene_time(&self.colony);
         if self.cam.dist < render::camera::GALAXY_ALTITUDE {
             self.cam.zoom_preset(render::camera::PRESET_GALAXY);
+            self.cam.glide_to_dir(Vec3::Y);
             self.cam.system_offset_target =
                 Some(self.galaxy.unified_world_pos(Vec3::ZERO, time));
         } else {
             self.cam.zoom_preset(render::camera::PRESET_SURFACE);
+            self.cam.glide_to_dir(tile_normal(self.colony.core_tile));
             self.cam.system_offset_target = Some(Vec3::ZERO);
         }
     }
@@ -1491,7 +1493,7 @@ impl App {
                     .colony
                     .launchpad_tile()
                     .unwrap_or(self.colony.core_tile);
-                self.cam.focus_dir = tile_normal(pad);
+                self.cam.set_focus_dir(tile_normal(pad));
                 self.cam.system_offset = Vec3::ZERO;
                 self.cam.system_offset_target = Some(Vec3::ZERO);
                 self.cam.dist = 78.0;
@@ -1758,7 +1760,7 @@ impl App {
                 .colony
                 .launchpad_tile()
                 .unwrap_or(self.colony.core_tile);
-            self.cam.focus_dir = tile_normal(pad);
+            self.cam.set_focus_dir(tile_normal(pad));
             self.cam.system_offset = Vec3::ZERO;
             self.cam.system_offset_target = Some(Vec3::ZERO);
             self.cam.dist = 78.0;
@@ -2350,7 +2352,7 @@ impl ApplicationHandler for App {
         self.window = Some(window);
         self.sim_tick_acc = 0.0;
         // Camera anchored on the colony core (+Y pole = Colony Core).
-        self.cam.focus_dir = tile_normal(self.colony.core_tile);
+        self.cam.set_focus_dir(tile_normal(self.colony.core_tile));
         self.cam.dist = render::camera::PRESET_SURFACE;
     }
 
@@ -2921,11 +2923,9 @@ impl ApplicationHandler for App {
             if self.hud.follow_ai {
                 self.hud.follow_ai = false;
             }
-            if self.galaxy_mode
-                || render::camera::focus_blend(self.cam.dist) >= 0.5
-            {
-                // Space-mode WASD orbits the planet — A/D yaw HORIZONTALLY,
-                // W/S tilts pitch.
+            if self.galaxy_mode {
+                // Galaxy-mode WASD orbits the upright star system -- A/D yaw
+                // HORIZONTALLY, W/S tilts pitch.
                 self.cam.rotate(-rgt * 1.6 * dt, fwd * 1.2 * dt);
             } else {
                 self.cam.pan(fwd, rgt, dt);

@@ -124,6 +124,63 @@ impl Default for OrbitCamera {
 }
 
 impl OrbitCamera {
+    /// Re-orthogonalize `(focus_dir, north, east)` into a right-handed unit
+    /// basis so parallel transport or direct `focus_dir` updates never drift
+    /// or produce NaN frames.
+    pub fn reorthonormalize(&mut self) {
+        self.focus_dir = if self.focus_dir.is_finite() && self.focus_dir.length_squared() > 1e-8 {
+            self.focus_dir.normalize()
+        } else {
+            Vec3::Y
+        };
+        let mut east = self.east - self.focus_dir * self.east.dot(self.focus_dir);
+        if !east.is_finite() || east.length_squared() < 1e-6 {
+            let fallback = if self.focus_dir.y.abs() < 0.9 {
+                Vec3::Y
+            } else {
+                Vec3::X
+            };
+            east = fallback - self.focus_dir * fallback.dot(self.focus_dir);
+        }
+        self.east = east.normalize();
+        self.north = self.focus_dir.cross(self.east).normalize();
+    }
+
+    /// Safely snap `focus_dir` to a unit direction while keeping `(north, east)`
+    /// strictly orthonormal.
+    pub fn set_focus_dir(&mut self, dir: Vec3) {
+        if dir.is_finite() && dir.length_squared() > 1e-8 {
+            self.focus_dir = dir.normalize();
+            self.reorthonormalize();
+        }
+    }
+
+    /// Rotate `focus_dir` smoothly toward `target` by `blend` in `[0, 1]`,
+    /// parallel-transporting `north` and `east` safely even when antipodal.
+    fn slerp_focus_toward(&mut self, target: Vec3, blend: f32) -> bool {
+        let t = target.normalize();
+        let dot = self.focus_dir.dot(t).clamp(-1.0, 1.0);
+        let angle = dot.acos();
+        if angle < 0.01 {
+            self.focus_dir = t;
+            self.reorthonormalize();
+            return true;
+        }
+        let cross = self.focus_dir.cross(t);
+        let axis = if cross.length_squared() > 1e-8 {
+            cross.normalize()
+        } else {
+            // Antipodal (angle ~= PI): rotate cleanly around local east.
+            self.east.normalize_or(Vec3::X)
+        };
+        let rot = glam::Quat::from_axis_angle(axis, angle * blend);
+        self.focus_dir = (rot * self.focus_dir).normalize();
+        self.north = (rot * self.north).normalize();
+        self.east = (rot * self.east).normalize();
+        self.reorthonormalize();
+        false
+    }
+
     /// Surface point under `focus_dir` (planet centre = origin).
     pub fn surface_point(&self) -> Vec3 {
         self.focus_dir * GLIDE_R
@@ -261,10 +318,10 @@ impl OrbitCamera {
 
     /// Primary-mouse-button drag to turn the 360° globe smoothly under the
     /// cursor (grab-and-pull parallel transport on the sphere; orbits when
-    /// zoomed out to globe/galaxy scale). Zero gimbal lock across poles.
+    /// zoomed out to galaxy scale). Zero gimbal lock across poles.
     pub fn drag_globe(&mut self, dx: f32, dy: f32) {
         self.focus_target = None;
-        if focus_blend(self.dist) >= 0.5 {
+        if self.dist >= GALAXY_ALTITUDE {
             self.orbit(dx, dy);
             return;
         }
@@ -284,6 +341,7 @@ impl OrbitCamera {
         self.focus_dir = (rot * self.focus_dir).normalize();
         self.north = (rot * self.north).normalize();
         self.east = (rot * self.east).normalize();
+        self.reorthonormalize();
     }
 
     /// Continuous logarithmic wheel zoom (dist clamped 16..3200): one smooth
@@ -359,20 +417,15 @@ impl OrbitCamera {
             }
         }
         if let Some(t) = self.focus_target {
-            let t = t.normalize();
-            let dot = self.focus_dir.dot(t).clamp(-1.0, 1.0);
-            let angle = dot.acos();
-            if angle < 0.01 {
-                // Snap: re-attach the basis via the residual rotation.
-                self.focus_dir = t;
+            if self.slerp_focus_toward(t, k) {
                 self.focus_target = None;
-            } else {
-                let axis = self.focus_dir.cross(t).normalize();
-                let rot = glam::Quat::from_axis_angle(axis, angle * k);
-                self.focus_dir = (rot * self.focus_dir).normalize();
-                self.north = (rot * self.north).normalize();
-                self.east = (rot * self.east).normalize();
             }
+        } else if self.dist >= GALAXY_ALTITUDE && self.focus_dir.dot(Vec3::Y) < 0.99999 {
+            // Keep Galaxy View aligned upright with ecliptic north (+Y) so
+            // zooming out from the southern hemisphere can never trap the
+            // player upside down.
+            let k_up = 1.0 - (-dt * 4.5).exp();
+            self.slerp_focus_toward(Vec3::Y, k_up);
         }
     }
 }
@@ -585,5 +638,34 @@ mod tests {
         }
         assert_eq!(c.shake_offset(), Vec3::ZERO);
         assert_eq!(c.eye(), clean_eye);
+    }
+
+    #[test]
+    fn antipodal_glide_and_galaxy_auto_upright_never_invert_or_nan() {
+        let mut c = OrbitCamera::default();
+        c.set_focus_dir(-Vec3::Y);
+        assert!((c.focus_dir - (-Vec3::Y)).length() < 1e-5);
+        // Antipodal Home glide from -Y to +Y must converge cleanly without NaN.
+        c.glide_to_dir(Vec3::Y);
+        for _ in 0..300 {
+            c.tick(0.05);
+            assert!(c.focus_dir.is_finite() && c.north.is_finite() && c.east.is_finite());
+        }
+        assert!((c.focus_dir - Vec3::Y).length() < 1e-3);
+
+        // Zooming out to Galaxy View while inverted must auto-level upright.
+        c.set_focus_dir(-Vec3::Y);
+        c.dist = PRESET_GALAXY;
+        for _ in 0..200 {
+            c.tick(0.05);
+            assert!(c.focus_dir.is_finite());
+        }
+        assert!((c.focus_dir - Vec3::Y).length() < 1e-3);
+
+        // LMB drag still turns the globe at planetary orbit (below galaxy view).
+        let before = c.focus_dir;
+        c.dist = 220.0;
+        c.drag_globe(40.0, 25.0);
+        assert!((c.focus_dir - before).length() > 1e-3);
     }
 }
