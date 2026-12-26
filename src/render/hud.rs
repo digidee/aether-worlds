@@ -268,13 +268,6 @@ pub fn build_check(colony: &Colony, kind: Building, tile: TileCoord) -> Option<S
         if !colony.has_orbital_rocketry() {
             return Some("Needs Orbital Rocketry".into());
         }
-        if colony.discovered_pct() < crate::sim::STARSHIP_EXPLORE_REQ_PCT {
-            return Some(format!(
-                "Explore {:.0}%/{:.0}% of planet",
-                colony.discovered_pct(),
-                crate::sim::STARSHIP_EXPLORE_REQ_PCT
-            ));
-        }
         if colony.count_or_planned(Building::Launchpad) > 0 {
             return Some("Max 1 Launchpad".into());
         }
@@ -2364,15 +2357,6 @@ pub fn draw(
                     colony.starship_stage.min(4),
                     st_num,
                     frac * 100.0
-                )
-            } else if colony.has_orbital_rocketry()
-                && colony.starship_stage == 0
-                && colony.discovered_pct() < crate::sim::STARSHIP_EXPLORE_REQ_PCT
-            {
-                format!(
-                    "Explore Planet: {:.0}% / {:.0}% for Launchpad",
-                    colony.discovered_pct(),
-                    crate::sim::STARSHIP_EXPLORE_REQ_PCT
                 )
             } else {
                 format!(

@@ -479,22 +479,28 @@ fn scatter_nodes(
                     place_node(world, t, Block::Stone);
                     continue;
                 }
-                // Iron veins: rocky hills/highlands + noise patches.
-                if (h >= 10 && (tune.iron_lo..tune.iron_hi).contains(&(hsh % 100)))
-                    || (h >= 7
-                        && iron_n.get([p[0] * 2.0, p[1] * 2.0, p[2] * 2.0]) > iron_noise_min
-                        && hsh.is_multiple_of(3))
+                // Iron veins: rocky hills/highlands + noise patches. Sparser on
+                // the home face (PosY) so late-game Iron requires expanding
+                // across seams onto neighboring faces of the globe.
+                let home_iron_sparse = face != Face::PosY || hsh.is_multiple_of(4);
+                if home_iron_sparse
+                    && ((h >= 10 && (tune.iron_lo..tune.iron_hi).contains(&(hsh % 100)))
+                        || (h >= 7
+                            && iron_n.get([p[0] * 2.0, p[1] * 2.0, p[2] * 2.0]) > iron_noise_min
+                            && hsh.is_multiple_of(3)))
                 {
                     place_node(world, t, Block::IronOre);
                     continue;
                 }
-                // M34: crystals are frontier-only. Halving the threshold keeps
-                // AetherDesert's 2x advantage over every other planet class.
+                // M34: crystals are frontier-only and spread across the outer
+                // faces of the globe (sparser on the home face rim so bots
+                // organically explore multiple hemispheres for Starship Aether).
+                let aether_stride = if face == Face::PosY { 9 } else { 3 };
                 if frontier
                     && h >= 8
                     && aether_n.get([p[0] * 1.5, p[1] * 1.5, p[2] * 1.5])
                         > tune.aether_min * 0.5
-                    && hsh.is_multiple_of(3)
+                    && hsh.is_multiple_of(aether_stride)
                 {
                     place_node(world, t, Block::AetherCore);
                 }
@@ -578,35 +584,54 @@ fn guarantee_starter_nodes(world: &mut World, seed: u64) {
     }
 }
 
-/// M34: guarantee 24 dry frontier crystals, prioritising the near frontier
-/// band at Chebyshev distance 20..28 from the landing core.
+/// Guarantee frontier AetherCore deposits spread across the entire 6-face
+/// globe: 6 on the far rim of PosY (Chebyshev 22..28) plus 4 on each of the
+/// 5 outer faces so colonies organically explore across the planet.
 fn guarantee_frontier_aether(world: &mut World, seed: u64) {
-    let mut candidates = Vec::new();
-    for &face in &Face::ALL {
-        for u in 0..super::FACE_N {
-            for v in 0..super::FACE_N {
-                let tile = TileCoord::new(face, u, v);
-                if in_aether_frontier(tile) && world.node_at(tile).is_none() {
-                    candidates.push(tile);
-                }
-            }
-        }
-    }
-    candidates.sort_by_key(|&tile| {
-        let near_frontier = tile.face != Face::PosY
-            || (20..=28).contains(&tile.face_dist(LANDING));
-        (
-            !near_frontier,
-            cell_hash(seed ^ 0xA37E_2024, tile.index() as u64, 0, 0),
-            tile.index(),
-        )
-    });
-    for tile in candidates.into_iter().take(24) {
+    let place_aether = |world: &mut World, tile: TileCoord| {
         if world.is_water(tile) || matches!(world.surface_block(tile), Block::Water | Block::Lava) {
             world.heights[tile.index()] = SEA_LEVEL;
             world.overlay.insert(tile, Block::Sand);
         }
         place_node(world, tile, Block::AetherCore);
+    };
+
+    // 6 deposits on the outer rim of the landing face (22..=28).
+    let mut rim = Vec::new();
+    for u in 0..super::FACE_N {
+        for v in 0..super::FACE_N {
+            let tile = TileCoord::new(Face::PosY, u, v);
+            let d = tile.face_dist(LANDING);
+            if (22..=28).contains(&d) && world.node_at(tile).is_none() {
+                rim.push(tile);
+            }
+        }
+    }
+    rim.sort_by_key(|&tile| (cell_hash(seed ^ 0xA37E_2024, tile.index() as u64, 0, 0), tile.index()));
+    for tile in rim.into_iter().take(6) {
+        place_aether(world, tile);
+    }
+
+    // 4 deposits spread onto each of the 5 outer faces of the cube-sphere.
+    for &face in &Face::ALL {
+        if face == Face::PosY {
+            continue;
+        }
+        let mut face_tiles = Vec::new();
+        for u in 4..(super::FACE_N - 4) {
+            for v in 4..(super::FACE_N - 4) {
+                let tile = TileCoord::new(face, u, v);
+                if world.node_at(tile).is_none() {
+                    face_tiles.push(tile);
+                }
+            }
+        }
+        face_tiles.sort_by_key(|&tile| {
+            (cell_hash(seed ^ 0xA37E_5F4C, tile.index() as u64, 0, 0), tile.index())
+        });
+        for tile in face_tiles.into_iter().take(4) {
+            place_aether(world, tile);
+        }
     }
 }
 

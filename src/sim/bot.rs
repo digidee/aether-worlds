@@ -1474,16 +1474,11 @@ impl EngineeringCrew {
         {
             return 2;
         }
-        if colony.has_orbital_rocketry()
-            && colony.discovered_pct() < crate::sim::STARSHIP_EXPLORE_REQ_PCT
-            && self.workforce_len() >= 10
-        {
-            return 6;
-        }
         match self.workforce_len() {
             0..=9 => 0,
-            10..=23 => 2,
-            _ => 3,
+            10..=19 => 3,
+            20..=34 => 5,
+            _ => 7,
         }
     }
 
