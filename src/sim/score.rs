@@ -151,6 +151,10 @@ impl CivScore {
 #[derive(Clone, Debug)]
 pub struct ScoreHistory {
     pub history: Vec<u64>,
+    pub population_history: Vec<u32>,
+    pub explored_history: Vec<f32>,
+    pub technology_history: Vec<u64>,
+    pub industry_history: Vec<u32>,
     last_sample: u64,
 }
 
@@ -164,6 +168,10 @@ impl ScoreHistory {
     pub fn new() -> Self {
         Self {
             history: Vec::new(),
+            population_history: Vec::new(),
+            explored_history: Vec::new(),
+            technology_history: Vec::new(),
+            industry_history: Vec::new(),
             last_sample: u64::MAX,
         }
     }
@@ -187,12 +195,36 @@ impl ScoreHistory {
     pub fn latest(&self) -> u64 {
         self.history.last().copied().unwrap_or(0)
     }
+
+    /// Sample civilization and colony telemetry together on the score cadence.
+    pub fn sample_colony(&mut self, score: &CivScore, colony: &Colony) -> bool {
+        if !self.sample(score.total, colony.tick_count) {
+            return false;
+        }
+        let industry = colony.stockpile.get(Resource::Planks)
+            + colony.stockpile.get(Resource::StoneBrick)
+            + colony.stockpile.get(Resource::IronIngot)
+            + colony.stockpile.get(Resource::AetherCell) * 4;
+        self.population_history.push(colony.bots.len() as u32);
+        self.explored_history.push(colony.discovered_pct());
+        self.technology_history.push(score.technology);
+        self.industry_history.push(industry);
+        let excess = self.population_history.len().saturating_sub(240);
+        self.population_history.drain(..excess);
+        let excess = self.explored_history.len().saturating_sub(240);
+        self.explored_history.drain(..excess);
+        let excess = self.technology_history.len().saturating_sub(240);
+        self.technology_history.drain(..excess);
+        let excess = self.industry_history.len().saturating_sub(240);
+        self.industry_history.drain(..excess);
+        true
+    }
 }
 
 /// Convenience for HUD/app callers: compute + sample in one step.
 pub fn score_and_sample(history: &mut ScoreHistory, colony: &Colony) -> CivScore {
     let s = CivScore::compute(colony);
-    history.sample(s.total, colony.tick_count);
+    history.sample_colony(&s, colony);
     s
 }
 
@@ -339,6 +371,32 @@ mod tests {
         }
         assert_eq!(h.history.len(), 240);
         assert_eq!(h.latest(), 2991);
+    }
+
+    #[test]
+    fn colony_history_samples_all_vectors_in_lockstep_and_caps() {
+        let mut c = boot();
+        let mut h = ScoreHistory::new();
+        for t in (0..3000).step_by(10) {
+            c.tick_count = t;
+            c.stockpile.add(Resource::Planks, 1);
+            c.stockpile.add(Resource::StoneBrick, 2);
+            c.stockpile.add(Resource::IronIngot, 3);
+            c.stockpile.add(Resource::AetherCell, 4);
+            let s = score_and_sample(&mut h, &c);
+            assert_eq!(h.history.len(), h.population_history.len());
+            assert_eq!(h.history.len(), h.explored_history.len());
+            assert_eq!(h.history.len(), h.technology_history.len());
+            assert_eq!(h.history.len(), h.industry_history.len());
+            assert_eq!(h.history.last(), Some(&s.total));
+            assert_eq!(h.technology_history.last(), Some(&s.technology));
+        }
+        assert_eq!(h.history.len(), 240);
+        assert_eq!(h.population_history.len(), 240);
+        assert_eq!(h.explored_history.len(), 240);
+        assert_eq!(h.technology_history.len(), 240);
+        assert_eq!(h.industry_history.len(), 240);
+        assert_eq!(h.industry_history.last(), Some(&(300 * 22)));
     }
 
     #[test]

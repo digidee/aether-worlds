@@ -12,6 +12,7 @@ use egui::{Align, Color32, Pos2, RichText, Stroke, Vec2};
 
 mod galaxy;
 mod minimap;
+mod telemetry;
 
 use galaxy::{galaxy_hud, inspection_hud};
 use minimap::globe_minimap_card;
@@ -160,6 +161,8 @@ pub enum OverviewTab {
     Metabolism,
     /// Pass 3: dynasty relics and departed-planet history.
     Dynasty,
+    /// M51: rolling civilization telemetry and empire prestige multipliers.
+    Telemetry,
 }
 
 impl OverviewTab {
@@ -173,6 +176,7 @@ impl OverviewTab {
             OverviewTab::Insights => "Insights",
             OverviewTab::Metabolism => "Metabolism",
             OverviewTab::Dynasty => "Dynasty",
+            OverviewTab::Telemetry => "Telemetry",
         }
     }
 }
@@ -1871,6 +1875,28 @@ pub fn draw(
             ui.label(
                 RichText::new(format!("Total {}", score::commas(s.total))).color(Color32::WHITE),
             );
+            if colony.sector_index > 1 {
+                ui.label(
+                    RichText::new(format!(
+                        "Sector #{} (+{}% Legacy)",
+                        colony.sector_index,
+                        (colony.sector_index - 1) * 15
+                    ))
+                    .color(Color32::from_rgb(215, 160, 255))
+                    .size(10.5),
+                );
+            }
+            if colony.dyson_nodes > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "Dyson Swarm: {}/24 (+{}% Speed)",
+                        colony.dyson_nodes,
+                        colony.dyson_nodes * 5
+                    ))
+                    .color(Color32::from_rgb(255, 210, 95))
+                    .size(10.5),
+                );
+            }
             ui.separator();
             // Keep the planner explanation pinned above the scrollable details.
             if st.play_mode == PlayMode::SimOptimal {
@@ -4389,6 +4415,7 @@ fn colony_overview_window(
                     OverviewTab::Insights,
                     OverviewTab::Metabolism,
                     OverviewTab::Dynasty,
+                    OverviewTab::Telemetry,
                 ] {
                     if toggle_btn(ui, st.overview_tab == tab, &format!("[{}]", tab.label())).clicked() {
                         st.overview_tab = tab;
@@ -4413,6 +4440,7 @@ fn colony_overview_window(
                     OverviewTab::Insights => overview_insights_tab(ui, colony, st),
                     OverviewTab::Metabolism => overview_metabolism_tab(ui, colony, st),
                     OverviewTab::Dynasty => overview_dynasty_tab(ui, colony, st, galaxy_sys),
+                    OverviewTab::Telemetry => telemetry::overview_telemetry_tab(ui, colony, st),
                 });
         });
     all_edge_resize_handles(
@@ -6770,5 +6798,59 @@ mod tests {
         );
         let output = ctx.end_pass();
         let _ = ctx.tessellate(output.shapes, 1.0);
+    }
+
+    #[test]
+    fn telemetry_tab_renders_empty_and_populated_histories_with_legacy_badges() {
+        let mut colony = Colony::new(51);
+        colony.sector_index = 3;
+        colony.dyson_nodes = 4;
+        colony.discovered_landmarks_mask = 0b0000_0111;
+        let render = |st: &HudState| {
+            let ctx = egui::Context::default();
+            let input = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 700.0),
+                )),
+                ..Default::default()
+            };
+            let mut first = ctx.run_ui(input(), |ui| {
+                telemetry::overview_telemetry_tab(ui, &colony, st);
+            });
+            first.textures_delta.clear();
+            let out = ctx.run_ui(input(), |ui| {
+                telemetry::overview_telemetry_tab(ui, &colony, st);
+            });
+            let mut text = Vec::new();
+            for shape in &out.shapes {
+                collect_inspector_text(&shape.shape, &mut text);
+            }
+            text.join("\n")
+        };
+
+        let st = HudState::default();
+        let empty = render(&st);
+        assert!(empty.contains("Collecting telemetry..."));
+        assert!(empty.contains("EMPIRE MULTIPLIERS"));
+        assert!(empty.contains("Sector #3 (+30% Legacy)"));
+        assert!(empty.contains("Dyson: 4/24 (+20% Speed)"));
+        assert!(empty.contains("Relics: 3/6 (+15%)"));
+        assert!(empty.is_ascii());
+
+        let mut st = HudState::default();
+        st.score_hist.history = vec![100, 180, 240];
+        st.score_hist.population_history = vec![4, 7, 9];
+        st.score_hist.explored_history = vec![10.0, 25.5, 40.0];
+        st.score_hist.technology_history = vec![250, 500, 750];
+        st.score_hist.industry_history = vec![3, 8, 12];
+        let populated = render(&st);
+        assert!(!populated.contains("Collecting telemetry..."));
+        assert!(populated.contains("CIV SCORE"));
+        assert!(populated.contains("POPULATION (BOTS)"));
+        assert!(populated.contains("PLANET EXPLORED (%)"));
+        assert!(populated.contains("TECH & INDUSTRY"));
+        assert!(populated.contains("min 100  max 240"));
+        assert!(populated.is_ascii());
     }
 }
