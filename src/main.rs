@@ -1009,6 +1009,17 @@ impl App {
                 self.hud.victory_modal_shown = true;
             }
         }
+        // M42: apply vault input on the next frame; Colony::tick never waits.
+        if let Some(choice) = self.hud.dilemma_choice_request.take() {
+            let result = if choice == usize::MAX {
+                self.colony.active_dilemma = None;
+                Ok("Ancient Vault left dormant".to_string())
+            } else {
+                self.colony.resolve_dilemma(choice)
+            };
+            self.audio.trigger(audio::Sfx::GodPowerCast);
+            self.hud.active_toast = Some((result.unwrap_or_else(|error| error), 4.5));
+        }
         // Phase 2: galaxy navigation and destination selection requests.
         if std::mem::take(&mut self.hud.toggle_galaxy_request) && self.voyage.is_none() {
             self.toggle_galaxy_mode();

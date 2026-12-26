@@ -30,7 +30,7 @@ use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 use crate::voxel::r#gen::{LANDING, LANDING_H, generate};
-use crate::voxel::{FACE_TILES, PlanetTheme, SEA_LEVEL, TileCoord, World, step_tile};
+use crate::voxel::{FACE_TILES, PlanetTheme, SEA_LEVEL, TileCoord, World, block::Block, step_tile};
 
 /// Discovery values below this threshold are visual mist only; the tile is
 /// not known to the player or to colony AI until it reaches half explored.
@@ -72,6 +72,22 @@ pub struct DropPod {
     pub amount: u32,
     pub start_tick: u64,
     pub from_name: String,
+}
+
+/// M42 runtime-only meteor impact animation.
+#[derive(Clone, Debug)]
+pub struct MeteorImpact {
+    pub tile: TileCoord,
+    pub progress: f32,
+    pub ore: Block,
+}
+
+/// M42 interactive ancient vault decision; never serializes or blocks ticks.
+#[derive(Clone, Debug)]
+pub struct GodDilemma {
+    pub title: String,
+    pub prompt: String,
+    pub choices: [&'static str; 3],
 }
 
 /// M29 tactile god powers cast onto a discovered planet tile.
@@ -741,6 +757,9 @@ pub struct Colony {
     pub god_vfx: Vec<(TileCoord, GodPower, u64)>,
     /// M30 runtime-only orbital freighter deliveries (not saved).
     pub drop_pods: Vec<DropPod>,
+    /// M42 transient meteor showers and interactive vault decisions (not saved).
+    pub meteors: Vec<MeteorImpact>,
+    pub active_dilemma: Option<GodDilemma>,
     /// M37 transient planetary discovery messages consumed by the HUD.
     pub discovery_toasts: Vec<String>,
 }
@@ -985,6 +1004,8 @@ impl Colony {
             god_power_ready_tick: [0; 4],
             god_vfx: Vec::new(),
             drop_pods: Vec::new(),
+            meteors: Vec::new(),
+            active_dilemma: None,
             discovery_toasts: Vec::new(),
         };
         // Starter crew: 3 harvesters (2 Miner + 1 Hauler) + 1 Researcher,
@@ -1286,6 +1307,22 @@ impl Colony {
                 "LANDMARK DISCOVERED: {:?} (+{} Science)",
                 lm.kind, reward
             ));
+            if self.active_dilemma.is_none()
+                && matches!(self.discovered_landmark_count(), 1 | 3 | 5)
+            {
+                self.active_dilemma = Some(GodDilemma {
+                    title: "ANCIENT VAULT AWAKENED".to_string(),
+                    prompt: format!(
+                        "Your explorers unsealed a {:?} vault! Choose how to channel its ancient energy:",
+                        lm.kind
+                    ),
+                    choices: [
+                        "Extract Knowledge (+120 Science)",
+                        "Aether Surge (Full Bot Energy + 4 AetherCell)",
+                        "Mutate Champions (+0.12 Traits to Top 3 Bots + 1 Exotic)",
+                    ],
+                });
+            }
         }
 
         // Global discovery pays 25 science at each 10% milestone from 20%
@@ -2390,6 +2427,117 @@ impl Colony {
         });
     }
 
+    /// M42: consume a vault choice without pausing the simulation.
+    pub fn resolve_dilemma(&mut self, choice: usize) -> Result<String, String> {
+        self.active_dilemma
+            .take()
+            .ok_or_else(|| "No active Ancient Vault dilemma".to_string())?;
+        match choice {
+            0 => {
+                self.tech.add_science(120);
+                Ok("Ancient Vault: +120 Science".to_string())
+            }
+            1 => {
+                for bot in &mut self.bots {
+                    bot.energy = bot.max_energy;
+                }
+                self.stockpile.add(Resource::AetherCell, 4);
+                Ok("Aether Surge: bots restored, +4 AetherCell".to_string())
+            }
+            2 => {
+                let mut living: Vec<&mut Bot> = self.bots.iter_mut().collect();
+                living.sort_by(|a, b| {
+                    b.fitness()
+                        .total_cmp(&a.fitness())
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                let mut boosted = 0;
+                for bot in living.iter_mut().take(3) {
+                    bot.genome.speed += 0.12;
+                    bot.genome.mining_power += 0.12;
+                    bot.genome.strength += 0.12;
+                    bot.genome.sanitize();
+                    boosted += 1;
+                }
+                let exotic = Self::exotic_index(self.world.theme);
+                self.exotics[exotic] += 1;
+                Ok(format!(
+                    "Champions mutated: {} bots, +1 {}",
+                    boosted,
+                    Self::exotic_name(self.world.theme)
+                ))
+            }
+            _ => Err(format!("Invalid Ancient Vault choice {choice}")),
+        }
+    }
+
+    pub fn spawn_meteor(&mut self, tile: TileCoord, ore: Block) {
+        self.meteors.push(MeteorImpact {
+            tile,
+            progress: 0.0,
+            ore,
+        });
+    }
+
+    fn meteor_tick(&mut self) {
+        self.meteors.retain_mut(|m| {
+            m.progress += 0.045;
+            if m.progress < 1.0 {
+                return true;
+            }
+            let occupied = self.buildings.iter().any(|b| b.tile == m.tile)
+                || self.blueprints.iter().any(|b| b.tile == m.tile);
+            if !self.world.is_water(m.tile)
+                && !occupied
+                && self.world.node_at(m.tile).is_none()
+            {
+                self.world.nodes.push(crate::voxel::SurfaceNode {
+                    tile: m.tile,
+                    kind: m.ore,
+                });
+                self.world.mark_dirty(m.tile);
+                self.sculpt_epoch += 1;
+                self.discovery_toasts.push(format!(
+                    "METEOR IMPACT! Rich {:?} deposit formed",
+                    m.ore
+                ));
+            }
+            false
+        });
+
+        if self.tick_count >= 600
+            && self.tick_count.is_multiple_of(1200)
+            && self.meteors.is_empty()
+        {
+            let candidates: Vec<TileCoord> = (0..self.discovered.len())
+                .map(|index| TileCoord {
+                    face: crate::voxel::Face::ALL[index / FACE_TILES],
+                    u: ((index % FACE_TILES) / crate::voxel::FACE_N as usize) as u32,
+                    v: (index % crate::voxel::FACE_N as usize) as u32,
+                })
+                .filter(|&tile| {
+                    self.is_tile_discovered(tile)
+                        && !self.world.is_water(tile)
+                        && self.world.node_at(tile).is_none()
+                        && !self.buildings.iter().any(|b| b.tile == tile)
+                        && !self.blueprints.iter().any(|b| b.tile == tile)
+                })
+                .collect();
+            if !candidates.is_empty()
+                && let Some(&tile) = candidates
+                    .get(((self.seed ^ self.tick_count.rotate_left(17)) % candidates.len() as u64)
+                        as usize)
+            {
+                let ore = if self.tick_count.is_multiple_of(2400) {
+                    Block::AetherCore
+                } else {
+                    Block::IronOre
+                };
+                self.spawn_meteor(tile, ore);
+            }
+        }
+    }
+
     pub fn tick(&mut self) {
         self.god_vfx.retain(|(_, _, cast_tick)| {
             self.tick_count.saturating_sub(*cast_tick) <= 36
@@ -2458,6 +2606,7 @@ impl Colony {
         self.evolution_tick();
         self.ecology_tick();
         self.tick_count += 1;
+        self.meteor_tick();
         self.drop_pods.retain(|pod| {
             self.tick_count.saturating_sub(pod.start_tick) <= 48
         });
@@ -5694,6 +5843,53 @@ mod tests {
         assert_eq!(legacy.dynasty, DynastyRecord::default());
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(legacy_path);
+    }
+
+    #[test]
+    fn meteor_impact_forms_ore_deposit_without_overwriting_buildings() {
+        let mut c = Colony::new(42);
+        // Core tile has a building -> meteor must not place an ore node on it.
+        c.spawn_meteor(c.core_tile, Block::IronOre);
+        for _ in 0..30 {
+            c.meteor_tick();
+        }
+        assert!(c.meteors.is_empty());
+        assert!(c.world.node_at(c.core_tile).is_none());
+
+        // Find a nearby dry unoccupied tile -> meteor forms an AetherCore node.
+        let free = step_tile(c.core_tile, 4, 0);
+        c.buildings.retain(|b| b.tile != free);
+        c.blueprints.retain(|b| b.tile != free);
+        c.world.nodes.retain(|n| n.tile != free);
+        c.spawn_meteor(free, Block::AetherCore);
+        for _ in 0..30 {
+            c.meteor_tick();
+        }
+        assert!(c.meteors.is_empty());
+        assert_eq!(c.world.node_at(free).map(|n| n.kind), Some(Block::AetherCore));
+    }
+
+    #[test]
+    fn god_dilemma_resolves_all_three_choices_cleanly() {
+        for choice in 0..3 {
+            let mut c = Colony::new(42);
+            c.active_dilemma = Some(GodDilemma {
+                title: "ANCIENT VAULT AWAKENED".to_string(),
+                prompt: "Test vault".to_string(),
+                choices: ["Sci", "Energy", "Mutate"],
+            });
+            let sci_before = c.tech.progress;
+            let cell_before = c.stockpile.get(Resource::AetherCell);
+            let exotics_before = c.total_exotics();
+            let res = c.resolve_dilemma(choice);
+            assert!(res.is_ok(), "choice {choice}: {res:?}");
+            assert!(c.active_dilemma.is_none());
+            match choice {
+                0 => assert!(c.tech.progress > sci_before || !c.tech.researched.is_empty()),
+                1 => assert_eq!(c.stockpile.get(Resource::AetherCell), cell_before + 4),
+                _ => assert_eq!(c.total_exotics(), exotics_before + 1),
+            }
+        }
     }
 
     #[test]

@@ -2179,10 +2179,80 @@ fn bot_visual(kind: BotKind) -> ([f32; 3], [f32; 3]) {
     }
 }
 
+/// M42 fiery meteor core, four plasma tail segments, and impact shock ring.
+fn push_meteor_instances(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3) {
+    for meteor in &colony.meteors {
+        if !colony.is_tile_discovered(meteor.tile) {
+            continue;
+        }
+        let up = tile_normal(meteor.tile);
+        let altitude = 42.0 * (1.0 - meteor.progress);
+        let frame = Mat4::from_translation(
+            crate::voxel::surface_pos_for(meteor.tile, colony.world.height(meteor.tile))
+                + up * altitude
+                + offset,
+        ) * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(Vec3::Y, up)));
+        push_box_local(
+            out,
+            frame,
+            [0.0; 3],
+            [0.55; 3],
+            [1.65, 0.72, 0.16],
+            [0.25, 1.45, 2.0],
+            1.8,
+        );
+        for segment in 0..4 {
+            let fade = 1.0 - segment as f32 * 0.18;
+            let color = if segment % 2 == 0 {
+                [1.8, 0.62, 0.10]
+            } else {
+                [0.20, 1.25, 1.85]
+            };
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.48 + segment as f32 * 0.48, 0.0],
+                [0.34 - segment as f32 * 0.055; 3],
+                color,
+                color,
+                fade,
+            );
+        }
+        if meteor.progress > 0.85 {
+            let burst = ((meteor.progress - 0.85) / 0.15).clamp(0.0, 1.0);
+            let radius = 0.8 + burst * 3.4;
+            let right = up.cross(Vec3::Z).normalize_or(Vec3::X);
+            let forward = up.cross(right).normalize();
+            let base = crate::voxel::surface_pos_for(
+                meteor.tile,
+                colony.world.height(meteor.tile),
+            ) + up * 0.14
+                + offset;
+            for segment in 0..12 {
+                let a0 = segment as f32 * std::f32::consts::TAU / 12.0;
+                let a1 = (segment + 1) as f32 * std::f32::consts::TAU / 12.0;
+                let p0 = base + right * (radius * a0.cos()) + forward * (radius * a0.sin());
+                let p1 = base + right * (radius * a1.cos()) + forward * (radius * a1.sin());
+                let ring = span_frame((p0 + p1) * 0.5, p1 - p0, up, Vec3::ZERO);
+                push_box_local(
+                    out,
+                    ring,
+                    [0.0; 3],
+                    [0.15, 0.10, (p1 - p0).length() + 0.08],
+                    [1.0, 0.78, 0.25],
+                    [0.25, 1.35, 1.85],
+                    (1.0 - burst) * 2.4,
+                );
+            }
+        }
+    }
+}
+
 /// Build the instance list for buildings + bots (multi-part silhouettes,
 /// sphere-oriented). `offset` places the voxel world at its planet position.
 pub fn build_entity_instances(colony: &Colony, offset: Vec3) -> Vec<EInst> {
     let mut insts: Vec<EInst> = Vec::new();
+    push_meteor_instances(&mut insts, colony, offset);
     let time = super::scene_time(colony);
     let roads: std::collections::HashSet<TileCoord> =
         crate::sim::buildings::road_tiles(&colony.buildings)
@@ -2524,6 +2594,7 @@ pub fn build_scene_instances(
     }
     let mut insts: Vec<EInst> = Vec::new();
     let mut models: Vec<(ModelId, EInst)> = Vec::new();
+    push_meteor_instances(&mut insts, colony, offset);
     push_night_accents(&mut insts, colony, offset);
     let time = super::scene_time(colony);
     let roads: std::collections::HashSet<TileCoord> =

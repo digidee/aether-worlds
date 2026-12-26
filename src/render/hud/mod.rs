@@ -496,6 +496,8 @@ pub struct HudState {
     pub voyage_caption: Option<String>,
     /// M37 transient discovery banner: text and remaining seconds.
     pub active_toast: Option<(String, f32)>,
+    /// App consumes + clears: Ancient Vault choice or [Ignore].
+    pub dilemma_choice_request: Option<usize>,
     // ---- M20 manual highway planner + modular autonomy ----
     /// Pinned highway start tile (Tool::Highway; None = awaiting first click).
     pub highway_start: Option<TileCoord>,
@@ -910,6 +912,10 @@ pub fn draw(
     {
         galaxy_hud(ctx, colony, st, system, cam, orbit_cam);
         return;
+    }
+    if !st.galaxy_mode && let Some(ref d) = colony.active_dilemma
+    {
+        ancient_vault_modal(ctx, d, st);
     }
     if !st.galaxy_mode && let Some((ref text, rem)) = st.active_toast {
         let alpha = (rem / 0.8).clamp(0.0, 1.0);
@@ -4079,6 +4085,44 @@ fn colony_overview_window(
     );
 }
 
+/// M42 centered, non-blocking Ancient Vault decision card.
+fn ancient_vault_modal(ctx: &egui::Context, d: &crate::sim::GodDilemma, st: &mut HudState) {
+    let modal_frame = egui::Frame::default()
+        .fill(Color32::from_rgba_unmultiplied(10, 14, 22, 252))
+        .stroke(Stroke::new(1.5, Color32::from_rgb(255, 200, 90)))
+        .corner_radius(10.0)
+        .inner_margin(14.0);
+    egui::Window::new("Ancient Vault")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .fade_in(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .order(egui::Order::Tooltip)
+        .frame(modal_frame)
+        .show(ctx, |ui| {
+            ui.set_width(500.0);
+            ui.label(
+                RichText::new(&d.title)
+                    .strong()
+                    .size(16.0)
+                    .color(Color32::from_rgb(255, 200, 90)),
+            );
+            ui.separator();
+            ui.label(RichText::new(&d.prompt).size(12.0));
+            ui.add_space(8.0);
+            for (choice, label) in d.choices.iter().enumerate() {
+                if ui.button(*label).clicked() {
+                    st.dilemma_choice_request = Some(choice);
+                }
+            }
+            ui.add_space(6.0);
+            if ui.button("[Ignore]").clicked() {
+                st.dilemma_choice_request = Some(usize::MAX);
+            }
+        });
+}
+
 /// M21 Pass B: the PLANET MASTERY — STARSHIP LAUNCHED! mission-complete
 /// modal. Clean opaque top-layer window (Order::Tooltip, fade_in(false),
 /// ASCII-only): mission stats card + the 4 champion seed-crew genomes +
@@ -5638,6 +5682,7 @@ impl Default for HudState {
             cinema_mode: false,
             voyage_caption: None,
             active_toast: None,
+            dilemma_choice_request: None,
             highway_start: None,
             highway_preview: Vec::new(),
             auto_build: true,

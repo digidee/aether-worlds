@@ -373,6 +373,8 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         god_vfx: Vec::new(),
         // M30 orbital deliveries are transient and never serialized.
         drop_pods: Vec::new(),
+        meteors: Vec::new(),
+        active_dilemma: None,
         // M37 discovery banners are transient and never serialized.
         discovery_toasts: Vec::new(),
     };
