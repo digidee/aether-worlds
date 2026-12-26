@@ -4199,8 +4199,13 @@ fn victory_modal_window(ctx: &egui::Context, colony: &Colony, st: &mut HudState)
         .frame(modal_frame)
         .show(ctx, |ui| {
             ui.set_width(470.0);
+            let heading = if colony.starship_launched {
+                "PLANET MASTERY -- STARSHIP LAUNCHED!"
+            } else {
+                "PLANET MASTERY -- STARSHIP READY FOR LAUNCH!"
+            };
             ui.label(
-                RichText::new("PLANET MASTERY — STARSHIP LAUNCHED!")
+                RichText::new(heading)
                     .strong()
                     .size(15.0)
                     .color(Color32::from_rgb(255, 200, 90)),
@@ -4263,7 +4268,12 @@ fn victory_modal_window(ctx: &egui::Context, colony: &Colony, st: &mut HudState)
                     .color(OV_GRAY)
                     .size(10.0),
             );
-            for (i, (genome, generation, species)) in colony.starship_crew.iter().enumerate() {
+            let crew = if colony.starship_crew.is_empty() {
+                colony.top_champion_crew()
+            } else {
+                colony.starship_crew.clone()
+            };
+            for (i, (genome, generation, species)) in crew.iter().enumerate() {
                 let swatch = crate::sim::bot::BotGenome::strain_rgb(genome.strain_hue);
                 let col = Color32::from_rgb(
                     (swatch[0] * 255.0) as u8,
@@ -4387,27 +4397,28 @@ fn victory_modal_window(ctx: &egui::Context, colony: &Colony, st: &mut HudState)
             });
             // ---- Action buttons ----
             ui.horizontal(|ui| {
-                // Vivid emerald-cyan highlighted deploy button.
-                let deploy = egui::Button::new(
-                    RichText::new("[Deploy Crew to New Planet]")
+                // Primary action: zoom out to Galaxy View and click any planet to launch!
+                let pick = egui::Button::new(
+                    RichText::new("[Choose Planet in Galaxy & Launch]")
                         .strong()
                         .color(Color32::from_rgb(8, 30, 26)),
                 )
                 .fill(Color32::from_rgb(35, 210, 170));
-                if ui.add(deploy).clicked() {
+                if ui.add(pick).clicked() {
+                    st.toggle_galaxy_request = true;
+                    st.victory_modal_open = false;
+                    st.victory_modal_shown = true;
+                }
+                if ui
+                    .button(RichText::new("[Auto-Launch Now]").color(OV_AMBER))
+                    .clicked()
+                {
                     st.deploy_new_planet_request = true;
                     st.victory_modal_open = false;
                     st.victory_modal_shown = true;
                 }
                 if ui
-                    .button(RichText::new("[Choose Destination in Galaxy]").color(OV_CYAN))
-                    .clicked()
-                {
-                    st.toggle_galaxy_request = true;
-                    st.victory_modal_open = false;
-                }
-                if ui
-                    .button(RichText::new("[Keep Exploring This Planet]").color(Color32::from_rgb(205, 215, 230)))
+                    .button(RichText::new("[Stay on This Planet]").color(Color32::from_rgb(205, 215, 230)))
                     .clicked()
                 {
                     st.victory_modal_open = false;

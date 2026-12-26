@@ -48,7 +48,7 @@ pub(super) fn galaxy_hud(
     });
 
     let banner = if colony.can_launch_starship() || colony.starship_launched {
-        "STARSHIP READY -- Click a candidate planet to launch & colonize!  |  [G] Return".to_string()
+        "STARSHIP READY -- Click a planet to target, click again (or press [Launch & Colonize]) to launch! | [G] Return".to_string()
     } else {
         format!(
             "GALAXY VIEW -- {} System  |  Click any planet to survey  |  [G] Return",

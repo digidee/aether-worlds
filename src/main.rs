@@ -309,6 +309,16 @@ impl App {
         let time = render::scene_time(&self.colony);
         let (ro, rd) = self.cam.ray(ndc, aspect);
         let picked = self.galaxy.unified_ray_pick(ro, rd, time);
+        let ready = self.colony.can_launch_starship() || self.colony.starship_launched;
+        if ready
+            && let Some(idx) = picked
+            && self.galaxy_cam.selected_planet == Some(idx)
+            && idx != self.galaxy.current_planet_idx()
+            && !self.galaxy.planets[idx].colonized
+        {
+            self.hud.colonize_galaxy_planet_request = Some(idx);
+            return;
+        }
         self.galaxy_cam.selected_planet = picked;
         self.cam.system_offset_target = Some(match picked {
             Some(idx) => self.galaxy.unified_planet_pos(idx, time),
@@ -997,17 +1007,22 @@ impl App {
                 b.step_t = (b.step_t + dt * glide_rate).min(1.0);
             }
         }
-        // M21 Pass B: REAL-time liftoff animation clock (dt is real
-        // seconds — never frozen by pause / 1000x sim speed) + the
-        // automatic mission-complete modal ~3.2s after ignition (once).
+        // Pre-launch Planet Mastery modal: appears once as soon as Starship
+        // Stage 4 finishes (BEFORE ignition) so the player can review their
+        // mastery & pick a target world, leaving the full 3-act liftoff and
+        // galaxy transit completely unobstructed.
+        if self.voyage.is_none()
+            && self.stashed_home_colony.is_none()
+            && self.colony.can_launch_starship()
+            && !self.hud.victory_modal_shown
+        {
+            self.hud.victory_modal_open = true;
+            self.hud.victory_modal_shown = true;
+        }
         if self.voyage.is_none()
             && let Some(t) = self.colony.launch_anim.as_mut()
         {
             *t += dt;
-            if *t >= 3.2 && !self.hud.victory_modal_shown {
-                self.hud.victory_modal_open = true;
-                self.hud.victory_modal_shown = true;
-            }
         }
         // M42: apply vault input on the next frame; Colony::tick never waits.
         if let Some(choice) = self.hud.dilemma_choice_request.take() {
@@ -1272,7 +1287,16 @@ impl App {
             if self.colony.starship_launched {
                 let time = render::scene_time(&self.colony);
                 let current_idx = self.galaxy.current_planet_idx();
-                self.voyage_start_dist = self.cam.dist;
+                let pad = self
+                    .colony
+                    .launchpad_tile()
+                    .unwrap_or(self.colony.core_tile);
+                self.cam.focus_dir = tile_normal(pad);
+                self.cam.system_offset = Vec3::ZERO;
+                self.cam.system_offset_target = Some(Vec3::ZERO);
+                self.cam.dist = 78.0;
+                self.cam.zoom_target = None;
+                self.voyage_start_dist = 78.0;
                 self.voyage = Some(render::voyage::VoyageState::new_in_galaxy(
                     self.colony.world.theme,
                     dest.theme,
@@ -1285,6 +1309,7 @@ impl App {
                 ));
                 self.galaxy_mode = false;
                 self.hud.victory_modal_open = false;
+                self.hud.victory_modal_shown = true;
                 self.hud.voyage_caption = self.voyage.as_ref().map(|v| v.caption());
             }
         }
@@ -1453,39 +1478,37 @@ impl App {
                 self.hud.build_reason = Some(res.label);
             }
         }
-        // M21: the player's final click — LIFTOFF the Colony Starship!
+        // M21: clicking [LAUNCH STARSHIP!] zooms out to Galaxy View so the
+        // player can click which target planet the rocket should fly to.
         if std::mem::take(&mut self.hud.launch_request) {
-            match self.colony.launch_starship() {
-                Ok(crew) => {
-                    self.audio.trigger(audio::Sfx::RocketLaunch); // fanfare
-                    let pad = self
-                        .colony
-                        .launchpad_tile()
-                        .unwrap_or(self.colony.core_tile);
-                    // Front-row seat: glide the camera onto the gantry.
-                    self.cam.glide_to_dir(tile_normal(pad));
-                    self.cam.zoom_preset(render::camera::PRESET_SURFACE);
-                    self.hud.follow_ai = false;
-                    self.note_action(
-                        &ActionResult {
-                            executed: true,
-                            label: format!(
-                                "STARSHIP LIFTOFF! Champion crew ascending to orbit! ({} aboard)",
-                                crew.len()
-                            ),
-                            tile: Some(pad),
-                            feed: Some(FeedKind::Build),
-                        },
-                        "[BUILD]",
-                    );
-                }
-                Err(reason) => {
-                    self.hud.build_reason = Some(reason);
-                }
+            if !self.galaxy_mode {
+                self.hud.victory_modal_open = false;
+                self.hud.victory_modal_shown = true;
+                self.toggle_galaxy_mode();
+            } else if let Some(idx) = self.galaxy_cam.selected_planet
+                && idx != self.galaxy.current_planet_idx()
+                && !self.galaxy.planets[idx].colonized
+            {
+                self.hud.colonize_galaxy_planet_request = Some(idx);
             }
         }
         // M21 Pass B: DEPLOY the champion crew to a brand-new planet!
         if std::mem::take(&mut self.hud.deploy_new_planet_request) {
+            if self.colony.can_launch_starship()
+                && !self.colony.starship_launched
+                && self.colony.launch_starship().is_ok()
+            {
+                self.audio.trigger(audio::Sfx::RocketLaunch);
+            }
+            let pad = self
+                .colony
+                .launchpad_tile()
+                .unwrap_or(self.colony.core_tile);
+            self.cam.focus_dir = tile_normal(pad);
+            self.cam.system_offset = Vec3::ZERO;
+            self.cam.system_offset_target = Some(Vec3::ZERO);
+            self.cam.dist = 78.0;
+            self.cam.zoom_target = None;
             let seed = random_seed();
             // M22: destination biome (chosen in the victory modal, or
             // Auto = deterministic fresh biome from the seed).
@@ -1495,7 +1518,7 @@ impl App {
                 .unwrap_or_else(|| PlanetTheme::next_for_seed(seed, self.colony.world.theme));
             let from_theme = self.colony.world.theme;
             let next_idx = self.colony.planet_index + 1;
-            self.voyage_start_dist = self.cam.dist;
+            self.voyage_start_dist = 78.0;
             let time = render::scene_time(&self.colony);
             let current_idx = self.galaxy.current_planet_idx();
             let dest = self
