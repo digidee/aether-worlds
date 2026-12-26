@@ -2823,13 +2823,29 @@ impl Colony {
         self.bot_spawn_tile_near(hub, slot)
     }
 
+    fn planning_knowledge_sig(&self) -> (u64, u64, usize, usize, usize, usize, usize) {
+        let core_done = self.core_tunnels.iter().filter(|ct| ct.complete).count();
+        (
+            self.sculpt_epoch,
+            self.fog_epoch,
+            self.buildings.len(),
+            self.road_decks.len(),
+            self.tunnels.len(),
+            self.world.underground.overrides.len(),
+            core_done,
+        )
+    }
+
     /// M18: true when a bot could actually WORK `bp` right now — the blueprint
     /// rules (affordable + tool-gated) AND at least one living harvester can
     /// walk to it. Unworkable blueprints are the "18 disconnected ghosts" that
     /// wedged the flat-only engineering deadlock.
-    pub fn blueprint_is_workable(&self, bp: &Blueprint) -> bool {
-        let knowledge = bot::PlanningKnowledge::new(self);
-        bot::blueprint_workable_with_knowledge(self, &knowledge, bp)
+    fn blueprint_is_workable_with_knowledge(
+        &self,
+        knowledge: &bot::PlanningKnowledge,
+        bp: &Blueprint,
+    ) -> bool {
+        bot::blueprint_workable_with_knowledge(self, knowledge, bp)
             && self
                 .bots
                 .iter()
@@ -2840,10 +2856,21 @@ impl Colony {
                 })
     }
 
+    pub fn blueprint_is_workable(&self, bp: &Blueprint) -> bool {
+        let knowledge = bot::PlanningKnowledge::new(self);
+        self.blueprint_is_workable_with_knowledge(&knowledge, bp)
+    }
+
     /// M18: true when the engineering queue is empty OR at least one queued
     /// blueprint is workable by a living harvester (deadlock detector).
     pub fn has_any_workable_blueprint(&self) -> bool {
-        self.blueprints.is_empty() || self.blueprints.iter().any(|bp| self.blueprint_is_workable(bp))
+        if self.blueprints.is_empty() {
+            return true;
+        }
+        let knowledge = bot::PlanningKnowledge::new(self);
+        self.blueprints
+            .iter()
+            .any(|bp| self.blueprint_is_workable_with_knowledge(&knowledge, bp))
     }
 
     /// M18: drop every blueprint no living bot can work (returns how many were
@@ -2853,12 +2880,16 @@ impl Colony {
     /// (Cut/Fill/Road/Ramp/Tunnel) get dropped. M21: paid `RocketStage`
     /// starship builds are NEVER pruned either.
     pub fn prune_dead_blueprints(&mut self) -> usize {
+        if self.blueprints.is_empty() {
+            return 0;
+        }
         let before = self.blueprints.len();
+        let knowledge = bot::PlanningKnowledge::new(self);
         let keep: Vec<bool> = self.blueprints.iter().map(|bp| {
             matches!(
                 bp.kind,
                 BlueprintKind::Build { .. } | BlueprintKind::RocketStage { .. }
-            ) || self.blueprint_is_workable(bp)
+            ) || self.blueprint_is_workable_with_knowledge(&knowledge, bp)
         }).collect();
         let mut i = 0usize;
         self.blueprints.retain(|_| {
@@ -3335,17 +3366,26 @@ impl Colony {
             .filter(|b| b.is_depleted())
             .map(|b| b.tile)
             .collect();
+        let mut knowledge = bot::PlanningKnowledge::new(self);
+        let mut knowledge_sig = self.planning_knowledge_sig();
         for (i, bot) in bots.iter_mut().enumerate() {
             if bot.kind == bot::BotKind::DeepMiner {
-                bot::deep_miner_tick(self, bot, i);
+                bot::deep_miner_tick_with_knowledge(self, &knowledge, bot, i);
                 crew.update(i, bot);
             } else if bot.kind.harvests() {
                 // M17: harvesters double as civil engineers — awake, empty-
                 // handed harvesters work the colony's queued blueprints.
-                bot::harvest_tick_with_roads_and_crew(self, bot, i, &stranded, &crew);
+                bot::harvest_tick_with_roads_crew_and_knowledge(
+                    self, &knowledge, bot, i, &stranded, &crew,
+                );
                 crew.update(i, bot);
             } else {
-                bot::patrol_tick(self, bot, i);
+                bot::patrol_tick_with_knowledge(self, &knowledge, bot, i);
+            }
+            let next_sig = self.planning_knowledge_sig();
+            if next_sig != knowledge_sig {
+                knowledge = bot::PlanningKnowledge::new(self);
+                knowledge_sig = next_sig;
             }
         }
         self.bots = bots;

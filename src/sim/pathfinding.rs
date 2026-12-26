@@ -21,7 +21,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::voxel::block::Block;
-use crate::voxel::{Face, SEA_LEVEL, TileCoord, World, FACE_N, step_tile};
+use crate::voxel::{SEA_LEVEL, TileCoord, World, step_tile};
 
 /// Read-only surface data used by planning. `World` implements this physical
 /// view; `KnowledgeWorld` implements the discovery-filtered view.
@@ -63,22 +63,26 @@ pub struct KnowledgeWorld {
 
 impl KnowledgeWorld {
     pub fn new(world: &World, discovered: &[u8]) -> Self {
-        let mut heights = vec![0; world.heights.len()];
-        let mut surfaces = vec![Block::Water; world.heights.len()];
-        let mut known = vec![false; world.heights.len()];
-        for face in Face::ALL {
-            for u in 0..FACE_N {
-                for v in 0..FACE_N {
-                    let t = TileCoord::new(face, u, v);
-                    let idx = t.index();
-                    if discovered.get(idx).copied().unwrap_or(0)
-                        >= crate::sim::DISCOVERED_KNOWN_THRESHOLD
-                    {
-                        heights[idx] = world.height(t);
-                        surfaces[idx] = world.surface_block(t);
-                        known[idx] = true;
-                    }
-                }
+        let tile_count = world.heights.len();
+        let mut heights = vec![0u8; tile_count];
+        let mut surfaces = vec![Block::Water; tile_count];
+        let mut known = vec![false; tile_count];
+        for idx in 0..tile_count {
+            if discovered.get(idx).copied().unwrap_or(0) >= crate::sim::DISCOVERED_KNOWN_THRESHOLD {
+                let h = world.heights[idx];
+                heights[idx] = h;
+                surfaces[idx] = if h < SEA_LEVEL {
+                    Block::Water
+                } else {
+                    crate::voxel::r#gen::surface_for(h)
+                };
+                known[idx] = true;
+            }
+        }
+        for (&t, &block) in &world.overlay {
+            let idx = t.index();
+            if known.get(idx).copied().unwrap_or(false) {
+                surfaces[idx] = block;
             }
         }
         let underground_excavated = world
@@ -453,23 +457,19 @@ impl KnowledgeNav {
         tunnels: &HashMap<TileCoord, u8>,
     ) -> Self {
         let mut known = Self::default();
-        for face in Face::ALL {
-            for u in 0..FACE_N {
-                for v in 0..FACE_N {
-                    let t = TileCoord::new(face, u, v);
-                    if !world.is_known(t) {
-                        continue;
-                    }
-                    if let Some(&h) = road_decks.get(&t) {
-                        known.road_decks.insert(t, h);
-                    }
-                    if ramps.contains(&t) {
-                        known.ramps.insert(t);
-                    }
-                    if let Some(&h) = tunnels.get(&t) {
-                        known.tunnels.insert(t, h);
-                    }
-                }
+        for (&t, &h) in road_decks {
+            if world.is_known(t) {
+                known.road_decks.insert(t, h);
+            }
+        }
+        for &t in ramps {
+            if world.is_known(t) {
+                known.ramps.insert(t);
+            }
+        }
+        for (&t, &h) in tunnels {
+            if world.is_known(t) {
+                known.tunnels.insert(t, h);
             }
         }
         known

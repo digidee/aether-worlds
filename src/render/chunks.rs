@@ -25,6 +25,7 @@ pub struct ChunkCache {
     depth_view: Option<wgpu::TextureView>,
     depth_size: [u32; 2],
     discovered: Option<Vec<u8>>,
+    last_fog_epoch: Option<u64>,
 }
 
 /// Face-chunk slot index (matches `World::mark_dirty`).
@@ -65,6 +66,7 @@ impl ChunkCache {
             depth_view: None,
             depth_size: [0; 2],
             discovered: None,
+            last_fog_epoch: None,
         }
     }
 
@@ -72,13 +74,35 @@ impl ChunkCache {
     #[allow(dead_code)]
     pub fn sync(&mut self, world: &mut World) {
         self.discovered = None;
+        self.last_fog_epoch = None;
         self.sync_impl(world, None);
     }
 
     /// Remesh dirty chunks with discovery-aware geometry and invalidate only
     /// chunks affected by known/unknown transitions.
+    #[allow(dead_code)]
     pub fn sync_known(&mut self, world: &mut World, discovered: &[u8]) {
+        self.last_fog_epoch = None;
         self.sync_impl(world, Some(discovered));
+    }
+
+    pub fn sync_known_with_epoch(
+        &mut self,
+        world: &mut World,
+        discovered: &[u8],
+        fog_epoch: u64,
+    ) {
+        if self.last_fog_epoch == Some(fog_epoch)
+            && self
+                .discovered
+                .as_ref()
+                .is_some_and(|prev| prev.len() == discovered.len())
+        {
+            self.remesh(world, Some(discovered));
+            return;
+        }
+        self.sync_impl(world, Some(discovered));
+        self.last_fog_epoch = Some(fog_epoch);
     }
 
     fn sync_impl(&mut self, world: &mut World, discovered: Option<&[u8]>) {
@@ -107,6 +131,10 @@ impl ChunkCache {
                 self.discovered = Some(current.to_vec());
             }
         }
+        self.remesh(world, discovered);
+    }
+
+    fn remesh(&mut self, world: &mut World, discovered: Option<&[u8]>) {
         let meshes = match discovered {
             Some(current) => remesh_dirty_known(world, current),
             None => remesh_dirty(world),

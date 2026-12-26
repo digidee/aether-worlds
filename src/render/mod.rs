@@ -780,8 +780,11 @@ impl Renderer {
             );
             return;
         }
-        self.chunk_cache
-            .sync_known(&mut colony.world, &colony.discovered);
+        self.chunk_cache.sync_known_with_epoch(
+            &mut colony.world,
+            &colony.discovered,
+            colony.fog_epoch,
+        );
         self.post.ensure(size);
 
         let aspect = size[0] as f32 / size[1].max(1) as f32;

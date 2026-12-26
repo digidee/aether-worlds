@@ -662,6 +662,8 @@ impl PlanningKnowledge {
         let mut components = vec![0u16; tile_count];
         let mut next_component = 1u16;
         let mut queue = VecDeque::new();
+        let mut portals = Vec::new();
+        let has_core_tunnels = !nav.core_tunnel_pairs().is_empty();
         for face in crate::voxel::Face::ALL {
             for u in 0..crate::voxel::FACE_N {
                 for v in 0..crate::voxel::FACE_N {
@@ -689,16 +691,18 @@ impl PlanningKnowledge {
                             components[idx] = component;
                             queue.push_back(nb);
                         }
-                        let mut portals = Vec::new();
-                        nav.core_tunnel_targets(cur, &mut portals);
-                        for partner in portals {
-                            let idx = partner.index();
-                            if world.is_known(partner)
-                                && components[idx] == 0
-                                && nav_passable(&world, partner, &nav)
-                            {
-                                components[idx] = component;
-                                queue.push_back(partner);
+                        if has_core_tunnels {
+                            portals.clear();
+                            nav.core_tunnel_targets(cur, &mut portals);
+                            for &partner in &portals {
+                                let idx = partner.index();
+                                if world.is_known(partner)
+                                    && components[idx] == 0
+                                    && nav_passable(&world, partner, &nav)
+                                {
+                                    components[idx] = component;
+                                    queue.push_back(partner);
+                                }
                             }
                         }
                     }
@@ -1699,6 +1703,17 @@ fn engineering_tick_with_crew(
     bot_idx: usize,
     crew: &EngineeringCrew,
 ) -> bool {
+    let knowledge = PlanningKnowledge::new(colony);
+    engineering_tick_with_crew_and_knowledge(colony, &knowledge, bot, bot_idx, crew)
+}
+
+fn engineering_tick_with_crew_and_knowledge(
+    colony: &mut crate::sim::Colony,
+    knowledge: &PlanningKnowledge,
+    bot: &mut Bot,
+    bot_idx: usize,
+    crew: &EngineeringCrew,
+) -> bool {
     if colony.blueprints.is_empty() {
         return false;
     }
@@ -1706,9 +1721,8 @@ fn engineering_tick_with_crew(
         return false;
     }
     let tier = colony.tools.effective();
-    let knowledge = PlanningKnowledge::new(colony);
     let has_harvestable_node = colony.known_nodes().any(|n| {
-        harvest_node_ready(colony, &knowledge, bot.tile, tier, n)
+        harvest_node_ready(colony, knowledge, bot.tile, tier, n)
     });
     // M20/M21: a PAID building site or starship stage outranks civil work.
     let build_site = |bp: &crate::sim::buildings::Blueprint| {
@@ -1724,7 +1738,7 @@ fn engineering_tick_with_crew(
         .iter()
         .enumerate()
         .filter(|(_, bp)| {
-            blueprint_workable_with_knowledge(colony, &knowledge, bp)
+            blueprint_workable_with_knowledge(colony, knowledge, bp)
                 && knowledge.can_work_from(bot.tile, bp.tile)
         })
         .map(|(idx, bp)| (idx, bp.tile))
@@ -1809,7 +1823,7 @@ fn engineering_tick_with_crew(
         }
 
         if bot.target == Some(bp_tile) && !bot.path.is_empty() {
-            walk_toward_with_knowledge(colony, &knowledge, bot, bp_tile, genome);
+            walk_toward_with_knowledge(colony, knowledge, bot, bp_tile, genome);
             return true; // handled: engineer en route (claim the tick!)
         }
 
@@ -1821,7 +1835,7 @@ fn engineering_tick_with_crew(
         ) {
             bot.target = Some(bp_tile);
             bot.path = path.into_iter().skip(1).collect();
-            walk_toward_with_knowledge(colony, &knowledge, bot, bp_tile, genome);
+            walk_toward_with_knowledge(colony, knowledge, bot, bp_tile, genome);
             return true; // handled: engineer en route (claim the tick!)
         }
     }
@@ -2034,6 +2048,20 @@ pub fn harvest_tick_with_roads_and_crew(
     stranded: &[TileCoord],
     crew: &EngineeringCrew,
 ) -> bool {
+    let knowledge = PlanningKnowledge::new(colony);
+    harvest_tick_with_roads_crew_and_knowledge(
+        colony, &knowledge, bot, bot_idx, stranded, crew,
+    )
+}
+
+pub fn harvest_tick_with_roads_crew_and_knowledge(
+    colony: &mut crate::sim::Colony,
+    knowledge: &PlanningKnowledge,
+    bot: &mut Bot,
+    bot_idx: usize,
+    stranded: &[TileCoord],
+    crew: &EngineeringCrew,
+) -> bool {
     // Auto-equip best available tool every tick.
     bot.tier = colony.tools.effective();
 
@@ -2052,8 +2080,6 @@ pub fn harvest_tick_with_roads_and_crew(
         bot.mining_accum = 0.0;
         return false;
     }
-    let knowledge = PlanningKnowledge::new(colony);
-
     // Select one rescue destination for this tick. Medics can leave from the
     // normal donor threshold and cover a 12-tile field-rescue radius; other
     // harvesters retain their existing 95-energy / 14-tile detour behavior.
@@ -2117,7 +2143,7 @@ pub fn harvest_tick_with_roads_and_crew(
                         bot.path.clear();
                     }
                     let genome = bot.genome;
-                    walk_toward_with_knowledge(colony, &knowledge, bot, pad, genome);
+                    walk_toward_with_knowledge(colony, knowledge, bot, pad, genome);
                 }
                 return false; // charging toward resume threshold
             }
@@ -2135,14 +2161,14 @@ pub fn harvest_tick_with_roads_and_crew(
             bot.path.clear();
         }
         let genome = bot.genome;
-        walk_toward_with_knowledge(colony, &knowledge, bot, stranded_tile, genome);
+        walk_toward_with_knowledge(colony, knowledge, bot, stranded_tile, genome);
         return false;
     }
 
     // ---- M17 2A: civil-engineer blueprint construction ----
     // Awake, empty-handed harvesters physically walk to queued blueprints
     // and dig/fill/pave them tile-by-tile (real Dirt/Stone/StoneBrick).
-    if engineering_tick_with_crew(colony, bot, bot_idx, crew) {
+    if engineering_tick_with_crew_and_knowledge(colony, knowledge, bot, bot_idx, crew) {
         return true;
     }
 
@@ -2155,7 +2181,7 @@ pub fn harvest_tick_with_roads_and_crew(
             && !bot.aging()
             && same_resource_nearby_with_knowledge(
                 colony,
-                &knowledge,
+                knowledge,
                 bot.tile,
                 res,
                 bot.tier,
@@ -2197,14 +2223,14 @@ pub fn harvest_tick_with_roads_and_crew(
                 return true; // deposited!
             }
             let genome = bot.genome;
-            walk_toward_with_knowledge(colony, &knowledge, bot, storage, genome);
+            walk_toward_with_knowledge(colony, knowledge, bot, storage, genome);
             return false;
         }
         // Keep harvesting: pin the target to the nearest same-resource node
         // (walk to it if out of reach, mine it right away if in reach).
         if let Some(n) = same_resource_nearby_with_knowledge(
             colony,
-            &knowledge,
+            knowledge,
             bot.tile,
             res,
             bot.tier,
@@ -2222,7 +2248,7 @@ pub fn harvest_tick_with_roads_and_crew(
     // handling have had priority. Existing targets are never replaced here.
     if bot.target.is_none()
         && crew.should_scout(bot_idx, colony)
-        && let Some((t, path)) = pick_fog_frontier_target(colony, &knowledge, bot.tile, bot_idx)
+        && let Some((t, path)) = pick_fog_frontier_target(colony, knowledge, bot.tile, bot_idx)
     {
         bot.target = Some(t);
         bot.path = path;
@@ -2259,7 +2285,7 @@ pub fn harvest_tick_with_roads_and_crew(
         let genome = bot.genome;
         if let Some((t, path)) = pick_target_and_path_with_knowledge(
             colony,
-            &knowledge,
+            knowledge,
             bot.tile,
             bot.tier,
             bot_idx,
@@ -2304,7 +2330,7 @@ pub fn harvest_tick_with_roads_and_crew(
             return false;
         }
         let genome = bot.genome;
-        walk_toward_with_knowledge(colony, &knowledge, bot, target, genome);
+        walk_toward_with_knowledge(colony, knowledge, bot, target, genome);
         return false;
     }
 
@@ -2312,7 +2338,7 @@ pub fn harvest_tick_with_roads_and_crew(
     if !knowledge.is_known(bot.tile) || !in_reach(bot.tile, target) {
         bot.mining_accum = 0.0;
         let genome = bot.genome;
-        walk_toward_with_knowledge(colony, &knowledge, bot, target, genome);
+        walk_toward_with_knowledge(colony, knowledge, bot, target, genome);
         return false;
     }
 
@@ -2464,8 +2490,19 @@ fn walk_toward_3d(
     true
 }
 
+#[allow(dead_code)]
 pub fn deep_miner_tick(
     colony: &mut crate::sim::Colony,
+    bot: &mut Bot,
+    bot_idx: usize,
+) -> bool {
+    let knowledge = PlanningKnowledge::new(colony);
+    deep_miner_tick_with_knowledge(colony, &knowledge, bot, bot_idx)
+}
+
+pub fn deep_miner_tick_with_knowledge(
+    colony: &mut crate::sim::Colony,
+    knowledge: &PlanningKnowledge,
     bot: &mut Bot,
     bot_idx: usize,
 ) -> bool {
@@ -2481,8 +2518,6 @@ pub fn deep_miner_tick(
         bot.mining_accum = 0.0;
         return false;
     }
-    let knowledge = PlanningKnowledge::new(colony);
-
     if !bot.has_cargo() && bot.energy < CHARGED_RESUME {
         let mut pad = colony
             .buildings
@@ -2511,7 +2546,7 @@ pub fn deep_miner_tick(
                         bot.target_depth = Some(0);
                         bot.path_3d.clear();
                     }
-                    walk_toward_3d(colony, &knowledge, bot, (pad, 0), true);
+                    walk_toward_3d(colony, knowledge, bot, (pad, 0), true);
                 }
                 return false;
             }
@@ -2542,7 +2577,7 @@ pub fn deep_miner_tick(
         });
         if let Some((ct_idx, bore_pos)) = bore {
             if (bot.tile, bot.depth) != bore_pos {
-                walk_toward_3d(colony, &knowledge, bot, bore_pos, false);
+                walk_toward_3d(colony, knowledge, bot, bore_pos, false);
                 return false;
             }
             let delta = 0.025
@@ -2647,7 +2682,7 @@ pub fn deep_miner_tick(
             bot.target_depth = Some(0);
             bot.path_3d.clear();
         }
-        walk_toward_3d(colony, &knowledge, bot, (dropoff, 0), true);
+        walk_toward_3d(colony, knowledge, bot, (dropoff, 0), true);
         return false;
     }
 
@@ -2724,7 +2759,7 @@ pub fn deep_miner_tick(
 
     if bot.target.is_none() || bot.target_depth.is_none() {
         if bot.depth > 0 {
-            walk_toward_3d(colony, &knowledge, bot, (colony.core_tile, 0), true);
+            walk_toward_3d(colony, knowledge, bot, (colony.core_tile, 0), true);
         }
         return false;
     }
@@ -2734,7 +2769,7 @@ pub fn deep_miner_tick(
     };
     if !in_reach_3d((bot.tile, bot.depth), (target_tile, target_depth)) {
         bot.mining_accum = 0.0;
-        walk_toward_3d(colony, &knowledge, bot, (target_tile, target_depth), true);
+        walk_toward_3d(colony, knowledge, bot, (target_tile, target_depth), true);
         return false;
     }
     let block = colony.world.underground_block(target_tile, target_depth);
@@ -2794,8 +2829,18 @@ pub fn deep_miner_tick(
 /// Gentle patrol for non-harvesting bots (Researchers / Builders) so they
 /// visibly walk between ResearchLabs and the plateau perimeter instead of
 /// standing motionless inside ColonyCore.
+#[allow(dead_code)]
 pub fn patrol_tick(colony: &crate::sim::Colony, bot: &mut Bot, bot_idx: usize) {
     let knowledge = PlanningKnowledge::new(colony);
+    patrol_tick_with_knowledge(colony, &knowledge, bot, bot_idx);
+}
+
+pub fn patrol_tick_with_knowledge(
+    colony: &crate::sim::Colony,
+    knowledge: &PlanningKnowledge,
+    bot: &mut Bot,
+    bot_idx: usize,
+) {
     let local_labs: Vec<TileCoord> = colony
         .buildings
         .iter()
@@ -2832,7 +2877,7 @@ pub fn patrol_tick(colony: &crate::sim::Colony, bot: &mut Bot, bot_idx: usize) {
             bot.path.clear();
         }
         let genome = bot.genome;
-        walk_toward_with_knowledge(colony, &knowledge, bot, goal, genome);
+        walk_toward_with_knowledge(colony, knowledge, bot, goal, genome);
     }
 }
 
