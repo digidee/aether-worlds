@@ -662,6 +662,68 @@ pub struct HudState {
     pub auto_recruit: bool,
 }
 
+/// Deterministic right-aligned two-column HUD geometry derived purely from the
+/// viewport rect so windows never drift or overlap on 1280x720..4K screens.
+struct RightHudLayout {
+    top_y: f32,
+    col1_x: f32,
+    col1_w: f32,
+    col2_x: f32,
+    col2_w: f32,
+    civ_total_h: f32,
+    civ_scroll_max_h: f32,
+    roster_y: f32,
+    roster_total_h: f32,
+    roster_scroll_max_h: f32,
+    globe_y: f32,
+    globe_h: f32,
+}
+
+impl RightHudLayout {
+    fn compute(hud_rect: egui::Rect) -> Self {
+        let gap = 8.0;
+        let top_y = hud_rect.top() + 74.0;
+        let bottom_y = (hud_rect.bottom() - 68.0).max(top_y + 380.0);
+        let avail_h = (bottom_y - top_y).max(380.0);
+
+        let col1_w = 296.0;
+        let col1_outer = 324.0;
+        let col1_x = (hud_rect.right() - col1_outer - gap).max(hud_rect.left() + gap);
+
+        let col2_w = 196.0;
+        let col2_outer = 224.0;
+        let col2_x = (col1_x - col2_outer - gap).max(hud_rect.left() + gap);
+
+        let globe_h = 156.0_f32.min((avail_h * 0.28).max(140.0));
+        let globe_y = bottom_y - globe_h;
+
+        let remaining_h = (globe_y - gap - top_y).max(200.0);
+        let civ_outer_h = (remaining_h * 0.50).clamp(155.0, 390.0);
+        let civ_total_h = (civ_outer_h - 44.0).max(110.0);
+        let civ_scroll_max_h = (civ_outer_h - 140.0).max(52.0);
+
+        let roster_y = top_y + civ_outer_h + gap;
+        let roster_outer_h = (globe_y - gap - roster_y).max(110.0);
+        let roster_total_h = (roster_outer_h - 48.0).max(64.0);
+        let roster_scroll_max_h = (roster_outer_h - 144.0).max(28.0);
+
+        Self {
+            top_y,
+            col1_x,
+            col1_w,
+            col2_x,
+            col2_w,
+            civ_total_h,
+            civ_scroll_max_h,
+            roster_y,
+            roster_total_h,
+            roster_scroll_max_h,
+            globe_y,
+            globe_h,
+        }
+    }
+}
+
 fn panel() -> egui::Frame {
     egui::Frame::default()
         .fill(Color32::from_rgba_unmultiplied(12, 16, 24, 214))
@@ -1243,21 +1305,22 @@ pub fn draw(
 
     // ---- Civ Score & AI Strategy card (floating top-right) ----
     let hud_rect = ctx.content_rect();
-    let civ_default_pos = egui::pos2(hud_rect.right() - 8.0, hud_rect.top() + 74.0);
+    let layout = RightHudLayout::compute(hud_rect);
     let civ_resp = egui::Window::new("CIV SCORE")
         .id(egui::Id::unique("civ_score_card"))
         .resizable(true)
         .movable(true)
         .collapsible(true)
         .frame(panel())
-        .pivot(egui::Align2::RIGHT_TOP)
-        .default_pos(civ_default_pos)
-        .default_width(290.0)
-        .max_width(290.0)
-        .min_size(egui::vec2(240.0, 120.0))
+        .default_pos(egui::pos2(layout.col1_x, layout.top_y))
+        .default_width(layout.col1_w)
+        .max_width(layout.col1_w)
+        .max_height(layout.civ_total_h)
+        .min_size(egui::vec2(220.0, 120.0))
         .order(egui::Order::Foreground)
         .fade_in(false)
         .show(ctx, |ui| {
+            ui.set_max_width(layout.col1_w);
             ui.take_available_width();
             let s = score::CivScore::compute(colony);
             ui.label(
@@ -1284,7 +1347,7 @@ pub fn draw(
             egui::ScrollArea::vertical()
                 .id_salt("civ_score_scroll")
                 .auto_shrink([false, true])
-                .max_height(340.0)
+                .max_height(layout.civ_scroll_max_h)
                 .show(ui, |ui| {
             // 4-category breakdown.
             let cats = [
@@ -1617,8 +1680,8 @@ pub fn draw(
         .map(|response| response.response.rect)
         .unwrap_or_else(|| {
             egui::Rect::from_min_size(
-                egui::pos2(hud_rect.right() - 298.0, hud_rect.top() + 74.0),
-                egui::vec2(290.0, 430.0),
+                egui::pos2(layout.col1_x, layout.top_y),
+                egui::vec2(layout.col1_w, layout.civ_total_h),
             )
         });
 
@@ -1631,17 +1694,14 @@ pub fn draw(
         .movable(true)
         .collapsible(true)
         .frame(panel())
-        .pivot(egui::Align2::RIGHT_TOP)
-        .default_pos(egui::pos2(
-            (civ_rect.left() - 8.0).min(hud_rect.right() - 310.0),
-            hud_rect.top() + 74.0,
-        ))
-        .default_width(240.0)
-        .max_width(290.0)
-        .min_size(egui::vec2(180.0, 100.0))
+        .default_pos(egui::pos2(layout.col2_x, layout.top_y))
+        .default_width(layout.col2_w)
+        .max_width(layout.col2_w)
+        .min_size(egui::vec2(170.0, 90.0))
         .order(egui::Order::Foreground)
         .fade_in(false)
         .show(ctx, |ui| {
+            ui.set_max_width(layout.col2_w);
             egui::ScrollArea::vertical()
                 .id_salt("cities_scroll")
                 .auto_shrink([true, true])
@@ -2171,6 +2231,7 @@ fn bot_inspector(
         ("Idle".to_string(), ok_col)
     };
     let hud_rect = ctx.content_rect();
+    let layout = RightHudLayout::compute(hud_rect);
     egui::Window::new("BOT INSPECTOR")
         .id(egui::Id::unique("bot_inspector"))
         .resizable(true)
@@ -2183,13 +2244,13 @@ fn bot_inspector(
                 .corner_radius(8.0)
                 .inner_margin(8.0),
         )
-        .pivot(egui::Align2::RIGHT_TOP)
         .default_pos(egui::pos2(
-            hud_rect.right() - 310.0,
-            cities_rect.bottom() + 8.0,
+            layout.col2_x,
+            (cities_rect.bottom() + 8.0).max(layout.top_y + 120.0),
         ))
-        .default_width(260.0)
-        .min_width(220.0)
+        .default_width(layout.col2_w)
+        .max_width(240.0)
+        .min_width(180.0)
         .order(egui::Order::Foreground)
         .fade_in(false)
         .show(ctx, |ui| {
@@ -2445,6 +2506,7 @@ fn building_inspector(
         .iter()
         .find(|b| b.tile == sel && st.selected_building.is_some());
     let hud_rect = ctx.content_rect();
+    let layout = RightHudLayout::compute(hud_rect);
     egui::Window::new("INSPECTOR")
         .id(egui::Id::unique("building_inspector"))
         .resizable(true)
@@ -2457,13 +2519,13 @@ fn building_inspector(
                 .corner_radius(8.0)
                 .inner_margin(8.0),
         )
-        .pivot(egui::Align2::RIGHT_TOP)
         .default_pos(egui::pos2(
-            hud_rect.right() - 310.0,
-            cities_rect.bottom() + 8.0,
+            layout.col2_x,
+            (cities_rect.bottom() + 8.0).max(layout.top_y + 120.0),
         ))
-        .default_width(260.0)
-        .min_width(220.0)
+        .default_width(layout.col2_w)
+        .max_width(240.0)
+        .min_width(180.0)
         .order(egui::Order::Foreground)
         .fade_in(false)
         .show(ctx, |ui| {
@@ -2915,37 +2977,20 @@ fn bot_roster_card(
     ctx: &egui::Context,
     colony: &Colony,
     st: &mut HudState,
-    civ_rect: egui::Rect,
-    cities_rect: egui::Rect,
+    _civ_rect: egui::Rect,
+    _cities_rect: egui::Rect,
 ) -> egui::Rect {
     let hud_rect = ctx.content_rect();
-    let below_y = civ_rect.bottom() + 8.0;
+    let layout = RightHudLayout::compute(hud_rect);
     let fallback = egui::Rect::from_min_size(
-        egui::pos2(hud_rect.right() - 298.0, below_y),
-        egui::vec2(290.0, 0.0),
+        egui::pos2(layout.col1_x, layout.roster_y),
+        egui::vec2(layout.col1_w, 0.0),
     );
     if !st.roster_open {
         return fallback;
     }
-    // CITIES occupies the second column immediately to the left. Do not draw
-    // into it if a user has moved or resized that window into our column.
-    if hud_rect.right() - 8.0 - 290.0 < cities_rect.right() {
-        return fallback;
-    }
 
-    // The globe can grow beyond its suggested size as its overlays are laid
-    // out. Use its settled bottom-right rectangle from the previous pass; the
-    // compact default is the first-pass fallback.
-    let previous_globe_rect = ctx
-        .memory(|mem| mem.area_rect(egui::Id::unique("globe_minimap_card")))
-        .filter(|rect| {
-            (rect.right() - (hud_rect.right() - 8.0)).abs() < 1.0
-                && (rect.bottom() - (hud_rect.bottom() - 48.0)).abs() < 1.0
-        });
-    let globe_top = previous_globe_rect
-        .map(|rect| rect.top())
-        .unwrap_or(hud_rect.bottom() - 48.0 - 155.0);
-    let available_between_civ_and_globe = (globe_top - 8.0 - below_y).max(0.0);
+    let available_between_civ_and_globe = layout.roster_scroll_max_h;
 
     let mut order: Vec<usize> = (0..colony.bots.len()).collect();
     order.sort_by(|&a, &b| {
@@ -2976,14 +3021,15 @@ fn bot_roster_card(
         .movable(true)
         .collapsible(true)
         .frame(panel())
-        .pivot(egui::Align2::RIGHT_TOP)
-        .default_pos(egui::pos2(hud_rect.right() - 8.0, below_y))
-        .default_width(290.0)
-        .min_width(240.0)
-        .max_height(available_between_civ_and_globe)
+        .default_pos(egui::pos2(layout.col1_x, layout.roster_y))
+        .default_width(layout.col1_w)
+        .max_width(layout.col1_w)
+        .min_width(220.0)
+        .max_height(layout.roster_total_h)
         .order(egui::Order::Foreground)
         .fade_in(false)
         .show(ctx, |ui| {
+            ui.set_max_width(layout.col1_w);
             ui.take_available_width();
             ui.horizontal(|ui| {
                     ui.label(
@@ -4936,34 +4982,29 @@ fn globe_minimap_card(
     cam_focus_dir: glam::Vec3,
 ) {
     let screen_rect = ctx.content_rect();
-    let (default_pos, pivot, default_size) = if st.minimap_fullscreen {
-        let map_w = (screen_rect.width() * 0.82).clamp(160.0, 1100.0);
-        let map_h = map_w * 0.5;
-        (
-            screen_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            egui::vec2(map_w + 56.0, map_h + 138.0),
-        )
-    } else {
-        (
-            egui::pos2(screen_rect.right() - 8.0, screen_rect.bottom() - 48.0),
-            egui::Align2::RIGHT_BOTTOM,
-            egui::vec2(240.0, 155.0),
-        )
-    };
-    egui::Window::new("GLOBE MAP")
+    let layout = RightHudLayout::compute(screen_rect);
+    let mut win = egui::Window::new("GLOBE MAP")
         .id(egui::Id::unique("globe_minimap_card"))
         .resizable(true)
         .movable(true)
         .collapsible(true)
         .frame(panel())
-        .pivot(pivot)
-        .default_pos(default_pos)
-        .default_size(default_size)
         .min_size(egui::vec2(220.0, 140.0))
         .order(egui::Order::Foreground)
-        .fade_in(false)
-        .show(ctx, |ui| {
+        .fade_in(false);
+    win = if st.minimap_fullscreen {
+        let map_w = (screen_rect.width() * 0.82).clamp(160.0, 1100.0);
+        let map_h = map_w * 0.5;
+        win.pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(screen_rect.center())
+            .default_size(egui::vec2(map_w + 56.0, map_h + 138.0))
+    } else {
+        win.default_pos(egui::pos2(layout.col1_x, layout.globe_y))
+            .default_size(egui::vec2(layout.col1_w, layout.globe_h))
+            .max_width(layout.col1_w)
+            .max_height(layout.globe_h)
+    };
+    win.show(ctx, |ui| {
             ui.take_available_width();
             egui::ScrollArea::vertical()
                 .id_salt("globe_minimap_scroll")
@@ -5879,53 +5920,57 @@ mod tests {
 
     #[test]
     fn right_aligned_hud_windows_fit_without_overlap() {
-        let (w, h) = (1920.0, 1080.0);
-        let ctx = egui::Context::default();
-        let colony = Colony::new(11);
-        let mut st = HudState::default();
-        let input = || egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(w, h),
-            )),
-            ..Default::default()
-        };
-        for _ in 0..3 {
-            ctx.begin_pass(input());
-            draw(&ctx, &colony, &mut st, 10.0, glam::Vec3::Y);
-            let _ = ctx.end_pass();
-        }
-        let names = [
-            "civ_score_card",
-            "bot_roster_card",
-            "globe_minimap_card",
-            "cities_card_float",
-        ];
-        let rects: Vec<(&str, egui::Rect)> = ctx.memory(|mem| {
-            names
-                .into_iter()
-                .map(|name| {
-                    let rect = mem
-                        .area_rect(egui::Id::unique(name))
-                        .unwrap_or_else(|| panic!("missing HUD window rect for {name}"));
-                    (name, rect)
-                })
-                .collect()
-        });
-        for &(name, rect) in &rects {
-            assert!(
-                rect.left() > w * 0.5,
-                "HUD window {name} should open on the right half: {rect:?}"
-            );
-        }
-        for i in 0..rects.len() {
-            for j in (i + 1)..rects.len() {
-                let (a_name, a_rect) = rects[i];
-                let (b_name, b_rect) = rects[j];
+        for (w, h) in [(1280.0, 720.0), (1920.0, 1080.0)] {
+            let ctx = egui::Context::default();
+            let mut colony = Colony::new(11);
+            for _ in 0..80 {
+                colony.tick();
+            }
+            let mut st = HudState::default();
+            let input = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(w, h),
+                )),
+                ..Default::default()
+            };
+            for _ in 0..4 {
+                ctx.begin_pass(input());
+                draw(&ctx, &colony, &mut st, 10.0, glam::Vec3::Y);
+                let _ = ctx.end_pass();
+            }
+            let names = [
+                "civ_score_card",
+                "bot_roster_card",
+                "globe_minimap_card",
+                "cities_card_float",
+            ];
+            let rects: Vec<(&str, egui::Rect)> = ctx.memory(|mem| {
+                names
+                    .into_iter()
+                    .map(|name| {
+                        let rect = mem
+                            .area_rect(egui::Id::unique(name))
+                            .unwrap_or_else(|| panic!("missing HUD window rect for {name}"));
+                        (name, rect)
+                    })
+                    .collect()
+            });
+            for &(name, rect) in &rects {
                 assert!(
-                    !a_rect.intersects(b_rect),
-                    "HUD windows {a_name} ({a_rect:?}) and {b_name} ({b_rect:?}) overlap"
+                    rect.left() > w * 0.5,
+                    "[{w}x{h}] HUD window {name} should open on the right half: {rect:?}"
                 );
+            }
+            for i in 0..rects.len() {
+                for j in (i + 1)..rects.len() {
+                    let (a_name, a_rect) = rects[i];
+                    let (b_name, b_rect) = rects[j];
+                    assert!(
+                        !a_rect.intersects(b_rect),
+                        "[{w}x{h}] HUD windows {a_name} ({a_rect:?}) and {b_name} ({b_rect:?}) overlap"
+                    );
+                }
             }
         }
     }
