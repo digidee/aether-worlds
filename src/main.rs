@@ -978,7 +978,7 @@ impl App {
                 Some(self.galaxy.unified_planet_pos(idx, render::scene_time(&self.colony)));
         }
         if self.cam.zoom_target.is_some_and(|target| target < 300.0)
-            && self.cam.dist < 500.0
+            && self.cam.dist < 950.0
             && let Some(idx) = self.galaxy_cam.selected_planet
             && idx != self.galaxy.viewed_planet_idx
         {
@@ -2149,7 +2149,7 @@ impl ApplicationHandler for App {
                         }
                     }
                     if zooming_in
-                        && self.cam.dist < 500.0
+                        && self.cam.dist < 950.0
                         && let Some(idx) = self.galaxy_cam.selected_planet
                         && idx != self.galaxy.viewed_planet_idx
                     {

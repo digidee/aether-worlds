@@ -181,11 +181,36 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     let angle = time * 0.045 + seed;
     let rotated = rotate_y(n, angle);
     let p = rotated * (2.5 + fract(seed) * 2.0);
-    let surface = terrain(theme, n, p);
     let sun_dir = normalize(glob.sun_pos_time.xyz - i.world);
     let ndotl_raw = dot(n, sun_dir);
     let day = smoothstep(-0.055, 0.075, ndotl_raw);
     let diffuse = max(ndotl_raw, 0.0);
+
+    // Uncharted planets (tint.w < 0.5) are shrouded in a 3D lit swirling cloud
+    // globe matching fog.wgsl so they stay mysterious until an Observer Probe
+    // scans them and transition seamlessly on zoom-in.
+    if i.tint.w < 0.5 {
+        let drift = vec3<f32>(time * 0.012, 0.0, -time * 0.008);
+        let swirl = fbm(n * 3.8 + drift);
+        let detail = fbm(n * 8.2 - drift * 1.4);
+        let cloud_band = smoothstep(0.32, 0.76, swirl * 0.72 + detail * 0.28);
+        let day_base = vec3<f32>(0.13, 0.24, 0.38);
+        let day_cloud = vec3<f32>(0.36, 0.48, 0.62);
+        let night_base = vec3<f32>(0.018, 0.032, 0.068);
+        let day_lit = smoothstep(-0.18, 0.25, ndotl_raw);
+        let lit_surface = mix(day_base, day_cloud, cloud_band) * (0.28 + 0.95 * diffuse);
+        let dark_surface = night_base * (0.75 + 0.55 * cloud_band);
+        var ucol = mix(dark_surface, lit_surface, day_lit);
+        let term = exp(-pow(ndotl_raw * 5.0, 2.0));
+        ucol = ucol + vec3<f32>(0.85, 0.40, 0.14) * term * 0.22;
+        ucol = ucol + vec3<f32>(0.24, 0.58, 0.98) * fresnel * (0.18 + 0.52 * day_lit);
+        if i.params.w > 0.5 {
+            ucol = ucol + vec3<f32>(1.0, 0.85, 0.35) * fresnel * 0.55;
+        }
+        return vec4<f32>(ucol, 1.0);
+    }
+
+    let surface = terrain(theme, n, p);
 
     let cloud_p = rotate_y(n, angle + time * 0.009) * 3.7 + vec3<f32>(time * 0.018, 0.0, 0.0);
     let cloud_field = fbm(cloud_p);

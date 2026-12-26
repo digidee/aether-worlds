@@ -402,12 +402,13 @@ impl Renderer {
                 .iter()
                 .position(|candidate| *candidate == planet.theme)
                 .unwrap_or(0) as f32;
+            let surveyed_a = if planet.surveyed { 1.0 } else { 0.0 };
             let tint = match planet.theme {
-                crate::voxel::PlanetTheme::Terran => [0.20, 0.52, 1.0, 1.0],
-                crate::voxel::PlanetTheme::Archipelago => [0.12, 0.85, 0.78, 1.0],
-                crate::voxel::PlanetTheme::FrozenAlpine => [0.42, 0.72, 1.0, 1.0],
-                crate::voxel::PlanetTheme::VolcanicIron => [1.0, 0.24, 0.07, 1.0],
-                crate::voxel::PlanetTheme::AetherDesert => [0.95, 0.58, 0.20, 1.0],
+                crate::voxel::PlanetTheme::Terran => [0.20, 0.52, 1.0, surveyed_a],
+                crate::voxel::PlanetTheme::Archipelago => [0.12, 0.85, 0.78, surveyed_a],
+                crate::voxel::PlanetTheme::FrozenAlpine => [0.42, 0.72, 1.0, surveyed_a],
+                crate::voxel::PlanetTheme::VolcanicIron => [1.0, 0.24, 0.07, surveyed_a],
+                crate::voxel::PlanetTheme::AetherDesert => [0.95, 0.58, 0.20, surveyed_a],
             };
             bodies.push(pipelines::GalaxyBody {
                 center_radius: [position.x, position.y, position.z, planet.planet_radius],
