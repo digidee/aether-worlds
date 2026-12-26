@@ -3680,6 +3680,34 @@ fn building_inspector(
                                 st.selected_tile = None;
                                 st.selected_bot = None;
                             }
+                            if let Some(lm) = colony.world.landmarks.iter().find(|lm| lm.tile == sel) {
+                                let relics = colony.discovered_landmark_count();
+                                ui.separator();
+                                ui.label(
+                                    RichText::new("ANCIENT LANDMARK")
+                                        .color(Color32::from_rgb(255, 145, 225))
+                                        .strong()
+                                        .size(11.0),
+                                );
+                                ui.label(
+                                    RichText::new(lm.kind.display_name())
+                                        .color(Color32::from_rgb(255, 215, 95))
+                                        .strong(),
+                                );
+                                ui.label(
+                                    RichText::new(lm.kind.lore())
+                                        .color(Color32::from_rgb(190, 210, 230))
+                                        .size(11.0),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Relic Bonus: +5% Speed & Mining (Colony Relics: {relics}/6 = +{}%)",
+                                        relics * 5
+                                    ))
+                                    .color(Color32::from_rgb(255, 145, 225))
+                                    .size(11.0),
+                                );
+                            }
                             let on_road = colony
                                 .buildings
                                 .iter()
@@ -4947,6 +4975,46 @@ mod tests {
         assert!(!hidden.contains("AetherCore"), "hidden inspector: {hidden}");
         assert!(!hidden.contains("Surface:"), "hidden inspector: {hidden}");
         assert!(!hidden.contains("Height"), "hidden inspector: {hidden}");
+    }
+
+    #[test]
+    fn landmark_metadata_is_nonempty_ascii() {
+        for kind in [
+            crate::voxel::LandmarkKind::HeartwoodGrove,
+            crate::voxel::LandmarkKind::GeothermalVent,
+            crate::voxel::LandmarkKind::AncientMonolith,
+            crate::voxel::LandmarkKind::CrystallineRidge,
+            crate::voxel::LandmarkKind::TidalBeacon,
+        ] {
+            assert!(!kind.display_name().is_empty());
+            assert!(kind.display_name().is_ascii());
+            assert!(!kind.lore().is_empty());
+            assert!(kind.lore().is_ascii());
+        }
+    }
+
+    #[test]
+    fn inspector_conceals_undiscovered_landmark_and_shows_discovered_lore() {
+        let mut colony = Colony::new(11);
+        let tile = TileCoord::new(crate::voxel::Face::NegY, 0, 0);
+        let kind = crate::voxel::LandmarkKind::AncientMonolith;
+        colony.world.landmarks = vec![crate::voxel::BiomeLandmark { tile, kind }];
+        colony.discovered.fill(255);
+        let mut st = HudState {
+            selected_tile: Some(tile),
+            ..Default::default()
+        };
+
+        let known = inspector_text(&colony, &mut st);
+        assert!(known.contains(kind.display_name()), "known inspector: {known}");
+        assert!(known.contains(kind.lore()), "known inspector: {known}");
+        assert!(known.contains("Relic Bonus"), "known inspector: {known}");
+
+        colony.discovered[tile.index()] = 0;
+        let hidden = inspector_text(&colony, &mut st);
+        assert!(!hidden.contains(kind.display_name()), "hidden inspector: {hidden}");
+        assert!(!hidden.contains(kind.lore()), "hidden inspector: {hidden}");
+        assert!(!hidden.contains("Relic Bonus"), "hidden inspector: {hidden}");
     }
 
     #[test]

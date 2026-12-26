@@ -195,6 +195,61 @@ impl MinimapCache {
 }
 
 
+/// Paints an ASCII tooltip inside the map clip region so entity details never
+/// depend on egui's external tooltip API or leak outside the minimap.
+fn paint_minimap_tooltip(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    map_rect: egui::Rect,
+    marker: Pos2,
+    text: String,
+) {
+    let font_id = egui::FontId::proportional(10.0);
+    let text_color = Color32::from_rgb(235, 242, 250);
+    let text_width = ctx.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(text.clone(), font_id.clone(), text_color)
+            .size()
+            .x
+    });
+    let size = Vec2::new(
+        (text_width + 10.0).min((map_rect.width() - 4.0).max(0.0)),
+        18.0_f32.min((map_rect.height() - 4.0).max(0.0)),
+    );
+    let max_x = (map_rect.right() - size.x - 2.0).max(map_rect.left() + 2.0);
+    let max_y = (map_rect.bottom() - size.y - 2.0).max(map_rect.top() + 2.0);
+    let preferred_y = if marker.y - size.y - 8.0 >= map_rect.top() + 2.0 {
+        marker.y - size.y - 8.0
+    } else {
+        marker.y + 8.0
+    };
+    let tooltip_rect = egui::Rect::from_min_size(
+        Pos2::new(
+            (marker.x - size.x / 2.0).clamp(map_rect.left() + 2.0, max_x),
+            preferred_y.clamp(map_rect.top() + 2.0, max_y),
+        ),
+        size,
+    );
+    painter.rect_filled(
+        tooltip_rect,
+        4.0,
+        Color32::from_rgba_unmultiplied(8, 12, 20, 235),
+    );
+    painter.rect_stroke(
+        tooltip_rect,
+        4.0,
+        Stroke::new(1.0, Color32::from_rgb(255, 215, 95)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        tooltip_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        font_id,
+        text_color,
+    );
+}
+
 /// Bottom-right clickable 360-degree globe minimap showing terrain, paved
 /// highways, cities, camera reticle, and every living bot (strain-colored;
 /// red-amber ring if stopped/depleted; gold ring if selected). Clicking or
@@ -400,7 +455,12 @@ pub(super) fn globe_minimap_card(
                 }
 
                 // Cities: cyan-white diamond for Capital, emerald-gold diamond for satellites.
-                for (i, hub) in colony.city_hubs().into_iter().enumerate() {
+                for (i, hub) in colony
+                    .city_hubs()
+                    .into_iter()
+                    .filter(|hub| colony.is_tile_discovered(*hub))
+                    .enumerate()
+                {
                     let p = to_pos(tile_normal(hub));
                     let fill = if i == 0 {
                         Color32::from_rgb(130, 235, 255)
@@ -468,23 +528,76 @@ pub(super) fn globe_minimap_card(
                     painter.circle_filled(p, 1.35, Color32::from_rgb(255, 235, 145));
                 }
 
-                // Hover detection against live bot positions so clicking a bot dot
-                // snaps cleanly onto that bot and selects it.
+                // Priority-ordered hover detection only includes discovered entities.
                 let hover_pos = resp.hover_pos();
+                let mut hovered_landmark: Option<(usize, Pos2)> = None;
+                let mut hovered_city: Option<(usize, Pos2)> = None;
+                let mut hovered_drone: Option<(usize, Pos2)> = None;
                 let mut hovered_bot: Option<(usize, Pos2)> = None;
-                let mut bot_positions: Vec<(usize, Pos2)> = Vec::with_capacity(colony.bots.len());
-                for (idx, b) in colony.bots.iter().enumerate() {
-                    let p = to_pos(tile_normal(b.tile));
-                    bot_positions.push((idx, p));
-                    if let Some(hp) = hover_pos {
+                if let Some(hp) = hover_pos {
+                    for (idx, landmark) in colony
+                        .world
+                        .landmarks
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, lm)| colony.is_tile_discovered(lm.tile))
+                    {
+                        let p = to_pos(tile_normal(landmark.tile));
                         let d = hp.distance(p);
-                        if d <= 8.0
-                            && hovered_bot.is_none_or(|(_, bp)| d < hp.distance(bp))
+                        if d <= 9.0
+                            && hovered_landmark.is_none_or(|(_, bp)| d < hp.distance(bp))
                         {
-                            hovered_bot = Some((idx, p));
+                            hovered_landmark = Some((idx, p));
+                        }
+                    }
+                    let cities = colony.cities();
+                    for (idx, city) in cities
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, city)| colony.is_tile_discovered(city.hub))
+                    {
+                        let p = to_pos(tile_normal(city.hub));
+                        let d = hp.distance(p);
+                        if d <= 9.0 && hovered_city.is_none_or(|(_, bp)| d < hp.distance(bp)) {
+                            hovered_city = Some((idx, p));
+                        }
+                    }
+                    for (idx, drone) in colony
+                        .hover_drones
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, drone)| colony.is_tile_discovered(drone.tile))
+                    {
+                        let p = to_pos(tile_normal(drone.tile));
+                        let d = hp.distance(p);
+                        if d <= 9.0
+                            && hovered_drone.is_none_or(|(_, bp)| d < hp.distance(bp))
+                        {
+                            hovered_drone = Some((idx, p));
+                        }
+                    }
+                    if st.map_show_bots {
+                        for (idx, b) in colony
+                            .bots
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, bot)| colony.is_tile_discovered(bot.tile))
+                        {
+                            let p = to_pos(tile_normal(b.tile));
+                            let d = hp.distance(p);
+                            if d <= 8.0 && hovered_bot.is_none_or(|(_, bp)| d < hp.distance(bp)) {
+                                hovered_bot = Some((idx, p));
+                            }
                         }
                     }
                 }
+
+                let bot_positions: Vec<(usize, Pos2)> = colony
+                    .bots
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, b)| (idx, to_pos(tile_normal(b.tile))))
+                    .collect();
 
                 // Active Frontier Scouts: a gold ring on the known bot tile and
                 // a restrained tether to its known frontier target. Neither the
@@ -518,6 +631,9 @@ pub(super) fn globe_minimap_card(
                 if st.map_show_bots {
                     for &(idx, p) in &bot_positions {
                         let b = &colony.bots[idx];
+                        if !colony.is_tile_discovered(b.tile) {
+                            continue;
+                        }
                         let stopped = b.is_depleted();
                         let col = if stopped {
                             Color32::from_rgb(255, 95, 60)
@@ -601,6 +717,18 @@ pub(super) fn globe_minimap_card(
                     );
                 }
 
+                let hovered_marker = hovered_landmark
+                    .or(hovered_city)
+                    .or(hovered_drone)
+                    .or(hovered_bot);
+                if let Some((_, p)) = hovered_marker {
+                    painter.circle_stroke(
+                        p,
+                        7.5,
+                        Stroke::new(1.3, Color32::from_rgb(255, 225, 105)),
+                    );
+                }
+
                 // Current camera focus reticle (white crosshair + subtle box).
                 let cam_p = to_pos(cam_focus_dir);
                 let ret_col = Color32::from_rgba_unmultiplied(245, 250, 255, 220);
@@ -663,7 +791,19 @@ pub(super) fn globe_minimap_card(
 
                 // Click or drag to rotate the globe smoothly to the clicked spot / bot!
                 if resp.clicked() {
-                    if let Some((bidx, _)) = hovered_bot {
+                    if let Some((idx, _)) = hovered_landmark {
+                        let lm = colony.world.landmarks[idx];
+                        st.minimap_dir_request = Some(tile_normal(lm.tile));
+                        st.selected_tile = Some(lm.tile);
+                        st.selected_building = None;
+                        st.selected_bot = None;
+                    } else if let Some((idx, _)) = hovered_city {
+                        let hub = colony.cities()[idx].hub;
+                        st.minimap_dir_request = Some(tile_normal(hub));
+                        st.selected_building = Some(hub);
+                        st.selected_tile = Some(hub);
+                        st.selected_bot = None;
+                    } else if let Some((bidx, _)) = hovered_bot.filter(|_| hovered_drone.is_none()) {
                         let b = &colony.bots[bidx];
                         st.minimap_dir_request = Some(tile_normal(b.tile));
                         st.selected_bot = Some(b.id);
@@ -698,23 +838,61 @@ pub(super) fn globe_minimap_card(
                     });
                 }
 
-                // Helpful hover tooltip (bot summary or map navigation hint).
-                if let Some((bidx, _)) = hovered_bot {
+                // Compact rich entity tooltip, painted inside the map clip rect.
+                let hover_text = if let Some((idx, p)) = hovered_landmark {
+                    let lm = colony.world.landmarks[idx];
+                    Some((
+                        p,
+                        format!(
+                            "{} [Relic +5%] (Click to inspect)",
+                            lm.kind.display_name()
+                        ),
+                    ))
+                } else if let Some((idx, p)) = hovered_city {
+                    let city = colony.cities()[idx].clone();
+                    let bots = colony
+                        .bots
+                        .iter()
+                        .filter(|b| {
+                            crate::sim::pathfinding::heuristic(b.tile, city.hub) <= 14
+                        })
+                        .count();
+                    let link = if city.is_capital {
+                        "Cap"
+                    } else if colony.same_component(colony.core_tile, city.hub) {
+                        "Link"
+                    } else {
+                        "Unlinked"
+                    };
+                    Some((p, format!("{} ({bots} bots) [{link}]", city.name)))
+                } else if let Some((idx, p)) = hovered_drone {
+                    let drone = &colony.hover_drones[idx];
+                    let status = if drone.target.is_some() {
+                        "Building"
+                    } else {
+                        "Idle"
+                    };
+                    Some((p, format!("Hover Drone #{} ({status})", drone.id)))
+                } else if let Some((bidx, p)) = hovered_bot {
                     let b = &colony.bots[bidx];
                     let eng_pct = ((b.energy / b.max_energy.max(1.0)) * 100.0).round() as u32;
-                    let status = if b.is_depleted() {
-                        "STOP (0%)".to_string()
-                    } else {
-                        format!("{eng_pct}% eng")
-                    };
-                    resp.on_hover_text(format!(
-                        "Bot #{} ({}) - Gen {} - {} | {}\nClick to rotate globe to bot",
-                        b.id,
-                        b.kind.name(),
-                        b.generation,
-                        b.genome.species_name(),
-                        status
-                    ));
+                    let species = colony.display_species_name(b.genome.species_name());
+                    let species: String = species
+                        .chars()
+                        .map(|c| if c.is_ascii() { c } else { '?' })
+                        .collect();
+                    Some((
+                        p,
+                        format!(
+                            "Bot #{} {} | Gen {} | {}%",
+                            b.id, species, b.generation, eng_pct
+                        ),
+                    ))
+                } else {
+                    None
+                };
+                if let Some((p, text)) = hover_text {
+                    paint_minimap_tooltip(ctx, &painter, rect, p, text);
                 } else {
                     resp.on_hover_text(
                         "360-deg Globe Minimap (Capital centered)\nLMB click/drag: rotate globe | RMB: drop/clear Rally Banner\nDots = bots, Diamonds = cities",

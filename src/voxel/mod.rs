@@ -334,6 +334,38 @@ pub enum LandmarkKind {
     TidalBeacon,
 }
 
+impl LandmarkKind {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::HeartwoodGrove => "Heartwood Grove",
+            Self::GeothermalVent => "Geothermal Vent",
+            Self::AncientMonolith => "Ancient Monolith",
+            Self::CrystallineRidge => "Crystalline Ridge",
+            Self::TidalBeacon => "Tidal Beacon",
+        }
+    }
+
+    pub fn lore(self) -> &'static str {
+        match self {
+            Self::HeartwoodGrove => {
+                "An ancient bio-resonant canopy hums with the song of a vanished forest."
+            }
+            Self::GeothermalVent => {
+                "A deep mantle energy plume breathes through the fractured crust."
+            }
+            Self::AncientMonolith => {
+                "A precursor obelisk is inscribed with orbital charts of lost worlds."
+            }
+            Self::CrystallineRidge => {
+                "A harmonic quartz prism formation rings with distant starlight."
+            }
+            Self::TidalBeacon => {
+                "A coastal navigation spire from a lost starfaring age still guides the tide."
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BiomeLandmark {
     pub tile: TileCoord,
