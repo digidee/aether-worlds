@@ -691,6 +691,7 @@ pub struct HudState {
     pub launch_observer_request: Option<usize>,
     pub launch_recon_satellite_request: bool,
     pub auto_observer_request: bool,
+    pub auto_survey_galaxy: bool,
     /// Uncolonized planet currently being surveyed up close (no bots/buildings).
     pub inspecting_planet:
         Option<(String, PlanetTheme, crate::render::galaxy::Faction, bool)>,
@@ -1082,6 +1083,17 @@ fn galaxy_hud(
             {
                 st.toggle_rivals_request = true;
             }
+            let colonized_count = system.planets.iter().filter(|p| p.colonized).count();
+            if colonized_count >= 1 {
+                let surveyed_count = system.planets.iter().filter(|p| p.surveyed).count();
+                ui.label(format!(
+                    "Empire: {} World{} | Surveyed: {}/{}",
+                    colonized_count,
+                    if colonized_count == 1 { "" } else { "s" },
+                    surveyed_count,
+                    system.planets.len()
+                ));
+            }
         });
     });
 
@@ -1167,6 +1179,27 @@ fn galaxy_hud(
                         st.select_galaxy_planet_request = Some(idx);
                     }
                 }
+                if !system.probes.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new("ACTIVE PROBES").color(OV_CYAN).size(10.5));
+                    for probe in &system.probes {
+                        if let Some(planet) = system.planets.get(probe.to_idx) {
+                            let frac = (probe.elapsed / probe.duration.max(0.1)).clamp(0.0, 1.0);
+                            let eta = (probe.duration - probe.elapsed).max(0.0);
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .fill(OV_CYAN)
+                                    .desired_height(10.0)
+                                    .text(format!(
+                                        "{} {:.0}% ({:.0}s)",
+                                        planet.name,
+                                        frac * 100.0,
+                                        eta
+                                    )),
+                            );
+                        }
+                    }
+                }
                 let auto_observer_enabled = system.nearest_uncharted_planet().is_some()
                     && colony.can_launch_observer().is_ok();
                 if ui
@@ -1177,6 +1210,19 @@ fn galaxy_hud(
                     .clicked()
                 {
                     st.auto_observer_request = true;
+                }
+                if ui
+                    .button(if st.auto_survey_galaxy {
+                        "[Auto-Survey: ON]"
+                    } else {
+                        "[Auto-Survey: OFF]"
+                    })
+                    .on_hover_text(
+                        "Automatically launch Observer Probes to uncharted planets when Metallurgy, ResearchLab, and 8+ Ingots & Bricks are available",
+                    )
+                    .clicked()
+                {
+                    st.auto_survey_galaxy = !st.auto_survey_galaxy;
                 }
             });
         });
@@ -1355,11 +1401,17 @@ fn galaxy_hud(
                     ui.label("Hazards: ???");
                     ui.label("Export: ???");
                     ui.label("Dynasty Relic: ???");
-                    if let Some(progress) = system.probe_en_route(idx) {
+                    if let Some(probe) = system.probes.iter().find(|p| p.to_idx == idx) {
+                        let frac = (probe.elapsed / probe.duration.max(0.1)).clamp(0.0, 1.0);
+                        let eta = (probe.duration - probe.elapsed).max(0.0);
                         ui.add(
-                            egui::ProgressBar::new(progress)
+                            egui::ProgressBar::new(frac)
                                 .fill(OV_CYAN)
-                                .text(format!("Observer Probe en route ({:.0}%)", progress * 100.0)),
+                                .text(format!(
+                                    "Observer Probe En Route: {:.0}% ({:.0}s)",
+                                    frac * 100.0,
+                                    eta
+                                )),
                         );
                     } else {
                         let observer_ready = colony.can_launch_observer();
@@ -6843,6 +6895,7 @@ impl Default for HudState {
             launch_observer_request: None,
             launch_recon_satellite_request: false,
             auto_observer_request: false,
+            auto_survey_galaxy: false,
             inspecting_planet: None,
             return_home_colony_request: false,
             last_hud_size: egui::Vec2::ZERO,

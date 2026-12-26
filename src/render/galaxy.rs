@@ -870,6 +870,22 @@ mod tests {
     }
 
     #[test]
+    fn observer_probe_lifecycle_surveys_target_and_blocks_duplicates() {
+        let mut system = system();
+        system.launch_observer(1).expect("launch observer");
+
+        let duplicate = system.launch_observer(1);
+        assert!(duplicate.is_err());
+        assert_eq!(system.probes.len(), 1);
+
+        let completed = system.tick_probes(7.0);
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].0, 1);
+        assert!(system.planets[1].surveyed);
+        assert!(system.probes.is_empty());
+    }
+
+    #[test]
     fn all_biomes_have_matching_profiles_and_valid_candidates() {
         let system = system();
         for theme in PlanetTheme::ALL {

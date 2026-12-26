@@ -3557,7 +3557,7 @@ mod tests {
 
         // A high-roam bot reveals tiles outside a low-roam bot's circle.
         let center = crate::voxel::TileCoord::new(crate::voxel::Face::PosX, 32, 32);
-        let edge = step_tile(center, 0, 8);
+        let edge = step_tile(center, 0, 9);
         let mut low = Colony::new(24);
         let mut high = Colony::new(24);
         for (colony, roam) in [(&mut low, 0.5), (&mut high, 2.0)] {

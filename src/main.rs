@@ -957,6 +957,21 @@ impl App {
         } else {
             None
         };
+        let auto_survey_target = if self.hud.auto_survey_galaxy {
+            let target = self.galaxy.nearest_uncharted_planet();
+            let home_ready = if let Some((_, home)) = self.stashed_home_colony.as_ref() {
+                home.can_launch_observer().is_ok()
+                    && home.stockpile.get(Resource::IronIngot) >= 8
+                    && home.stockpile.get(Resource::StoneBrick) >= 8
+            } else {
+                self.colony.can_launch_observer().is_ok()
+                    && self.colony.stockpile.get(Resource::IronIngot) >= 8
+                    && self.colony.stockpile.get(Resource::StoneBrick) >= 8
+            };
+            if home_ready { target } else { None }
+        } else {
+            None
+        };
         if std::mem::take(&mut self.hud.launch_recon_satellite_request) {
             match self.colony.launch_recon_satellite() {
                 Ok(n) => {
@@ -992,6 +1007,7 @@ impl App {
         }
         if let Some(idx) = std::mem::take(&mut self.hud.launch_observer_request)
             .or(auto_observer_target)
+            .or(auto_survey_target)
         {
             let result = if let Some((_, home)) = self.stashed_home_colony.as_mut() {
                 home.pay_observer_cost()

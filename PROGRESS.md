@@ -899,3 +899,17 @@ GPU/runtime modes were not run while the local LLM service was active.
 - **Effortless Zoom-In Inspection & Startup UX** (`src/main.rs`, `src/render/hud.rs`, `src/render/galaxy.rs`):
   - Fixed the zoom-in handoff threshold (`dist < 500` with hover-pick fallback) and added lossless homeworld stashing so zooming into any uncolonized planet renders a pristine read-only 360° world with zero bots/buildings; defaulted `rivals_enabled: false` (1-click toggleable) and `follow_ai: false` on startup.
 - **Gates**: `cargo clippy --all-targets -- -D warnings` 0 warnings; `render::galaxy` 11/11 + `render::hud` 20/20 passing; `cargo build --release` clean; `--render-test` 14/14 PNGs PASS. Pushed to `origin/main`.
+
+
+## Milestones 36–39 — Zero-Pop Unified Zoom, Depth-Occluded Fog, Orbital Recon Satellites, Relic Buffs & Live Probe Telemetry — DONE
+
+- **M36 — True Zero-Pop Planet-to-Planet Zoom, Depth-Occluded Fog & Organic Exploration** (`src/render/camera.rs`, `src/render/mod.rs`, `src/render/pipelines.rs`, `src/shaders/fog.wgsl`, `src/shaders/galaxy_planet.wgsl`, `src/render/hud.rs`, `src/voxel/gen.rs`, `src/sim/mod.rs`, `src/sim/bot.rs`, `src/main.rs`):
+  - Eliminated every visual switch during continuous planet-to-planet zoom: matched uncharted cloud noise/lighting/Fresnel/radius pixel-for-pixel across `fog.wgsl` and `galaxy_planet.wgsl`, kept the live home colony at `Vec3::ZERO` while orbiting/zooming uncharted planets via `OrbitCamera::look_target()`, synced `selected_planet` on Starship landing, enabled `depth_write_enabled: true` + `fog_atlas` discard on `fog_shell` (zero back-side x-raying), and fixed `GLOBE MAP` minimap scaling to fill resized window width & height.
+  - Added **Local Orbital Recon Satellites** (`0..=3` planetary Observer Rockets using `Metallurgy` + `ResearchLab` + `4 IronIngot + 4 StoneBrick`, live 3D polar-orbiting satellites sweeping an 8-tile ground swath across all 6 faces, auto-deployed in Optimal mode), **6-sector compass Frontier Scouts** (`4_500` A* budget), and **outer-face Aether & Iron spread** (30 AetherCore veins across the 5 outer cube-sphere faces).
+  - `--soak-space` improved to **16/16 LAUNCHED (12/12 Terran 100%, 5/5 biomes, median 1806.5 ticks)**.
+- **M37 — Orbital Recon Scan Footprint VFX, Minimap Orbital Tracks & Discovery Toasts** (`src/render/entities.rs`, `src/render/hud.rs`, `src/sim/mod.rs`, `src/sim/save.rs`, `src/main.rs`):
+  - Added rotating 8-segment cyan surface scan rings beneath every orbiting Recon Satellite, 12-segment date-line-safe cyan ground-track trails on `GLOBE MAP`, and animated top-center ASCII discovery toast banners with `DiscoveryChime` audio for newly charted cube-sphere faces and Ancient Landmarks.
+- **M38 — Ancient Landmark Expedition Relic Buffs** (`src/sim/mod.rs`, `src/sim/bot.rs`, `src/render/hud.rs`):
+  - Each discovered Ancient Biome Landmark across the 6 cube-sphere faces now grants a real **+5% colony-wide bot movement & mining speed buff** (up to +30% at 6/6) with a gold `Relics: X/6` pill and hover breakdown in `GLOBE MAP`.
+- **M39 — Live Observer Probe Telemetry, Auto-Survey System & Empire Readout** (`src/render/hud.rs`, `src/render/galaxy.rs`, `src/main.rs`):
+  - Added live `ACTIVE PROBES` progress bars & ETAs in Galaxy View's left panel and right-hand Planet Survey Card, an `[Auto-Survey: ON/OFF]` toggle for hands-free system charting, and an `Empire: X Worlds | Surveyed: Y/Z` top-bar readout.
