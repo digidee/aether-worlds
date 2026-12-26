@@ -660,6 +660,9 @@ pub struct HudState {
     pub auto_roads: bool,
     /// M20: modular autonomy — auto bot recruitment.
     pub auto_recruit: bool,
+    /// Tracks last viewport size so floating HUD windows auto-reflow to screen
+    /// edges and fit the new height whenever the OS window is resized.
+    pub last_hud_size: egui::Vec2,
 }
 
 /// Deterministic right-aligned two-column HUD geometry derived purely from the
@@ -782,6 +785,13 @@ pub fn draw(
     cam_dist: f32,
     cam_focus_dir: glam::Vec3,
 ) {
+    let viewport_size = ctx.content_rect().size();
+    if st.last_hud_size != egui::Vec2::ZERO
+        && (viewport_size - st.last_hud_size).length_sq() > 1.0
+    {
+        ctx.memory_mut(|m| m.reset_areas());
+    }
+    st.last_hud_size = viewport_size;
     ctx.root_ui(|ui| {
     // Phase 4 voyage cinema: hide every normal panel and keep only the
     // current act caption plus the skip hint.
@@ -5489,6 +5499,7 @@ impl Default for HudState {
             auto_build: true,
             auto_roads: true,
             auto_recruit: true,
+            last_hud_size: egui::Vec2::ZERO,
         }
     }
 }
@@ -5977,6 +5988,73 @@ mod tests {
                         "[{w}x{h}] HUD windows {a_name} ({a_rect:?}) and {b_name} ({b_rect:?}) overlap"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn hud_windows_reflow_when_viewport_resizes() {
+        let ctx = egui::Context::default();
+        let mut colony = Colony::new(11);
+        for _ in 0..80 {
+            colony.tick();
+        }
+        let mut st = HudState::default();
+        let make_input = |w: f32, h: f32| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(w, h),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            ctx.begin_pass(make_input(1280.0, 720.0));
+            draw(&ctx, &colony, &mut st, 10.0, glam::Vec3::Y);
+            let _ = ctx.end_pass();
+        }
+        for _ in 0..3 {
+            ctx.begin_pass(make_input(1920.0, 1080.0));
+            draw(&ctx, &colony, &mut st, 10.0, glam::Vec3::Y);
+            let _ = ctx.end_pass();
+        }
+        let names = [
+            "civ_score_card",
+            "bot_roster_card",
+            "globe_minimap_card",
+            "cities_card_float",
+        ];
+        let rects: Vec<(&str, egui::Rect)> = ctx.memory(|mem| {
+            names
+                .into_iter()
+                .map(|name| {
+                    let rect = mem
+                        .area_rect(egui::Id::unique(name))
+                        .unwrap_or_else(|| panic!("missing HUD window rect for {name}"));
+                    (name, rect)
+                })
+                .collect()
+        });
+        for &(name, rect) in &rects {
+            if name == "cities_card_float" {
+                assert!(
+                    rect.left() < 32.0,
+                    "after resize, {name} should stay anchored to left edge: {rect:?}"
+                );
+            } else {
+                assert!(
+                    rect.right() > 1800.0,
+                    "after resize to 1920x1080, {name} should follow right edge: {rect:?}"
+                );
+            }
+        }
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                let (a_name, a_rect) = rects[i];
+                let (b_name, b_rect) = rects[j];
+                assert!(
+                    !a_rect.intersects(b_rect),
+                    "after resize, {a_name} ({a_rect:?}) and {b_name} ({b_rect:?}) overlap"
+                );
             }
         }
     }
