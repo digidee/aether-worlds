@@ -913,3 +913,29 @@ GPU/runtime modes were not run while the local LLM service was active.
   - Each discovered Ancient Biome Landmark across the 6 cube-sphere faces now grants a real **+5% colony-wide bot movement & mining speed buff** (up to +30% at 6/6) with a gold `Relics: X/6` pill and hover breakdown in `GLOBE MAP`.
 - **M39 — Live Observer Probe Telemetry, Auto-Survey System & Empire Readout** (`src/render/hud.rs`, `src/render/galaxy.rs`, `src/main.rs`):
   - Added live `ACTIVE PROBES` progress bars & ETAs in Galaxy View's left panel and right-hand Planet Survey Card, an `[Auto-Survey: ON/OFF]` toggle for hands-free system charting, and an `Empire: X Worlds | Surveyed: Y/Z` top-bar readout.
+
+
+## Refactoring Phases A–C & Next-Level Improvements M40–M44 — DONE
+
+- **Phase A — Performance & Rendering Upgrades** (`f6825dc`):
+  - Cached immutable GPU instance/model bind groups once in `Renderer::new()` and reused per-frame scratch vectors (`unified_bodies`, `unified_orbit_vertices`, `packed`).
+  - Added `rustc-hash` (`FxHashMap`/`FxHashSet` in hot A* pathfinding) and `rayon` (parallel dirty-chunk greedy remeshing in `mesher.rs`).
+  - Added FXAA 3.11 edge anti-aliasing in `tonemap.wgsl` (eliminating shimmering on thin galaxy orbit rings and planet rims) and rotated 9-tap Poisson-disk PCF shadows with slope-scaled bias in `voxel.wgsl`.
+- **Phase B — Clean Modular Refactor & Fog Frontier Cache** (`e159314`):
+  - Split `src/render/hud.rs` into `src/render/hud/{mod,galaxy,minimap}.rs`, split `src/render/entities.rs` into `src/render/entities/{mod,landmarks,galaxy}.rs`, and extracted `--render-test` into `src/render_test.rs`.
+  - Added incremental `fog_frontier_cache` on `Colony`, cutting full `cargo test --release` runtime by **3×** (from 120s down to 40s!).
+- **Phase C — Next-Gen Visuals: PBR Specular IBL & Depth-Buffer SSAO** (`0fef155`):
+  - Added analytic Cook-Torrance GGX specular + hemisphere sky IBL reflections to `entity.wgsl` and `voxel.wgsl`.
+  - Added 8-tap rotated depth-buffer SSAO contact shadows in `tonemap.wgsl` (distance-faded so orbital/galaxy views have zero silhouette haloing).
+- **M40 (Imp #1) — Biome Exotic Materials, Freighter Deliveries & 3-Ring Dyson Sphere** (`f0952df`):
+  - Added 5 persistent Dynasty Exotic Materials (`Bio-Core`, `Bio-Resin`, `Cryo-Lattice`, `Magma Core`, `Aether Prism`) extracted by refineries and delivered via real 40s interplanetary freighter Drop Pods from off-world colonies.
+  - Upgraded the Dyson Sphere to a visible 3-ring 3D cage (12 equatorial + 6 at +52° + 6 at -52°) with tier progression (`Swarm` -> `STELLAR FORGE COMPLETE`) and an exotic-boosted collector discount (`3 Ingot + 2 Aether + 1 Exotic`).
+- **M41 (Imp #2) — Net Resource Production Rates & Progressive Build Dock** (`d09dfee`):
+  - Added EMA-smoothed `(+X/m)` / `(-X/m)` net production rates beside every top-bar resource, plus a clean progressive-disclosure build dock (hiding tech-locked buildings and pre-Aether God Powers behind a `[+Locked]` toggle).
+- **M42 (Imp #3) — 3D Meteor Showers & Ancient Vault God Dilemmas** (`a436211`):
+  - Added periodic blazing 3D Meteor Showers (molten core + 4-segment plasma tail + impact shockwave ring) that safely form rich `IronOre` / `AetherCore` craters without overwriting buildings.
+  - Added non-blocking interactive 3-choice `ANCIENT VAULT AWAKENED` God Dilemmas on the 1st, 3rd, and 5th landmark discoveries.
+- **M43 (Imp #4) — Evolved Bot Silhouettes & Dynamic City Tier Growth** (`5f51ed4`):
+  - Added sleek cyan winglets & moving slipstream trails for fast couriers (`speed >= 1.20`), golden armor & plasma-drill tips for heavy excavators (`mining_power >= 1.20`), golden crowns for Gen-5+ champions, Town streetlamp pylons (`6+` local buildings), and glowing Metropolis spires with counter-rotating halos (`12+` local buildings).
+- **M44 (Imp #5) — Surface Micro-Detail, Shoreline Surf Foam & Night Urban Glow** (`src/shaders/voxel.wgsl`):
+  - Added radial cliff strata banding, organic flat-top micro-dapple, animated lapping coastal surf-foam ribbons, and subtle warm golden/cyan night-hemisphere urban shimmer.

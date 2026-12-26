@@ -334,18 +334,20 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     let grain = 0.94 + 0.12 * micro_noise;
     var albedo : vec3<f32> = i.color * grain;
 
-    // Sedimentary bands follow radial distance, so they remain horizontal
-    // on every part of the spherical planet. Only opaque cliff/side walls
-    // receive the subtle warm/cool rock modulation; water keeps its own look.
+    // M44: sedimentary bands follow radial distance, with a small noise
+    // warp so cliff and canyon walls read as crisp layered rock.
     if g.params.w < 0.5 {
-        let cliff = 1.0 - smoothstep(0.45, 0.55, abs(dot(n, up)));
-        let strata = sin(length(i.wpos) * 5.2 + micro_noise * 2.5);
-        let strata_tint = mix(
-            vec3<f32>(0.92, 0.96, 1.04),
-            vec3<f32>(1.08, 1.02, 0.94),
-            strata * 0.5 + 0.5
-        );
-        albedo = albedo * mix(vec3<f32>(1.0), strata_tint, cliff);
+        let cliff = 1.0 - smoothstep(0.42, 0.72, abs(dot(n, up)));
+        let r = length(i.wpos);
+        let strata = sin((r * 2.8 + micro_noise * 1.4) * 3.14159);
+        albedo = albedo * mix(1.0, 0.90 + 0.14 * strata, cliff);
+
+        let flat_top = smoothstep(0.68, 0.90, dot(n, up));
+        let dapple = vnoise2(vec2<f32>(
+            dot(i.wpos, vec3<f32>(0.7, 0.2, -0.5)),
+            dot(i.wpos, vec3<f32>(-0.4, 0.6, 0.7))
+        ) * 0.45);
+        albedo = albedo * mix(1.0, 0.94 + 0.12 * dapple, flat_top);
     }
 
     // Hemisphere ambient: cool indigo ground bounce below, sky blue above —
@@ -395,6 +397,17 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
         pl = pl + g.light_colors[li].rgb * att * max(dot(n, normalize(d)), 0.0);
     }
     col = col + albedo * pl * mix(0.4, 1.0, local_night);
+
+    // M44: sparse warm-gold/cyan orbital city-light twinkles on the settled
+    // night hemisphere (distance-gated so close-up grass stays clean).
+    if g.params.w < 0.5 && local_night > 0.25 {
+        let urban_mask = smoothstep(0.10, 0.45, length(pl));
+        let orbit_fade = smoothstep(55.0, 145.0, length(g.cam_pos.xyz - i.wpos));
+        let window_shimmer = step(0.90, micro_noise);
+        let urban_glow = 0.28 * urban_mask * orbit_fade * smoothstep(0.25, 0.75, local_night) * window_shimmer;
+        let urban_color = mix(vec3<f32>(1.0, 0.65, 0.24), vec3<f32>(0.35, 0.85, 1.0), step(0.95, micro_noise));
+        col = col + urban_color * urban_glow;
+    }
 
     // Emissive glow (AetherCore / Uranium / lanterns / lava) — stronger at night.
     col = col + albedo * i.emissive * mix(0.55, 2.4, local_night);
@@ -462,6 +475,11 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
         // Soft coastal foam (slow, low-frequency — no stripes).
         let foam_n = 0.6 + 0.4 * sin(t * 2.2 + i.wpos.x * 0.5 + i.wpos.z * 0.4);
         wcol = mix(wcol, vec3<f32>(0.92, 0.97, 1.0) * (0.5 + 0.5 * ndl2), i.aux * foam_n * 0.8);
+        // M44: an animated lapping crest ribbon inside the coastal foam mask.
+        let ripple = rip.x;
+        let wave_band = smoothstep(0.35, 0.85, sin(i.aux * 14.0 - t * 2.6 + ripple * 3.2) * 0.5 + 0.5) * smoothstep(0.05, 0.55, i.aux);
+        let seafoam = vec3<f32>(0.90, 0.97, 1.0) * (0.30 + 0.70 * (1.0 - local_night));
+        wcol = mix(wcol, seafoam, wave_band * 0.42);
         wcol = wcol * cloud_shadow_factor(i.wpos, t, sun_elev);
         // M9 Bug 5: gentle distance haze matched to the sky horizon.
         let hz = smoothstep(90.0, 520.0, length(g.cam_pos.xyz - i.wpos)) * mix(0.5, 0.18, local_night);
