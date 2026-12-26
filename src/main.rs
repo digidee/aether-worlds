@@ -1595,6 +1595,33 @@ impl App {
                 }
             }
         }
+        if let Some(pool_index) = std::mem::take(&mut self.hud.revive_champion_request) {
+            match self.colony.revive_champion(pool_index) {
+                Ok(id) => {
+                    self.audio.trigger(audio::Sfx::GeneSplice);
+                    self.hud.selected_bot = Some(id);
+                    self.hud.active_toast =
+                        Some((format!("CHAMPION CLONE #{id} REVIVED"), 4.0));
+                    let tile = self
+                        .colony
+                        .bots
+                        .iter()
+                        .find(|bot| bot.id == id)
+                        .map(|bot| bot.tile)
+                        .unwrap_or(self.colony.core_tile);
+                    self.note_action(
+                        &ActionResult {
+                            executed: true,
+                            label: format!("Revived champion clone #{id}"),
+                            tile: Some(tile),
+                            feed: Some(FeedKind::Bot),
+                        },
+                        "[CLONE]",
+                    );
+                }
+                Err(msg) => self.hud.build_reason = Some(msg),
+            }
+        }
         // M21 Pass B: manual starship stage build (Manual AND Optimal).
         if std::mem::take(&mut self.hud.build_rocket_stage_request) {
             let res = actions::apply_action(&mut self.colony, &GameAction::BuildRocketStage);

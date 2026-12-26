@@ -478,6 +478,8 @@ pub struct HudState {
     pub rally_request: Option<Option<TileCoord>>,
     /// App consumes + clears: clone this bot id for 6 Planks.
     pub clone_bot_request: Option<u32>,
+    /// App consumes + clears: revive an archived Hall of Fame champion.
+    pub revive_champion_request: Option<usize>,
     /// App consumes + clears: LIFTOFF the fully assembled Colony Starship.
     pub launch_request: bool,
     // ---- M21 Pass B: starship stage build + mission complete modal ----
@@ -4679,6 +4681,7 @@ impl Default for HudState {
             map_show_forests: false,
             rally_request: None,
             clone_bot_request: None,
+            revive_champion_request: None,
             launch_request: false,
             build_rocket_stage_request: false,
             victory_modal_open: false,
@@ -5041,6 +5044,53 @@ mod tests {
             quests[9].title,
             "Assemble & Launch the Colony Starship"
         );
+    }
+
+    #[test]
+    fn hall_of_fame_clone_vat_renders_ascii() {
+        let mut colony = Colony::new(11);
+        let mut st = HudState::default();
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                [1000.0, 800.0].into(),
+            )),
+            ..Default::default()
+        };
+        let render = |colony: &Colony, st: &mut HudState| {
+            let mut output = None;
+            for _ in 0..2 {
+                output = Some(ctx.run_ui(input(), |ui| {
+                    overview::overview_bots_evo_tab(ui, colony, st);
+                }));
+            }
+            let output = output.unwrap();
+            let mut text = Vec::new();
+            for shape in &output.shapes {
+                collect_inspector_text(&shape.shape, &mut text);
+            }
+            text.join("\n")
+        };
+
+        let empty = render(&colony, &mut st);
+        assert!(empty.contains("HALL OF FAME CHAMPIONS (CLONE VAT)"), "{empty}");
+        assert!(
+            empty.contains("(champions are archived here as elite generations complete their lifespans)")
+        );
+        assert!(empty.is_ascii(), "{empty}");
+
+        let genome = colony.bots[0].genome;
+        colony.gene_pool.push((123.0, 7, genome));
+        let populated = render(&colony, &mut st);
+        assert!(populated.contains("HALL OF FAME CHAMPIONS (CLONE VAT)"), "{populated}");
+        assert!(populated.contains("#1"), "{populated}");
+        assert!(populated.contains("Gen 7 | Fitness 123"), "{populated}");
+        assert!(populated.contains(&format!("Spd {:.2}x", genome.speed)));
+        assert!(populated.contains(&format!("Min {:.2}x", genome.mining_power)));
+        assert!(populated.contains(&format!("Str {:.2}x", genome.strength)));
+        assert!(populated.contains(&format!("Cap {}", genome.carry_cap())));
+        assert!(populated.is_ascii(), "{populated}");
     }
 
     fn collect_inspector_text(shape: &egui::Shape, text: &mut Vec<String>) {

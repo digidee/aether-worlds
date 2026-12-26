@@ -2284,6 +2284,37 @@ impl Colony {
         Ok(id)
     }
 
+    pub fn revive_champion(&mut self, pool_index: usize) -> Result<u32, String> {
+        if self.bots.len() >= self.bot_cap() {
+            return Err(format!("Bot cap {} reached", self.bot_cap()));
+        }
+        let Some((_, champion_gen, genome)) = self.gene_pool.get(pool_index).copied() else {
+            return Err("Hall of Fame champion not found".to_string());
+        };
+        if !self.stockpile.has(Resource::AetherCell, 2) {
+            return Err("Champion Clone needs 2 AetherCell".to_string());
+        }
+        self.stockpile.remove(Resource::AetherCell, 2);
+        let id = self.next_bot_id;
+        self.next_bot_id += 1;
+        let tile = self.bot_spawn_tile_near(self.core_tile, id as usize);
+        let mut baby = Bot::spawn(
+            id,
+            BotKind::Miner,
+            tile,
+            self.tools.effective(),
+            champion_gen + 1,
+            genome,
+            self.sculpt_epoch,
+        );
+        Self::apply_spawned_bot_relics(&mut baby, self.has_relic(PlanetTheme::FrozenAlpine));
+        self.bots.push(baby);
+        self.births_total += 1;
+        self.max_generation = self.max_generation.max(champion_gen + 1);
+        self.spawn_celebration(tile, [0.35, 0.95, 1.0]);
+        Ok(id)
+    }
+
     /// M28: spend resources to splice two living parents into a hybrid with
     /// a small vigor bonus on their strongest physical trait.
     pub fn splice_bots(&mut self, parent_a_id: u32, parent_b_id: u32) -> Result<u32, String> {
@@ -5424,6 +5455,42 @@ mod tests {
         assert!((0.65..=1.65).contains(&recruit.genome.speed));
         // The feed names the generation.
         assert!(r.label.contains("Gen"), "{}", r.label);
+    }
+
+    #[test]
+    fn revive_champion_checks_cost_and_spawns_exact_genome() {
+        let mut c = Colony::new(11);
+        let genome = c.bots[0].genome;
+        c.gene_pool.push((100.0, 7, genome));
+        assert_eq!(
+            c.revive_champion(1).unwrap_err(),
+            "Hall of Fame champion not found"
+        );
+        assert_eq!(
+            c.revive_champion(0).unwrap_err(),
+            "Champion Clone needs 2 AetherCell"
+        );
+        c.stockpile.add(Resource::AetherCell, 1);
+        assert!(c.revive_champion(0).is_err());
+        c.stockpile.add(Resource::AetherCell, 1);
+        let births = c.births_total;
+        let id = c.revive_champion(0).expect("champion revived");
+        assert_eq!(c.stockpile.get(Resource::AetherCell), 0);
+        assert_eq!(c.births_total, births + 1);
+        let baby = c.bots.iter().find(|bot| bot.id == id).unwrap();
+        assert_eq!(baby.kind, BotKind::Miner);
+        assert_eq!(baby.genome, genome);
+        assert_eq!(baby.generation, 8);
+        assert_eq!(c.max_generation, 8);
+
+        while c.bots.len() < c.bot_cap() {
+            let baby = c.breed_offspring(BotKind::Miner);
+            c.bots.push(baby);
+        }
+        assert_eq!(
+            c.revive_champion(0).unwrap_err(),
+            format!("Bot cap {} reached", c.bot_cap())
+        );
     }
 
     #[test]

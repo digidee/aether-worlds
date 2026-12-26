@@ -1094,6 +1094,64 @@ pub(super) fn overview_bots_evo_tab(ui: &mut egui::Ui, colony: &Colony, st: &mut
             st.roster_open = !st.roster_open;
         }
     });
+    ui.separator();
+    // ---- Hall of Fame champion clone vat ----
+    ui.label(
+        RichText::new("HALL OF FAME CHAMPIONS (CLONE VAT)")
+            .strong()
+            .color(OV_CYAN),
+    );
+    if colony.gene_pool.is_empty() {
+        ui.label(
+            RichText::new("(champions are archived here as elite generations complete their lifespans)")
+                .color(OV_GRAY)
+                .size(10.5),
+        );
+    } else {
+        let can_revive = colony.stockpile.get(Resource::AetherCell) >= 2
+            && colony.bots.len() < colony.bot_cap();
+        for (idx, (fitness, generation, genome)) in colony.gene_pool.iter().take(4).enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "#{} {} | Gen {} | Fitness {:.0}",
+                        idx + 1,
+                        genome.species_name(),
+                        generation,
+                        fitness
+                    ))
+                    .color(OV_TEXT)
+                    .size(10.5),
+                );
+                if ui
+                    .add_enabled(can_revive, egui::Button::new("[Revive (2 Aether)]"))
+                    .clicked()
+                {
+                    st.revive_champion_request = Some(idx);
+                }
+            });
+            ui.horizontal(|ui| {
+                for (fraction, label) in [
+                    ((genome.speed - 0.65) / 1.0, format!("Spd {:.2}x", genome.speed)),
+                    (
+                        (genome.mining_power - 0.65) / 1.0,
+                        format!("Min {:.2}x", genome.mining_power),
+                    ),
+                    (
+                        (genome.strength - 0.65) / 1.0,
+                        format!("Str {:.2}x", genome.strength),
+                    ),
+                ] {
+                    ui.add(
+                        egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
+                            .text(label)
+                            .desired_width(82.0),
+                    );
+                }
+                ui.label(format!("Cap {}", genome.carry_cap()));
+            });
+        }
+    }
 }
 
 #[derive(Default)]
