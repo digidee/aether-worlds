@@ -817,7 +817,8 @@ impl Renderer {
         // then fade back out smoothly at high altitude (260..380) so galaxy
         // zoom handoff has zero cloud/halo pop.
         let high_fade = 1.0 - camera::smoothstepf(260.0, 380.0, cam.dist);
-        let cloud_a = if viewed_uncharted {
+        let cutaway_mode = colony.world.cutaway_mode;
+        let cloud_a = if viewed_uncharted || cutaway_mode.is_active() {
             0.0
         } else {
             camera::smoothstepf(80.0, 180.0, cam.dist) * high_fade
@@ -829,9 +830,13 @@ impl Renderer {
         };
 
         // The voxel world IS the 360° planet (cube_to_sphere around the
-        // origin) — planet centre = Vec3::ZERO; curve.x = 0 keeps the
-        // (legacy) shader warp fully disabled.
-        let curve = [0.0, 0.0, 0.0, 0.0];
+        // origin). curve.x selects the cutaway mode; yzw is the slice normal.
+        let curve = if cutaway_mode.is_active() {
+            let d = cam.focus_dir.normalize_or(Vec3::Y);
+            [cutaway_mode.shader_mode(), d.x, d.y, d.z]
+        } else {
+            [0.0, 0.0, 0.0, 0.0]
+        };
 
         self.unified_bodies.clear();
         self.unified_orbit_vertices.clear();
@@ -903,18 +908,6 @@ impl Renderer {
                     tint,
                 });
             }
-            self.queue.write_buffer(
-                &self.pipes.galaxy_global_buf,
-                0,
-                cast_slice(&[pipelines::GalaxyGlobal {
-                    view_proj: cam.view_proj(aspect),
-                    cam_pos: [eye.x, eye.y, eye.z, 1.0],
-                    sun_pos_time: [-anchor.x * scale, -anchor.y * scale, -anchor.z * scale, time],
-                }]),
-            );
-            self.queue
-                .write_buffer(&self.pipes.galaxy_bodies_buf, 0, cast_slice(unified_bodies));
-
             if cam.dist >= 160.0 {
                 unified_orbit_vertices.extend(system.build_orbit_lines(time, None));
                 unified_orbit_vertices.extend(
@@ -946,6 +939,33 @@ impl Renderer {
                 self.queue
                     .write_buffer(&self.orbit_vbuf, 0, cast_slice(unified_orbit_vertices));
             }
+        }
+
+        if !transit
+            && matches!(
+                cutaway_mode,
+                crate::voxel::CutawayMode::Mantle | crate::voxel::CutawayMode::CoreXRay
+            )
+        {
+            let core_r = PLANET_R * 0.36;
+            unified_bodies.push(pipelines::GalaxyBody {
+                center_radius: [0.0, 0.0, 0.0, core_r],
+                params: [-2.0, (colony.seed % 10_000) as f32 * 0.01, 0.0, 0.0],
+                tint: [1.0, 0.58, 0.18, 1.0],
+            });
+        }
+        if !unified_bodies.is_empty() {
+            self.queue.write_buffer(
+                &self.pipes.galaxy_global_buf,
+                0,
+                cast_slice(&[pipelines::GalaxyGlobal {
+                    view_proj: cam.view_proj(aspect),
+                    cam_pos: [eye.x, eye.y, eye.z, 1.0],
+                    sun_pos_time: [sun.x * 1000.0, sun.y * 1000.0, sun.z * 1000.0, time],
+                }]),
+            );
+            self.queue
+                .write_buffer(&self.pipes.galaxy_bodies_buf, 0, cast_slice(unified_bodies));
         }
 
         // ---- Scene uniforms (+ water variant with params.w = 1) ----
@@ -1359,6 +1379,7 @@ impl Renderer {
             // their shaders, leaving this shell visible instead of a hole.
             // No depth write: surveyed terrain drawn afterwards replaces it.
             if !transit
+                && !cutaway_mode.is_active()
                 && colony
                     .discovered
                     .iter()

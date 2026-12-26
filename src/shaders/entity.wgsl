@@ -13,7 +13,7 @@ struct Global {
     sun_dir: vec4<f32>,
     focus: vec4<f32>,
     params: vec4<f32>,    // x = voxel_fade (LOD handoff), y = night 0..1
-    curve: vec4<f32>,     // x = wrap strength t, yzw = giant-planet centre
+    curve: vec4<f32>,     // x = cutaway mode, yzw = slice direction
     // Prefix-compatible continuation of the scene Uniforms struct —
     // entity.wgsl only reads `era_tint` (M19 Pass B era light tint); the
     // rest keeps byte offsets exact.
@@ -234,6 +234,13 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
             + i.emissive * 1.35
             + vec3<f32>(0.16, 0.28, 0.52) * space_fresnel * 0.10;
         return vec4<f32>(space_col, g.params.x);
+    }
+    if (g.curve.x > 0.5 && length(i.wpos) >= BASE_R + 0.15) {
+        let slice_dir = normalize(g.curve.yzw);
+        let cut_cos = select(select(0.985, 0.948, g.curve.x >= 1.5), 0.32, g.curve.x >= 2.5);
+        if (dot(up, slice_dir) > cut_cos) {
+            discard;
+        }
     }
     var local_night = g.params.y;
     var twilight = 0.0;

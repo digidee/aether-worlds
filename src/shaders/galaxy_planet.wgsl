@@ -164,6 +164,23 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     let view_dir = normalize(glob.cam_pos.xyz - i.world);
     let fresnel = pow(1.0 - max(dot(n, view_dir), 0.0), 3.0);
 
+    if theme < -1.5 {
+        let p = rotate_y(n * 4.5, time * 0.04 + seed);
+        let warp = fbm(p * 1.6 + vec3<f32>(time * 0.03));
+        let magma = fbm(p * 2.2 + vec3<f32>(warp * 2.2, -warp * 1.6, warp * 1.7));
+        let crystal_band = smoothstep(0.56, 0.74, abs(fbm(p * 3.6 - vec3<f32>(0.0, time * 0.05, 0.0)) - 0.5) * 2.0);
+        let facing = max(dot(n, view_dir), 0.0);
+        let core_crust = vec3<f32>(0.24, 0.05, 0.02);
+        let core_magma = vec3<f32>(1.15, 0.32, 0.03);
+        let core_hot = vec3<f32>(1.55, 0.85, 0.18);
+        let crystal_cyan = vec3<f32>(0.12, 1.20, 1.75);
+        var color = mix(core_crust, core_magma, smoothstep(0.28, 0.62, magma));
+        color = mix(color, core_hot, smoothstep(0.60, 0.86, magma * 0.8 + facing * 0.25));
+        color = mix(color, crystal_cyan, crystal_band * 0.78);
+        color = color + mix(vec3<f32>(1.0, 0.42, 0.08), vec3<f32>(0.18, 0.92, 1.0), 0.5) * fresnel * 1.35;
+        return vec4<f32>(color, 1.0);
+    }
+
     if theme < -0.5 {
         let p = rotate_y(n * 5.2, time * 0.025 + seed);
         let warp = fbm(p * 1.8 + vec3<f32>(time * 0.025));

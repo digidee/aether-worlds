@@ -1464,12 +1464,19 @@ impl App {
             self.cam.glide_to_dir(dir);
             self.hud.follow_ai = false;
         }
-        // M24: sync Tunnel Cutaway toggle into World and remesh tunnel chunks.
-        if self.colony.world.tunnel_cutaway != self.hud.tunnel_cutaway {
+        // Sync multi-mode cutaway state and remesh tunnel chunks when needed.
+        if self.colony.world.cutaway_mode != self.hud.cutaway_mode
+            || self.colony.world.tunnel_cutaway != self.hud.cutaway_mode.is_active()
+        {
+            self.colony.world.cutaway_mode = self.hud.cutaway_mode;
+            self.hud.tunnel_cutaway = self.hud.cutaway_mode.is_active();
+            let prev = self.colony.world.tunnel_cutaway;
             self.colony.world.tunnel_cutaway = self.hud.tunnel_cutaway;
-            let tiles: Vec<TileCoord> = self.colony.tunnels.keys().copied().collect();
-            for t in tiles {
-                self.colony.world.mark_dirty_with_neighbors(t);
+            if prev != self.colony.world.tunnel_cutaway {
+                let tiles: Vec<TileCoord> = self.colony.tunnels.keys().copied().collect();
+                for t in tiles {
+                    self.colony.world.mark_dirty_with_neighbors(t);
+                }
             }
         }
         // M24 [Follow Bot]: smoothly glide camera onto the followed bot.
@@ -2344,7 +2351,8 @@ impl ApplicationHandler for App {
                             self.hud.set_sun_mode(self.hud.sun_mode.next());
                         }
                         PhysicalKey::Code(KeyCode::KeyU) => {
-                            self.hud.tunnel_cutaway = !self.hud.tunnel_cutaway;
+                            self.hud.cutaway_mode = self.hud.cutaway_mode.next();
+                            self.hud.tunnel_cutaway = self.hud.cutaway_mode.is_active();
                         }
                         PhysicalKey::Code(KeyCode::KeyF) => {
                             if let Some(id) = self.hud.selected_bot {

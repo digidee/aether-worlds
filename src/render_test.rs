@@ -5,10 +5,14 @@ use crate::render::{self, Renderer};
 use crate::render::camera::OrbitCamera;
 use crate::sim::{Colony, GodPower};
 use crate::sim::actions::{ActionBeacon, FeedKind};
-use crate::sim::buildings::Building;
+use crate::sim::bot::{Bot, BotKind};
+use crate::sim::buildings::{Building, Placed};
 use crate::sim::economy::Resource;
 use crate::sim::r#terraform::{self, Brush};
-use crate::voxel::{PlanetTheme, SEA_LEVEL, step_tile, tile_normal};
+use crate::voxel::block::Block;
+use crate::voxel::{
+    CutawayMode, PlanetTheme, SEA_LEVEL, UndergroundCell, step_tile, tile_normal,
+};
 
 const SEED: u64 = 1337;
 
@@ -72,6 +76,72 @@ pub fn render_test() {
     colony
         .cast_god_power(GodPower::AetherBloom, step_tile(core, -1, 1))
         .expect("bloom showcase");
+
+    // Phase 3 underground mine showcase.
+    let shaft = step_tile(core, 2, 0);
+    colony.world.remove_node(shaft);
+    colony.world.set_height(shaft, colony.world.height(core));
+    if !colony
+        .buildings
+        .iter()
+        .any(|p| p.kind == Building::MineShaft && p.tile == shaft)
+    {
+        colony.buildings.push(Placed {
+            kind: Building::MineShaft,
+            tile: shaft,
+        });
+    }
+    let mut excavate = |tile, depth, lantern| {
+        colony.world.underground.overrides.insert(
+            (tile, depth),
+            UndergroundCell::Excavated { lantern },
+        );
+    };
+    for (du, dv, lantern) in [
+        (0, 0, false),
+        (1, 0, true),
+        (2, 0, true),
+        (0, 1, false),
+        (0, -1, false),
+    ] {
+        excavate(step_tile(shaft, du, dv), 1, lantern);
+    }
+    for (du, dv, lantern) in [
+        (0, 0, false),
+        (1, 0, true),
+        (-1, 0, false),
+        (0, 1, true),
+        (1, 1, false),
+    ] {
+        excavate(step_tile(shaft, du, dv), 2, lantern);
+    }
+    for (du, dv, lantern) in [(0, 0, false), (1, 0, true), (0, 1, false), (1, 1, false)] {
+        excavate(step_tile(shaft, du, dv), 4, lantern);
+    }
+    for (du, dv, lantern) in [(0, 0, false), (1, 0, false), (0, 1, true)] {
+        excavate(step_tile(shaft, du, dv), 6, lantern);
+    }
+    colony.world.underground.overrides.insert(
+        (step_tile(shaft, -1, 0), 6),
+        UndergroundCell::Solid(Block::Uranium),
+    );
+    colony.world.underground.overrides.insert(
+        (step_tile(shaft, 0, -1), 6),
+        UndergroundCell::Solid(Block::AetherCore),
+    );
+    let mut miner = Bot::spawn(
+        colony.next_bot_id,
+        BotKind::DeepMiner,
+        step_tile(shaft, 1, 0),
+        4,
+        1,
+        crate::sim::bot::BotGenome::random_starter(SEED, 0),
+        0,
+    );
+    miner.depth = 2;
+    miner.prev_depth = 2;
+    miner.carrying_deep = Some((crate::sim::economy::DeepMineral::Quartz, 2));
+    colony.bots.push(miner);
 
     let mut renderer = Renderer::new(&gpu, &mut colony.world, size);
     let color = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -177,11 +247,34 @@ pub fn render_test() {
             dist: 900.0,
             space: true,
         },
+        FrameSpec {
+            name: "cutaway_mantle_mines",
+            yaw: 0.78,
+            pitch: 0.68,
+            dist: 68.0,
+            space: false,
+        },
+        FrameSpec {
+            name: "cutaway_core_xray",
+            yaw: 0.45,
+            pitch: 0.58,
+            dist: 175.0,
+            space: true,
+        },
     ];
 
     std::fs::create_dir_all("screenshots").expect("screenshots dir");
     let mut saved = 0usize;
     for f in frames {
+        colony.world.cutaway_mode = match f.name {
+            "cutaway_mantle_mines" => CutawayMode::Mantle,
+            "cutaway_core_xray" => CutawayMode::CoreXRay,
+            _ => CutawayMode::Off,
+        };
+        colony.world.tunnel_cutaway = matches!(
+            f.name,
+            "cutaway_mantle_mines" | "cutaway_core_xray"
+        );
         // Beacons for the showcase frame (fresh, all colors).
         renderer.beacons = if f.name.contains("beacons") {
             vec![
@@ -209,8 +302,23 @@ pub fn render_test() {
         } else {
             Vec::new()
         };
+        let saved_discovered = if f.name == "cutaway_core_xray" {
+            let prev = colony.discovered.clone();
+            colony.discovered.fill(255);
+            colony.fog_dirty = true;
+            colony.world.mark_all_dirty();
+            Some(prev)
+        } else {
+            None
+        };
         let cam = OrbitCamera {
-            focus_dir: if f.space { Vec3::Y } else { core_dir },
+            focus_dir: if f.name == "cutaway_core_xray" {
+                Vec3::new(0.42, 0.74, 0.52).normalize()
+            } else if f.space {
+                Vec3::Y
+            } else {
+                core_dir
+            },
             yaw: f.yaw,
             pitch: f.pitch,
             dist: f.dist,
@@ -223,7 +331,7 @@ pub fn render_test() {
             &cam,
             0.0,
             render::hud::SunMode::Day,
-            true,
+            f.name != "cutaway_core_xray",
             &view,
             size,
             None,
@@ -231,6 +339,11 @@ pub fn render_test() {
             (f.name == "seamless_zoom_900").then_some(&galaxy_sys),
             None,
         );
+        if let Some(prev) = saved_discovered {
+            colony.discovered = prev;
+            colony.fog_dirty = true;
+            colony.world.mark_all_dirty();
+        }
         renderer.logistics_overlay = false;
         renderer.readback_copy(&color, &staging, size);
 
@@ -281,6 +394,8 @@ pub fn render_test() {
         .expect("save png");
         saved += 1;
     }
+    colony.world.cutaway_mode = CutawayMode::Off;
+    colony.world.tunnel_cutaway = false;
 
     let time = render::scene_time(&colony);
     let current_theme = colony.world.theme;
@@ -506,5 +621,5 @@ pub fn render_test() {
     );
 
     println!("[render-test] OK: {saved} PNGs in ./screenshots/");
-    assert_eq!(saved, 14);
+    assert_eq!(saved, 16);
 }

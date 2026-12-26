@@ -386,6 +386,7 @@ pub struct HudState {
     pub sun_mode: SunMode,
     pub fog_of_war: bool,
     pub tunnel_cutaway: bool,
+    pub cutaway_mode: crate::voxel::CutawayMode,
     pub follow_bot_id: Option<u32>,
     pub muted: bool,
     pub volume: f32,
@@ -1536,11 +1537,12 @@ pub fn draw(
         if toggle_btn(ui, st.fog_of_war, "Fog").clicked() {
             st.fog_of_war = !st.fog_of_war;
         }
-        if toggle_btn(ui, st.tunnel_cutaway, "Cutaway")
-            .on_hover_text("Toggle tunnel roof cutaway view (U) to see inside carved mountain tunnels")
+        if toggle_btn(ui, st.cutaway_mode.is_active(), st.cutaway_mode.short_label())
+            .on_hover_text("Cycle cutaway view (U): Off -> Crust -> Mantle -> Core X-Ray")
             .clicked()
         {
-            st.tunnel_cutaway = !st.tunnel_cutaway;
+            st.cutaway_mode = st.cutaway_mode.next();
+            st.tunnel_cutaway = st.cutaway_mode.is_active();
         }
         if toggle_btn(ui, st.logistics_overlay, "[Flow]")
             .on_hover_text("Toggle 3D Logistics Flow & Charger Coverage Overlay (L)")
@@ -4729,6 +4731,7 @@ impl Default for HudState {
             sun_mode: SunMode::Orbit,
             fog_of_war: true,
             tunnel_cutaway: false,
+            cutaway_mode: crate::voxel::CutawayMode::Off,
             follow_bot_id: None,
             muted: false,
             volume: 0.7,

@@ -967,6 +967,247 @@ fn push_box_local(
     });
 }
 
+/// Fully illuminated underground geometry, unaffected by surface cutaway and fog.
+fn push_box_interior(
+    out: &mut Vec<EInst>,
+    frame: Mat4,
+    pos: [f32; 3],
+    scale: [f32; 3],
+    col: [f32; 3],
+    em: [f32; 3],
+    ems: f32,
+) {
+    let m = frame
+        * Mat4::from_translation(Vec3::from(pos))
+        * Mat4::from_scale(Vec3::from(scale));
+    out.push(EInst {
+        model: m,
+        color: [col[0], col[1], col[2], 1.0],
+        emissive: [em[0] * ems, em[1] * ems, em[2] * ems, 1.0],
+    });
+}
+
+/// Underground cutaway entities: shafts, chambers, dig markers, and core aura.
+pub fn push_underground_cutaway(
+    out: &mut Vec<EInst>,
+    colony: &Colony,
+    offset: Vec3,
+    time: f32,
+) {
+    if !colony.world.cutaway_mode.is_active() {
+        return;
+    }
+    let max_depth = colony.world.cutaway_mode.max_visible_depth();
+    let mut shafts: Vec<TileCoord> = colony.mine_shaft_tiles().into_iter().collect();
+    shafts.sort_by_key(|tile| tile.index());
+
+    // Vertical elevator columns, collars, landing rings, and animated cars.
+    for shaft_tile in &shafts {
+        if !colony.is_tile_discovered(*shaft_tile) {
+            continue;
+        }
+        let up = tile_normal(*shaft_tile);
+        let top = crate::voxel::surface_pos_for(*shaft_tile, colony.world.height(*shaft_tile))
+            + offset;
+        let bottom =
+            crate::voxel::World::underground_pos(*shaft_tile, max_depth) + offset;
+        let rotation = Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(
+            Vec3::Y, up,
+        )));
+        push_box_interior(
+            out,
+            Mat4::from_translation((top + bottom) * 0.5) * rotation,
+            [0.0; 3],
+            [0.42, (top - bottom).length(), 0.42],
+            [0.38, 0.42, 0.48],
+            [0.45, 0.30, 0.10],
+            0.25,
+        );
+        push_box_interior(
+            out,
+            Mat4::from_translation(top) * rotation,
+            [0.0; 3],
+            [1.25, 0.22, 1.25],
+            [0.85, 0.62, 0.20],
+            [1.0, 0.72, 0.20],
+            0.6,
+        );
+        for depth in 1..=max_depth {
+            let landing = crate::voxel::World::underground_pos(*shaft_tile, depth) + offset;
+            push_box_interior(
+                out,
+                Mat4::from_translation(landing) * rotation,
+                [0.0; 3],
+                [1.10, 0.16, 1.10],
+                [0.50, 0.54, 0.60],
+                [0.95, 0.68, 0.22],
+                0.35,
+            );
+        }
+        let t_car = 0.5 + 0.5 * (time * 1.4).sin();
+        let car_pos = bottom.lerp(top, t_car);
+        push_box_interior(
+            out,
+            Mat4::from_translation(car_pos) * rotation,
+            [0.0; 3],
+            [0.66, 0.55, 0.66],
+            [1.0, 0.82, 0.28],
+            [1.0, 0.76, 0.22],
+            1.6,
+        );
+    }
+
+    // Sort sparse HashMap entries so chamber output is deterministic.
+    let mut chambers: Vec<(TileCoord, u8, bool)> = colony
+        .world
+        .underground
+        .overrides
+        .iter()
+        .filter_map(|(&(tile, depth), &cell)| {
+            if !(1..=max_depth).contains(&depth) || !colony.is_tile_discovered(tile) {
+                return None;
+            }
+            let crate::voxel::UndergroundCell::Excavated { lantern } = cell else {
+                return None;
+            };
+            Some((tile, depth, lantern))
+        })
+        .collect();
+    chambers.sort_by_key(|(tile, depth, _)| (*depth, tile.index()));
+
+    for (tile, depth, lantern) in chambers {
+        let up = tile_normal(tile);
+        let center = crate::voxel::World::underground_pos(tile, depth) + offset;
+        let frame = Mat4::from_translation(center)
+            * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(Vec3::Y, up)));
+        push_box_interior(
+            out,
+            frame,
+            [0.0, -0.42, 0.0],
+            [1.38, 0.16, 1.38],
+            [0.34, 0.37, 0.43],
+            [0.10, 0.12, 0.16],
+            0.25,
+        );
+        push_box_interior(
+            out,
+            frame,
+            [0.0, 0.44, 0.0],
+            [1.20, 0.10, 0.16],
+            [0.55, 0.38, 0.20],
+            [0.0; 3],
+            0.0,
+        );
+
+        for (du, dv) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let nb = crate::voxel::step_tile(tile, du, dv);
+            if !colony.world.is_underground_excavated(nb, depth) && !shafts.contains(&nb) {
+                let wall_block = colony.world.underground_block(nb, depth);
+                let nb_pos = crate::voxel::World::underground_pos(nb, depth) + offset;
+                let wall_pos = center.lerp(nb_pos, 0.48);
+                let wall_dir = (nb_pos - center).normalize_or(Vec3::X);
+                let wall_frame = span_frame(wall_pos, wall_dir, up, Vec3::ZERO);
+                let wc = wall_block.color();
+                let w_ems = wall_block.emissive().max(
+                    if wall_block.deep_mineral().is_some() || wall_block.yields().is_some() {
+                        0.45
+                    } else {
+                        0.08
+                    },
+                );
+                push_box_interior(
+                    out,
+                    wall_frame,
+                    [0.0; 3],
+                    [1.28, 0.92, 0.22],
+                    wc,
+                    wc,
+                    w_ems,
+                );
+            }
+        }
+
+        if lantern {
+            let flicker = 0.85 + 0.15 * (time * 4.5 + tile.index() as f32 * 0.13).sin();
+            push_box_interior(
+                out,
+                frame,
+                [0.0, 0.24, 0.0],
+                [0.28, 0.34, 0.28],
+                [1.0, 0.86, 0.36],
+                [1.0, 0.72, 0.20],
+                2.1 * flicker,
+            );
+        }
+    }
+
+    for order in &colony.dig_orders {
+        if !(1..=max_depth).contains(&order.depth)
+            || !colony.is_tile_discovered(order.tile)
+        {
+            continue;
+        }
+        let center = crate::voxel::World::underground_pos(order.tile, order.depth) + offset;
+        let frame = Mat4::from_translation(center)
+            * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(
+                Vec3::Y,
+                tile_normal(order.tile),
+            )));
+        push_box_interior(
+            out,
+            frame,
+            [0.0; 3],
+            [0.85, 0.24, 0.85],
+            [0.25, 0.90, 1.0],
+            [0.25, 0.90, 1.0],
+            1.2 * (1.0 + 0.2 * (time * 5.0).sin()),
+        );
+    }
+
+    if matches!(
+        colony.world.cutaway_mode,
+        crate::voxel::CutawayMode::Mantle | crate::voxel::CutawayMode::CoreXRay
+    ) {
+        let radius = crate::voxel::PLANET_R * 0.43;
+        for ring_index in 0..2 {
+            let spin = if ring_index == 0 {
+                time * 0.35
+            } else {
+                -time * 0.27
+            };
+            let rotation = Mat3::from_rotation_x(0.45 + ring_index as f32 * 0.9)
+                * Mat3::from_rotation_z(spin);
+            let normal = rotation * Vec3::Z;
+            for segment in 0..16 {
+                let angle = segment as f32 * std::f32::consts::TAU / 16.0;
+                let next_angle = (segment + 1) as f32 * std::f32::consts::TAU / 16.0;
+                let a = rotation
+                    * Vec3::new(radius * angle.cos(), radius * angle.sin(), 0.0);
+                let b = rotation
+                    * Vec3::new(
+                        radius * next_angle.cos(),
+                        radius * next_angle.sin(),
+                        0.0,
+                    );
+                let color = if segment % 2 == 0 {
+                    [1.0, 0.68, 0.18]
+                } else {
+                    [0.22, 0.92, 1.0]
+                };
+                push_box_interior(
+                    out,
+                    span_frame((a + b) * 0.5 + offset, b - a, normal, Vec3::ZERO),
+                    [0.0; 3],
+                    [0.65, 0.42, (b - a).length() * 0.90],
+                    color,
+                    color,
+                    1.6,
+                );
+            }
+        }
+    }
+}
+
 /// M43: evolved bots get species-specific anatomy and motion cues in both
 /// model-backed and procedural rendering.
 fn push_evolved_bot_visuals(out: &mut Vec<EInst>, bot: &Bot, frame: Mat4) {
@@ -2953,6 +3194,14 @@ pub fn build_entity_instances(colony: &Colony, offset: Vec3) -> Vec<EInst> {
         if !colony.is_tile_discovered(b.tile) {
             continue;
         }
+        let underground = b.depth >= 1;
+        if underground
+            && (!colony.world.cutaway_mode.is_active()
+                || b.depth > colony.world.cutaway_mode.max_visible_depth())
+        {
+            continue;
+        }
+        let bot_start = insts.len();
         let (body, visor) = bot_visual(b.kind);
         // M15: STRAIN PIGMENT — blend 35% of the heritable strain color into
         // the body (kind stays recognizable) so distinct evolutionary
@@ -3211,6 +3460,20 @@ pub fn build_entity_instances(colony: &Colony, offset: Vec3) -> Vec<EInst> {
                 1.35 * pulse,
             );
         }
+        if underground {
+            for instance in &mut insts[bot_start..] {
+                instance.emissive[3] = 1.0;
+            }
+            push_box_interior(
+                &mut insts,
+                frame,
+                [0.0, 0.36, 0.35],
+                [0.24, 0.20, 0.16],
+                [1.0, 0.96, 0.72],
+                [1.0, 0.82, 0.38],
+                2.0,
+            );
+        }
     }
     // 3. Connected stone pavement roads, elevated viaduct bridges (water OR
     //    valley), sloped ramps, tunnel portals & blueprint construction ghosts.
@@ -3233,6 +3496,7 @@ pub fn build_entity_instances(colony: &Colony, offset: Vec3) -> Vec<EInst> {
     push_energy_arcs(&mut insts, colony, offset);
     push_rally_beacon(&mut insts, colony, offset);
     push_hover_drone_instances(&mut insts, colony, offset, time);
+    push_underground_cutaway(&mut insts, colony, offset, time);
     insts.truncate(MAX_ENTITIES);
     insts
 }
@@ -3450,6 +3714,14 @@ pub fn build_scene_instances(
         if !colony.is_tile_discovered(b.tile) {
             continue;
         }
+        let underground = b.depth >= 1;
+        if underground
+            && (!colony.world.cutaway_mode.is_active()
+                || b.depth > colony.world.cutaway_mode.max_visible_depth())
+        {
+            continue;
+        }
+        let model_start = models.len();
         let (kind_col, _) = bot_visual(b.kind);
         let strain_col = crate::sim::bot::BotGenome::strain_rgb(b.genome.strain_hue);
         let tint = [
@@ -3497,7 +3769,13 @@ pub fn build_scene_instances(
         } else {
             [0.0; 3]
         };
+        let inst_start = insts.len();
         push_model(&mut models, ModelId::for_bot(b.kind), bot_mat, tint, em);
+        if underground {
+            for (_, instance) in &mut models[model_start..] {
+                instance.emissive[3] = 1.0;
+            }
+        }
 
         if !depleted {
             push_box_local(
@@ -3661,6 +3939,20 @@ pub fn build_scene_instances(
                 1.35 * pulse,
             );
         }
+        if underground {
+            for instance in &mut insts[inst_start..] {
+                instance.emissive[3] = 1.0;
+            }
+            push_box_interior(
+                &mut insts,
+                frame,
+                [0.0, 0.36, 0.35],
+                [0.24, 0.20, 0.16],
+                [1.0, 0.96, 0.72],
+                [1.0, 0.82, 0.38],
+                2.0,
+            );
+        }
     }
 
     // 4. Local Orbital Recon Satellites (planetary Observer Rockets) orbiting
@@ -3794,6 +4086,7 @@ pub fn build_scene_instances(
     push_rally_beacon(&mut insts, colony, offset);
     push_hover_drone_instances(&mut insts, colony, offset, time);
     push_hazard_shield_domes(&mut insts, colony, offset, time);
+    push_underground_cutaway(&mut insts, colony, offset, time);
     insts.truncate(MAX_ENTITIES);
     (insts, models)
 }
@@ -4774,6 +5067,72 @@ mod tests {
             .iter()
             .map(|i| i.model.col(1).truncate().length())
             .fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn cutaway_modes_emit_finite_underground_chambers_shafts_lanterns_and_core() {
+        use crate::voxel::{CutawayMode, UndergroundCell};
+
+        let mut c = Colony::new(7);
+        c.buildings.clear();
+        c.bots.clear();
+        c.discovered.fill(255);
+        let shaft = step_tile(c.core_tile, 2, 0);
+        c.buildings.push(Placed {
+            kind: Building::MineShaft,
+            tile: shaft,
+        });
+        for (depth, lantern) in [(1, true), (2, false), (5, true)] {
+            c.world.underground.overrides.insert(
+                (shaft, depth),
+                UndergroundCell::Excavated { lantern },
+            );
+        }
+        c.dig_orders.push(crate::sim::buildings::DigOrder {
+            tile: shaft,
+            depth: 2,
+        });
+        let mut miner = Bot::spawn(
+            0,
+            BotKind::DeepMiner,
+            shaft,
+            4,
+            1,
+            crate::sim::bot::BotGenome::random_starter(7, 0),
+            0,
+        );
+        miner.depth = 2;
+        miner.prev_depth = 2;
+        c.bots.push(miner);
+
+        let mut counts = |mode| {
+            c.world.cutaway_mode = mode;
+            let entity = build_entity_instances(&c, Vec3::ZERO);
+            let (scene, models) = build_scene_instances(&c, Vec3::ZERO, true);
+            for instance in entity.iter().chain(&scene) {
+                assert!(instance.model.to_cols_array().iter().all(|v| v.is_finite()));
+            }
+            for (_, instance) in &models {
+                assert!(instance.model.to_cols_array().iter().all(|v| v.is_finite()));
+            }
+            (entity.len(), scene.len())
+        };
+
+        let off = counts(CutawayMode::Off);
+        let crust = counts(CutawayMode::Crust);
+        let mantle = counts(CutawayMode::Mantle);
+        let core = counts(CutawayMode::CoreXRay);
+        assert!(off.0 > 0 && off.1 > 0, "missing Off baseline: {off:?}");
+        assert!(crust.0 > off.0 && crust.1 > off.1, "Crust: {crust:?} > {off:?}");
+        assert!(
+            mantle.0 > crust.0 && mantle.1 > crust.1,
+            "Mantle: {mantle:?} > {crust:?}"
+        );
+        assert!(
+            core.0 > crust.0 && core.1 > crust.1,
+            "CoreXRay: {core:?} > {crust:?}"
+        );
+        assert_eq!(CutawayMode::ALL.len(), 4);
     }
 
     #[test]

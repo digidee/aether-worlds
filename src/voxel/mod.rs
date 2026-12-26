@@ -556,6 +556,76 @@ pub struct UndergroundStrata {
     pub overrides: HashMap<(TileCoord, u8), UndergroundCell>,
 }
 
+// ------------------------------------------------- cutaway view
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum CutawayMode {
+    #[default]
+    Off,
+    Crust,
+    Mantle,
+    CoreXRay,
+}
+
+impl CutawayMode {
+    #[allow(dead_code)]
+    pub const ALL: [CutawayMode; 4] = [
+        CutawayMode::Off,
+        CutawayMode::Crust,
+        CutawayMode::Mantle,
+        CutawayMode::CoreXRay,
+    ];
+
+    pub fn next(self) -> Self {
+        match self {
+            CutawayMode::Off => CutawayMode::Crust,
+            CutawayMode::Crust => CutawayMode::Mantle,
+            CutawayMode::Mantle => CutawayMode::CoreXRay,
+            CutawayMode::CoreXRay => CutawayMode::Off,
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        self != CutawayMode::Off
+    }
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            CutawayMode::Off => "Cutaway: Off",
+            CutawayMode::Crust => "Cutaway: Crust",
+            CutawayMode::Mantle => "Cutaway: Mantle",
+            CutawayMode::CoreXRay => "Cutaway: Core X-Ray",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            CutawayMode::Off => "Cutaway",
+            CutawayMode::Crust => "Cut:Crust",
+            CutawayMode::Mantle => "Cut:Mantle",
+            CutawayMode::CoreXRay => "Cut:Core",
+        }
+    }
+
+    pub fn max_visible_depth(self) -> u8 {
+        match self {
+            CutawayMode::Off => 0,
+            CutawayMode::Crust => 2,
+            CutawayMode::Mantle | CutawayMode::CoreXRay => MAX_UNDERGROUND_DEPTH,
+        }
+    }
+
+    pub fn shader_mode(self) -> f32 {
+        match self {
+            CutawayMode::Off => 0.0,
+            CutawayMode::Crust => 1.0,
+            CutawayMode::Mantle => 2.0,
+            CutawayMode::CoreXRay => 3.0,
+        }
+    }
+}
+
 // ------------------------------------------------- world
 
 /// The 360° cube-sphere solid voxel world: per-tile surface heights, 3D
@@ -580,6 +650,7 @@ pub struct World {
     pub skip_wood_nodes: bool,
     /// Remove tunnel roof layers so carved corridors are visible from above.
     pub tunnel_cutaway: bool,
+    pub cutaway_mode: CutawayMode,
     /// Sparse excavated underground cells and lantern states.
     pub underground: UndergroundStrata,
     dirty_chunks: Vec<bool>,
@@ -604,6 +675,7 @@ impl World {
             ocean_glow: 0.05,
             skip_wood_nodes: false,
             tunnel_cutaway: false,
+            cutaway_mode: CutawayMode::Off,
             underground: UndergroundStrata::default(),
             dirty_chunks: vec![true; CHUNK_COUNT],
         }

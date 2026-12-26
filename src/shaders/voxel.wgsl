@@ -8,11 +8,8 @@
 // cool indigo ambient, animated ripple ocean + sapphire/turquoise depth +
 // Fresnel sky/sun glints + baked coastal foam (aux mask), deeper AO.
 // M8: the 256×256 continent wraps EXACTLY onto the tangent sphere of the
-// constant-size R=140 giant planet (curve.yzw = planet centre, curve.x =
-// wrap strength); outer cap edges sink under the globe's sea (no chopped
-// slab sides); the M7 dither dissolve is GONE — params.x is now voxel_fade
-// (1..0 over dist 240..320) for a clean alpha LOD handoff to the matched
-// continent texture on the very same sphere.
+// constant-size R=140 giant planet (legacy yzw = planet centre); voxel meshes
+// use true 3D spherical coordinates and curve.x now selects cutaway mode.
 
 struct Global {
     view_proj: mat4x4<f32>,
@@ -20,7 +17,7 @@ struct Global {
     sun_dir: vec4<f32>,   // xyz = direction TOWARD sun (normalized)
     focus: vec4<f32>,     // xyz = camera focus (shadow frustum center)
     params : vec4<f32>,    // x = voxel_fade (LOD handoff to globe), y = night, z = time, w = water flag
-    curve : vec4<f32>,     // x = wrap strength t, yzw = giant-planet centre (galaxy frame)
+    curve : vec4<f32>,     // x = cutaway mode 0..3, yzw = slice direction
     model_offset : vec4<f32>, // xyz = galaxy-frame offset of the voxel world
     lights : array<vec4<f32>, 16>,       // xyz = pos, w = intensity (0 = off)
     light_colors: array<vec4<f32>, 16>, // rgb = color
@@ -314,6 +311,17 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     if (fog_vis < 128.0 / 255.0) {
         discard;
     }
+    var cut_rim = 0.0;
+    if (g.curve.x > 0.5) {
+        let slice_dir = normalize(g.curve.yzw);
+        let align = dot(up, slice_dir);
+        let cut_cos = select(select(0.985, 0.948, g.curve.x >= 1.5), 0.32, g.curve.x >= 2.5);
+        let rim_w = select(select(0.008, 0.015, g.curve.x >= 1.5), 0.045, g.curve.x >= 2.5);
+        if (align > cut_cos) {
+            discard;
+        }
+        cut_rim = smoothstep(cut_cos - rim_w, cut_cos, align);
+    }
     let t = g.params.z;
     var local_night = g.params.y;
     var twilight = 0.0;
@@ -412,6 +420,11 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     // Emissive glow (AetherCore / Uranium / lanterns / lava) — stronger at night.
     col = col + albedo * i.emissive * mix(0.55, 2.4, local_night);
 
+    if (cut_rim > 0.01) {
+        let rim_col = select(vec3<f32>(0.98, 0.64, 0.22), vec3<f32>(0.24, 0.92, 1.0), g.curve.x >= 2.5);
+        col = mix(col, rim_col * 1.45, cut_rim * 0.72);
+    }
+
     if g.params.w > 0.5 {
         // M9 Bug 2: soft MULTI-DIRECTIONAL wave ripples (three trains at
         // different directions/frequencies — no single diagonal stripe at
@@ -481,6 +494,10 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
         let seafoam = vec3<f32>(0.90, 0.97, 1.0) * (0.30 + 0.70 * (1.0 - local_night));
         wcol = mix(wcol, seafoam, wave_band * 0.42);
         wcol = wcol * cloud_shadow_factor(i.wpos, t, sun_elev);
+        if (cut_rim > 0.01) {
+            let rim_col = select(vec3<f32>(0.98, 0.64, 0.22), vec3<f32>(0.24, 0.92, 1.0), g.curve.x >= 2.5);
+            wcol = mix(wcol, rim_col * 1.45, cut_rim * 0.72);
+        }
         // M9 Bug 5: gentle distance haze matched to the sky horizon.
         let hz = smoothstep(90.0, 520.0, length(g.cam_pos.xyz - i.wpos)) * mix(0.5, 0.18, local_night);
         wcol = mix(wcol, mix(haze_day, vec3<f32>(0.045, 0.06, 0.10), local_night), hz);
