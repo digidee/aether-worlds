@@ -23,7 +23,7 @@ use crate::sim::economy::Stockpile;
 use crate::sim::tools::ToolInventory;
 use crate::sim::{Colony, EvoSample, PlanetRecord, WorldEra};
 use crate::sim::tech::TechTree;
-use crate::voxel::{FACE_TILES, PlanetTheme, TileCoord, World, block::Block};
+use crate::voxel::{BiomeLandmark, FACE_TILES, PlanetTheme, TileCoord, World, block::Block};
 
 /// Snapshot schema version (bump on breaking layout changes).
 pub const SNAPSHOT_VERSION: u32 = 1;
@@ -46,6 +46,10 @@ pub struct ColonySnapshot {
     pub discovered: Vec<u8>,
     #[serde(default)]
     pub explored_faces_rewarded: u8,
+    #[serde(default)]
+    pub discovered_landmarks_mask: u32,
+    #[serde(default)]
+    pub landmarks: Vec<BiomeLandmark>,
     #[serde(default)]
     pub explored_milestones_rewarded: u8,
     /// Player-painted surface overlay (Add tool causeways etc.).
@@ -123,6 +127,8 @@ impl ColonySnapshot {
             heights: colony.world.heights.clone(),
             discovered: colony.discovered.clone(),
             explored_faces_rewarded: colony.explored_faces_rewarded,
+            discovered_landmarks_mask: colony.discovered_landmarks_mask,
+            landmarks: colony.world.landmarks.clone(),
             explored_milestones_rewarded: colony.explored_milestones_rewarded,
             overlay: colony.world.overlay.iter().map(|(&t, &b)| (t, b)).collect(),
             nodes: colony.world.nodes.clone(),
@@ -224,6 +230,7 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
     world.sync_solid_from_heights();
     world.overlay = snap.overlay.into_iter().collect();
     world.nodes = snap.nodes;
+    world.landmarks = snap.landmarks;
     // Full remesh on load (renderer re-meshes every chunk).
     world.mark_all_dirty();
     let mut col = Colony {
@@ -232,6 +239,7 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         fog_dirty: true,
         fog_epoch,
         explored_faces_rewarded: snap.explored_faces_rewarded,
+        discovered_landmarks_mask: snap.discovered_landmarks_mask,
         explored_milestones_rewarded: snap.explored_milestones_rewarded,
         seed: snap.seed,
         stockpile: snap.stockpile,
@@ -485,6 +493,7 @@ mod tests {
     fn exploration_reward_cursors_roundtrip_and_legacy_defaults() {
         let mut c = Colony::new(42);
         c.explored_faces_rewarded = 0b101;
+        c.discovered_landmarks_mask = 0b101;
         c.explored_milestones_rewarded = 4;
 
         let path = temp_path("exploration_rewards");
@@ -492,6 +501,11 @@ mod tests {
         let loaded = load_colony(&path).expect("load exploration rewards");
         let _ = std::fs::remove_file(&path);
         assert_eq!(loaded.explored_faces_rewarded, c.explored_faces_rewarded);
+        assert_eq!(
+            loaded.discovered_landmarks_mask,
+            c.discovered_landmarks_mask
+        );
+        assert_eq!(loaded.world.landmarks, c.world.landmarks);
         assert_eq!(
             loaded.explored_milestones_rewarded,
             c.explored_milestones_rewarded
@@ -503,6 +517,8 @@ mod tests {
             serde_json::to_value(ColonySnapshot::capture(&c)).expect("snapshot JSON");
         let object = legacy_json.as_object_mut().expect("snapshot object");
         object.remove("explored_faces_rewarded");
+        object.remove("discovered_landmarks_mask");
+        object.remove("landmarks");
         object.remove("explored_milestones_rewarded");
         let legacy_path = temp_path("exploration_legacy");
         std::fs::write(&legacy_path, serde_json::to_vec(&legacy_json).expect("legacy JSON"))
@@ -510,6 +526,8 @@ mod tests {
         let legacy = load_colony(&legacy_path).expect("load legacy snapshot");
         let _ = std::fs::remove_file(&legacy_path);
         assert_eq!(legacy.explored_faces_rewarded, 0);
+        assert_eq!(legacy.discovered_landmarks_mask, 0);
+        assert!(legacy.world.landmarks.is_empty());
         assert_eq!(legacy.explored_milestones_rewarded, 0);
     }
 

@@ -1678,6 +1678,37 @@ pub fn energy_support_tick(colony: &mut crate::sim::Colony) {
     // them as glowing 3D beams).
     colony.energy_arcs.clear();
     recharge_tick(colony);
+
+    // Phase 5: discovered signature landmarks provide a passive local recharge.
+    // Snapshot the known sources first so the mutable bot loop can apply the
+    // gains without borrowing the world through the colony.
+    let landmark_gains: Vec<(TileCoord, f32)> = colony
+        .world
+        .landmarks
+        .iter()
+        .filter_map(|landmark| {
+            if !colony.is_tile_discovered(landmark.tile) {
+                return None;
+            }
+            let gain = match landmark.kind {
+                crate::voxel::LandmarkKind::GeothermalVent => 14.0,
+                crate::voxel::LandmarkKind::HeartwoodGrove => 6.0,
+                _ => return None,
+            };
+            Some((landmark.tile, gain))
+        })
+        .collect();
+    for bot in &mut colony.bots {
+        let gain = landmark_gains
+            .iter()
+            .filter(|(tile, _)| bot.tile.face_dist(*tile) <= 4)
+            .map(|(_, gain)| *gain)
+            .sum::<f32>();
+        if gain > 0.0 {
+            bot.energy = (bot.energy + gain).min(bot.max_energy);
+        }
+    }
+
     share_energy_tick(colony);
 }
 

@@ -761,3 +761,45 @@ GPU/runtime modes were not run while the local LLM service was active.
 - **Gates**: `git diff --check` clean; `cargo clippy --all-targets -- -D warnings`
   0 warnings; `cargo test --release` **285 passed, 0 failed, 1 ignored (68.00 s)**;
   `cargo build --release` clean. Pushed to `origin/main`.
+
+## Milestone 24 (Overnight Overhaul) — GPU Voxel Ray-Marching, 49k-Tri Blender Assets, Voyage Cutscene & Biome Landmarks — DONE
+
+- **Phase 1 — 15/16 Launch Reliability & Lean Ocean Bridges** (`3368c4b`):
+  - Added deep-seam `Block::IronOre` fallback and 24-tick quarry cadence in
+    `src/sim/mod.rs`, `+20` parallel-water-bridge penalty in `src/sim/actions.rs`,
+    and a 120-road proactive cap in `src/ai/strategy.rs`.
+  - Hit **15/16 launches** (all 5/5 biomes launching, Archipelago 101 dropping
+    from 339 roads / 4419 ticks to 96 roads / 1962 ticks; Terran 42 @ 1683).
+- **Phase 2 — GPU Voxel Ray-Marched Lighting** (`8d1b11b`):
+  - Upgraded the `384x64` fog atlas (`src/render/mod.rs`) to `Rg8Unorm`
+    (`.r = fog_vis`, `.g = terrain_height`, epoch-synced, zero bind-group churn).
+  - Added per-pixel ray-marched voxel soft sun shadows, sky-visibility GI /
+    horizon AO, ray-marched ocean cliff/island reflections, drifting cloud
+    shadows (`src/shaders/voxel.wgsl`), and `.glb` entity base contact shadows
+    (`src/shaders/entity.wgsl`).
+- **Phase 3 — Blender 5.3.1 30-Asset Overhaul** (`ba952cb`):
+  - Upgraded `tools/blender/generate_assets.py` with beveled/chamfered forms,
+    gantries, trusses, pipes, energy rings, foliage clusters, and loader-compatible
+    material-space baked shading; regenerated all 30 `.glb` files with Blender
+    5.3.1 (**101,422 verts / 49,236 tris**, 3.9x richer detail).
+- **Phase 4 — Interplanetary Starship Voyage & Landing Cutscene** (`0647aae`):
+  - Added `src/render/voyage.rs` and wired a skippable (`Space`/`Esc`) 3-act
+    ~8.5 s voyage cutscene (Act 1 Orbital Ascent -> Act 2 Deep-Space Galaxy
+    Transit with departing/destination biome orbs + `starship_s4.glb` on a
+    glowing Bezier trajectory -> Act 3 Atmospheric Entry & Touchdown onto the
+    new planet's `ColonyCore`).
+- **Phase 5 — Signature Biome Landmarks, Scout Map Trails & Discovery Chimes**:
+  - Added 6 deterministic biome-matched landmarks per planet (`HeartwoodGrove`,
+    `GeothermalVent`, `AncientMonolith`, `CrystallineRidge`, `TidalBeacon`) in
+    `src/voxel/{mod,gen}.rs`, fog-gated 3D landmark rendering in
+    `src/render/entities.rs`, `+40` one-time discovery science + passive
+    `GeothermalVent` (+14) / `HeartwoodGrove` (+6) recharge in `src/sim/`,
+    backward-compatible save/load in `src/sim/save.rs`, Scout & Landmark
+    overlays on the Globe Map (`src/render/hud.rs`), and `play_discovery_chime`
+    (`src/audio/mod.rs`, `src/main.rs`).
+- **Final Overnight Gates**: `git diff --check` clean; `cargo clippy --all-targets -- -D warnings`
+  0 warnings; `cargo test --release` **294 passed, 0 failed, 1 ignored (69.65 s)**;
+  `cargo build --release` clean; `--render-test` **30/30 GLB assets loaded, 6/6 PNGs PASS**;
+  `--soak-space --max-ticks 4800 --threads 16` **13/16 LAUNCHED (all 5/5 biomes)**
+  with Archipelago 101 @ 1903 (84 roads), VolcanicIron 303 @ 1813, Terran 42 @ 1683,
+  FrozenAlpine 202 @ 2078, AetherDesert 404 @ 3483. Pushed to `origin/main`.

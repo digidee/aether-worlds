@@ -51,6 +51,7 @@ pub enum Sfx {
     TechUnlock,
     MilestoneFanfare,
     RocketLaunch,
+    DiscoveryChime,
 }
 
 impl Sfx {
@@ -65,6 +66,7 @@ impl Sfx {
             Sfx::TechUnlock => 6,
             Sfx::MilestoneFanfare => 7,
             Sfx::RocketLaunch => 8,
+            Sfx::DiscoveryChime => 9,
         }
     }
 
@@ -78,6 +80,7 @@ impl Sfx {
             6 => Sfx::TechUnlock,
             7 => Sfx::MilestoneFanfare,
             8 => Sfx::RocketLaunch,
+            9 => Sfx::DiscoveryChime,
             _ => Sfx::MineClink,
         }
     }
@@ -92,6 +95,7 @@ impl Sfx {
             Sfx::TechUnlock => 1.6,
             Sfx::MilestoneFanfare => 2.2,
             Sfx::RocketLaunch => 4.8,
+            Sfx::DiscoveryChime => 1.2,
         }
     }
 
@@ -228,7 +232,7 @@ struct DspState {
     pad_ph: [f32; 3],
     reverb: Schroeder,
     // Independent event voices; a voice is never shared by two cues.
-    voices: [SfxVoice; 9],
+    voices: [SfxVoice; 10],
     work_proximity: f32,
     charger_hum: f32,
     charger_t: f32,
@@ -258,7 +262,7 @@ impl DspState {
             hum_noise: 0.0,
             pad_ph: [0.0, 0.0, 0.0],
             reverb: Schroeder::new(sr),
-            voices: [SfxVoice::default(); 9],
+            voices: [SfxVoice::default(); 10],
             work_proximity: 1.0,
             charger_hum: 0.0,
             charger_t: 0.0,
@@ -356,6 +360,27 @@ impl DspState {
                 out
             }
             Sfx::RocketLaunch => self.launch_sample(t, white),
+            Sfx::DiscoveryChime => {
+                // Two ascending pentatonic notes with a quiet octave shimmer.
+                // Every oscillator is evaluated only inside this finite voice.
+                let mut out = 0.0;
+                for (k, f) in [523.25f32, 783.99].iter().enumerate() {
+                    let start = k as f32 * 0.24;
+                    if t >= start {
+                        let tt = t - start;
+                        let attack = (tt / 0.012).clamp(0.0, 1.0);
+                        let tail = (1.0 - t / s.duration()).max(0.0);
+                        let fundamental = (tt * f * TAU).sin();
+                        let shimmer = (tt * f * 2.0 * TAU).sin() * 0.28;
+                        out += (fundamental + shimmer)
+                            * env_decay(tt, 0.30)
+                            * attack
+                            * tail
+                            * 0.085;
+                    }
+                }
+                out
+            }
         }
     }
 
@@ -654,6 +679,12 @@ impl AudioEngine {
             q.push_back(s);
         }
     }
+
+    /// A short ascending two-note crystalline cue for new exploration and
+    /// landmark discoveries. The DSP voice has a fixed, finite duration.
+    pub fn play_discovery_chime(&self) {
+        self.trigger(Sfx::DiscoveryChime);
+    }
 }
 
 impl Default for AudioEngine {
@@ -811,6 +842,36 @@ mod tests {
             legacy_rms += l * l;
         }
         assert!(legacy_rms > 0.0);
+    }
+
+    #[test]
+    fn discovery_chime_is_finite_bounded_and_finite_duration() {
+        let sample_rate = 8_000.0f32;
+        let mut dsp = DspState::new(sample_rate);
+        let duration = Sfx::DiscoveryChime.duration();
+        let mut audible = false;
+        let mut peak = 0.0f32;
+        for i in 0..(sample_rate as usize * 2) {
+            let sample = dsp.sfx_sample(Sfx::DiscoveryChime, i as f32 / sample_rate);
+            assert!(sample.is_finite(), "non-finite chime sample at {i}");
+            assert!(sample.abs() <= 1.0, "unbounded chime sample: {sample}");
+            peak = peak.max(sample.abs());
+            audible |= sample.abs() > 0.0001;
+        }
+        assert!(audible, "chime was silent");
+        assert!(peak > 0.01 && peak <= 0.35, "unexpected chime peak: {peak}");
+        assert_eq!(
+            dsp.sfx_sample(Sfx::DiscoveryChime, duration + 0.5),
+            0.0,
+            "chime did not end after its bounded duration"
+        );
+
+        let engine = AudioEngine::new();
+        engine.play_discovery_chime();
+        assert!(
+            engine.events.lock().unwrap().contains(&Sfx::DiscoveryChime),
+            "public discovery chime did not queue its DSP voice"
+        );
     }
 
     #[test]

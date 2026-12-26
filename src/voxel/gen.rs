@@ -200,6 +200,8 @@ pub fn generate_themed(world: &mut World, seed: u64, theme: PlanetTheme) {
     guarantee_starter_meadow(world, seed);
     // ---- Constructive starter-solvability invariant after all nodes exist ----
     ensure_starter_solvability(world, seed);
+    // ---- Phase 5: one biome-matched signature landmark per cube face ----
+    generate_landmarks(world, seed);
 
     // Mineral helpers edit heights directly during deterministic generation;
     // rebuild every occupancy column once all terrain and nodes are final.
@@ -224,6 +226,98 @@ fn raise_mineral_voxel(world: &mut World, t: TileCoord, kind: Block) {
     let idx = t.index();
     world.heights[idx] = (world.heights[idx] + 1).min(MAX_H);
     world.overlay.insert(t, kind);
+}
+
+/// Place one deterministic, biome-matched landmark on every cube-sphere face.
+///
+/// The landing face is kept outside the initial reveal so a fresh planet does
+/// not immediately grant a landmark reward. Other faces prefer the central
+/// 33x33 area. A dry fallback tile is constructed only for synthetic worlds
+/// (or unusually dense generated worlds) that have no suitable ring tile.
+pub fn generate_landmarks(world: &mut World, seed: u64) {
+    world.landmarks.clear();
+    let kind = world.theme.signature_landmark();
+    let center_u = super::FACE_N / 2;
+
+    for &face in &Face::ALL {
+        let center = TileCoord::new(face, center_u, center_u);
+        let min_radius = if face == Face::PosY { 21 } else { 0 };
+        let max_radius = if face == Face::PosY {
+            (super::FACE_N / 2 - 1) as i32
+        } else {
+            16
+        };
+        let mut chosen = None;
+
+        // Search outward one Chebyshev ring at a time, so "near center" is a
+        // hard placement rule rather than a preference that can be lost to a
+        // distant ocean or mineral scatter.
+        for radius in min_radius..=max_radius {
+            let mut ring = Vec::new();
+            for dv in -radius..=radius {
+                for du in -radius..=radius {
+                    if du.abs().max(dv.abs()) != radius {
+                        continue;
+                    }
+                    let tile = super::step_tile(center, du, dv);
+                    if tile.face != face {
+                        continue;
+                    }
+                    if face == Face::PosY && tile.face_dist(LANDING) < 12 {
+                        continue;
+                    }
+                    if world.node_at(tile).is_some() || world.is_water(tile) {
+                        continue;
+                    }
+                    if matches!(world.surface_block(tile), Block::Water | Block::Lava) {
+                        continue;
+                    }
+                    ring.push(tile);
+                }
+            }
+            if !ring.is_empty() {
+                let h = cell_hash(seed, face as u64, radius as u64, 0x4c4d_524b_u64);
+                chosen = Some(ring[(h % ring.len() as u64) as usize]);
+                break;
+            }
+        }
+
+        let tile = chosen.unwrap_or_else(|| {
+            // Synthetic World::new values are entirely water. Keep the same
+            // spatial rules in the fallback, then make the selected tile dry.
+            let mut fallback = Vec::new();
+            for u in 0..super::FACE_N {
+                for v in 0..super::FACE_N {
+                    let candidate = TileCoord::new(face, u, v);
+                    if face == Face::PosY {
+                        if candidate.face_dist(LANDING) < 12 {
+                            continue;
+                        }
+                    } else if candidate.face_dist(center) > 16 {
+                        continue;
+                    }
+                    fallback.push(candidate);
+                }
+            }
+            let h = cell_hash(seed, face as u64, 0xffff_ffff_u64, 0x4c4d_524b_u64);
+            fallback[(h % fallback.len() as u64) as usize]
+        });
+
+        // A fallback may land on a node or water. Remove only that node and
+        // raise/replace the surface; normal generated worlds never need this.
+        world.nodes.retain(|node| node.tile != tile);
+        if world.is_water(tile)
+            || matches!(world.surface_block(tile), Block::Water | Block::Lava)
+        {
+            let h = world.height(tile).max(SEA_LEVEL);
+            world.heights[tile.index()] = h;
+            world.overlay.insert(tile, surface_for(h));
+        }
+        world.landmarks.push(super::BiomeLandmark { tile, kind });
+    }
+
+    world.sync_solid_from_heights();
+    world.dirty_all();
 }
 
 /// Push a surface node; mineral kinds additionally raise into full terrain
@@ -959,6 +1053,32 @@ mod tests {
         use crate::voxel::{LAYER_H, surface_pos_for};
         let _ = surface_pos_for(TileCoord::new(Face::PosY, 0, 0), 5);
         let _ = LAYER_H;
+    }
+
+    #[test]
+    fn every_theme_generates_six_deterministic_dry_biome_landmarks() {
+        let seed = 2026_1224;
+        for &theme in &PlanetTheme::ALL {
+            let mut a = World::new_themed(seed, theme);
+            generate_themed(&mut a, seed, theme);
+            let mut b = World::new_themed(seed, theme);
+            generate_themed(&mut b, seed, theme);
+
+            assert_eq!(a.landmarks, b.landmarks, "{theme:?}: nondeterministic landmarks");
+            assert_eq!(a.landmarks.len(), 6, "{theme:?}: landmark count");
+            let expected_kind = theme.signature_landmark();
+            let mut faces = [0usize; 6];
+            for landmark in &a.landmarks {
+                assert_eq!(landmark.kind, expected_kind, "{theme:?}: wrong biome landmark");
+                assert!(!a.is_water(landmark.tile), "{theme:?}: landmark is underwater");
+                assert!(
+                    !matches!(a.surface_block(landmark.tile), Block::Water | Block::Lava),
+                    "{theme:?}: landmark surface is not dry"
+                );
+                faces[landmark.tile.face as usize] += 1;
+            }
+            assert!(faces.iter().all(|&count| count == 1), "{theme:?}: {faces:?}");
+        }
     }
 
     #[test]

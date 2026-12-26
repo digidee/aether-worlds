@@ -20,6 +20,7 @@ pub mod raycast;
 use std::collections::HashMap;
 
 use glam::Vec3;
+use serde::{Deserialize, Serialize};
 
 use crate::voxel::block::Block;
 
@@ -322,6 +323,23 @@ pub fn step_tile(t: TileCoord, du: i32, dv: i32) -> TileCoord {
     step_tile_with_dir(t, du, dv).0
 }
 
+// ------------------------------------------------- signature biome landmarks
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LandmarkKind {
+    HeartwoodGrove,
+    GeothermalVent,
+    AncientMonolith,
+    CrystallineRidge,
+    TidalBeacon,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BiomeLandmark {
+    pub tile: TileCoord,
+    pub kind: LandmarkKind,
+}
+
 // ------------------------------------------------- planet themes (M22)
 
 /// M22: the 5 distinct planet classes. Every theme keeps the universal
@@ -346,6 +364,17 @@ impl PlanetTheme {
         PlanetTheme::VolcanicIron,
         PlanetTheme::AetherDesert,
     ];
+
+    /// The signature landmark placed once on each cube-sphere face.
+    pub fn signature_landmark(self) -> LandmarkKind {
+        match self {
+            PlanetTheme::Terran => LandmarkKind::HeartwoodGrove,
+            PlanetTheme::Archipelago => LandmarkKind::TidalBeacon,
+            PlanetTheme::FrozenAlpine => LandmarkKind::CrystallineRidge,
+            PlanetTheme::VolcanicIron => LandmarkKind::GeothermalVent,
+            PlanetTheme::AetherDesert => LandmarkKind::AncientMonolith,
+        }
+    }
 
     /// Full biome name (CITIES badge / insights / save).
     pub fn name(self) -> &'static str {
@@ -480,6 +509,8 @@ pub struct World {
     /// Player-painted surface blocks (Add tool causeways etc.).
     pub overlay: HashMap<TileCoord, Block>,
     pub nodes: Vec<SurfaceNode>,
+    /// One deterministic signature landmark per cube-sphere face.
+    pub landmarks: Vec<BiomeLandmark>,
     pub water_tint: [f32; 3],
     pub ocean_glow: f32,
     /// Use sculpted Blender trees instead of voxel tree geometry.
@@ -503,6 +534,7 @@ impl World {
             theme: PlanetTheme::Terran,
             overlay: HashMap::new(),
             nodes: Vec::new(),
+            landmarks: Vec::new(),
             water_tint: [0.10, 0.52, 0.72],
             ocean_glow: 0.05,
             skip_wood_nodes: false,

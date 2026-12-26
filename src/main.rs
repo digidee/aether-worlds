@@ -132,6 +132,8 @@ struct App {
     prev_buildings: usize,
     prev_tech: usize,
     prev_mastery: bool,
+    prev_explored_faces: u8,
+    prev_landmarks_mask: u32,
     // ---- Milestone 22 Pass B: live highway hover preview ----
     /// Hovered tile while the Highway tool is active (preview endpoint).
     hovered_tile: Option<TileCoord>,
@@ -143,11 +145,14 @@ struct App {
 
 impl App {
     fn new(seed: u64) -> Self {
+        let colony = Colony::new(seed);
+        let prev_explored_faces = colony.explored_faces_rewarded;
+        let prev_landmarks_mask = colony.discovered_landmarks_mask;
         Self {
             window: None,
             gpu: None,
             renderer: None,
-            colony: Colony::new(seed),
+            colony,
             cam: OrbitCamera::default(),
             hud: HudState::default(),
             egui_events: Vec::new(),
@@ -174,6 +179,8 @@ impl App {
             prev_buildings: 0,
             prev_tech: 0,
             prev_mastery: false,
+            prev_explored_faces,
+            prev_landmarks_mask,
             hovered_tile: None,
             highway_preview_key: None,
             highway_preview: Vec::new(),
@@ -201,6 +208,13 @@ impl App {
             );
         }
         self.renderer = Some(r);
+    }
+
+    /// Start discovery audio tracking at the current colony's cursors so a
+    /// new planet or loaded save cannot replay old discoveries as new ones.
+    fn sync_discovery_audio_tracking(&mut self) {
+        self.prev_explored_faces = self.colony.explored_faces_rewarded;
+        self.prev_landmarks_mask = self.colony.discovered_landmarks_mask;
     }
 
     /// Exact mouse ray -> 360° sphere pick (planet centre = origin).
@@ -567,6 +581,7 @@ impl App {
         self.prev_buildings = 0;
         self.prev_tech = 0;
         self.prev_mastery = false;
+        self.sync_discovery_audio_tracking();
         self.hud.feed.insert(
             0,
             sim::actions::FeedEntry {
@@ -752,6 +767,7 @@ impl App {
             self.prev_buildings = 0;
             self.prev_tech = 0;
             self.prev_mastery = false;
+            self.sync_discovery_audio_tracking();
             println!("[app] new planet seed {seed}");
         }
         // M22 "Biome" cycle: boot a fresh planet of the chosen class.
@@ -769,6 +785,7 @@ impl App {
             self.prev_buildings = 0;
             self.prev_tech = 0;
             self.prev_mastery = false;
+            self.sync_discovery_audio_tracking();
             println!("[app] new {} planet seed {seed}", theme.name());
         }
         // ---- M19 Pass B: god-game + save/load requests (consume + clear) ----
@@ -950,6 +967,7 @@ impl App {
                     self.prev_energy_shares = self.colony.energy_shares_total;
                     self.prev_buildings = self.colony.buildings.len();
                     self.prev_tech = self.colony.tech.researched.len();
+                    self.sync_discovery_audio_tracking();
                     self.cam.glide_to_dir(tile_normal(self.colony.core_tile));
                     self.hud.follow_ai = false;
                     self.note_action(
@@ -1049,6 +1067,13 @@ impl App {
         self.prev_mineral_mined = self.colony.mineral_mined_total;
         self.prev_hammer_taps = self.colony.hammer_taps_total;
         self.prev_energy_shares = self.colony.energy_shares_total;
+        if self.colony.explored_faces_rewarded > self.prev_explored_faces
+            || self.colony.discovered_landmarks_mask > self.prev_landmarks_mask
+        {
+            self.audio.play_discovery_chime();
+        }
+        self.prev_explored_faces = self.colony.explored_faces_rewarded;
+        self.prev_landmarks_mask = self.colony.discovered_landmarks_mask;
         if self.colony.buildings.len() > self.prev_buildings {
             self.audio.trigger(audio::Sfx::BuildThud);
             self.prev_buildings = self.colony.buildings.len();

@@ -23,7 +23,7 @@ use crate::sim::score;
 use crate::sim::tech::Tech;
 use crate::sim::tools::{recipe_for, tier_name};
 use crate::voxel::block::Block;
-use crate::voxel::{PlanetTheme, SEA_LEVEL, TileCoord, sphere_to_tile, tile_normal};
+use crate::voxel::{PlanetTheme, SEA_LEVEL, TileCoord, sphere_to_tile, step_tile, tile_normal};
 
 /// Active sculpt / build tool (bottom dock). M17 P2 civil engineering:
 /// Inspect, Cut / Fill / Tunnel (physical blueprint queueing), Demolish
@@ -325,6 +325,15 @@ pub fn map_uv_to_dir(u: f32, v: f32) -> glam::Vec3 {
     let lat = (0.5 - v.clamp(0.0, 1.0)) * std::f32::consts::PI;
     let c = lat.cos();
     glam::Vec3::new(c * lon.sin(), c * lon.cos(), -lat.sin()).normalize()
+}
+
+/// A known tile on the frontier of the currently known map. The caller still
+/// checks the bot and target tiles separately before drawing a scout tether.
+fn is_map_fog_frontier(colony: &Colony, tile: TileCoord) -> bool {
+    colony.is_tile_discovered(tile)
+        && [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)]
+            .iter()
+            .any(|&(du, dv)| !colony.is_tile_discovered(step_tile(tile, du, dv)))
 }
 
 /// Cached 160x80 RGBA terrain texture for the bottom-right globe minimap.
@@ -5090,6 +5099,30 @@ fn globe_minimap_card(
                     );
                 }
 
+                // Phase 5: discovered biome landmarks are magenta/gold stars,
+                // deliberately distinct from cyan city diamonds and the rally.
+                for landmark in colony
+                    .world
+                    .landmarks
+                    .iter()
+                    .filter(|lm| colony.is_tile_discovered(lm.tile))
+                {
+                    let p = to_pos(tile_normal(landmark.tile));
+                    let r = 5.2;
+                    let pts = vec![
+                        Pos2::new(p.x, p.y - r),
+                        Pos2::new(p.x + r, p.y),
+                        Pos2::new(p.x, p.y + r),
+                        Pos2::new(p.x - r, p.y),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(
+                        pts,
+                        Color32::from_rgb(255, 75, 205),
+                        Stroke::new(1.4, Color32::from_rgb(255, 215, 90)),
+                    ));
+                    painter.circle_filled(p, 1.35, Color32::from_rgb(255, 235, 145));
+                }
+
                 // Hover detection against live bot positions so clicking a bot dot
                 // snaps cleanly onto that bot and selects it.
                 let hover_pos = resp.hover_pos();
@@ -5106,6 +5139,32 @@ fn globe_minimap_card(
                             hovered_bot = Some((idx, p));
                         }
                     }
+                }
+
+                // Active Frontier Scouts: a gold ring on the known bot tile and
+                // a restrained tether to its known frontier target. Neither the
+                // ring nor the line is allowed to disclose an unknown tile.
+                for &(idx, p) in &bot_positions {
+                    let bot = &colony.bots[idx];
+                    let Some(target) = bot.target else {
+                        continue;
+                    };
+                    if !colony.is_tile_discovered(bot.tile)
+                        || !colony.is_tile_discovered(target)
+                        || !is_map_fog_frontier(colony, target)
+                    {
+                        continue;
+                    }
+                    let target_p = to_pos(tile_normal(target));
+                    painter.line_segment(
+                        [p, target_p],
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 215, 90, 105)),
+                    );
+                    painter.circle_stroke(
+                        p,
+                        6.2,
+                        Stroke::new(1.5, Color32::from_rgb(255, 225, 105)),
+                    );
                 }
 
                 // Draw every living bot (dark outline + vivid strain dot; red-amber

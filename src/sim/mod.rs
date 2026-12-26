@@ -466,6 +466,8 @@ pub struct Colony {
     pub fog_epoch: u64,
     /// Cube faces whose first discovered tile has already paid exploration science.
     pub explored_faces_rewarded: u8,
+    /// Phase 5 landmark discoveries; bit i corresponds to world.landmarks[i].
+    pub discovered_landmarks_mask: u32,
     /// Highest 10%-globe exploration milestone processed (10% is a cursor,
     /// while paid milestones begin at 20%).
     pub explored_milestones_rewarded: u8,
@@ -635,6 +637,7 @@ impl Colony {
             fog_dirty: true,
             fog_epoch: 0,
             explored_faces_rewarded: 1 << (core_tile.face as u8),
+            discovered_landmarks_mask: 0,
             explored_milestones_rewarded: 0,
             seed,
             // M12 true scratch bootstrap: ZERO of every resource.
@@ -827,6 +830,25 @@ impl Colony {
                 self.explored_faces_rewarded |= bit;
                 self.tech.add_science(35);
             }
+        }
+
+        // Phase 5: each signature landmark pays exactly once, and only after
+        // its tile has crossed the same knowledge threshold as terrain.
+        let newly_discovered: Vec<usize> = self
+            .world
+            .landmarks
+            .iter()
+            .enumerate()
+            .take(32)
+            .filter(|(idx, landmark)| {
+                self.discovered_landmarks_mask & (1u32 << idx) == 0
+                    && self.is_tile_discovered(landmark.tile)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        for idx in newly_discovered {
+            self.discovered_landmarks_mask |= 1u32 << idx;
+            self.tech.add_science(40);
         }
 
         // Global discovery pays 25 science at each 10% milestone from 20%
@@ -2956,6 +2978,69 @@ mod tests {
         c.tick_count = 4;
         c.fog_tick();
         assert_eq!(c.tech.progress, 35, "repeating fog must not double-award");
+    }
+
+    #[test]
+    fn discovering_landmark_awards_science_once() {
+        let mut c = Colony::new(11);
+        c.bots.clear();
+        c.buildings.clear();
+        c.discovered.fill(0);
+        c.explored_faces_rewarded = u8::MAX;
+        c.explored_milestones_rewarded = 9;
+        c.discovered_landmarks_mask = 0;
+        c.tech.progress = 0;
+        c.tech.researched.clear();
+        let landmark = c.world.landmarks[0];
+
+        c.tick_count = 2;
+        c.fog_tick();
+        assert_eq!(c.tech.progress, 0, "undiscovered landmark paid science");
+
+        c.discovered[landmark.tile.index()] = DISCOVERED_KNOWN_THRESHOLD;
+        c.tick_count = 4;
+        c.fog_tick();
+        assert_eq!(c.tech.progress, 40, "landmark discovery reward");
+        assert_eq!(c.discovered_landmarks_mask, 1);
+
+        c.tick_count = 6;
+        c.fog_tick();
+        assert_eq!(c.tech.progress, 40, "landmark reward paid twice");
+        assert_eq!(c.discovered_landmarks_mask, 1);
+    }
+
+    #[test]
+    fn discovered_geothermal_vent_recharges_nearby_bot() {
+        let mut c = Colony::new(11);
+        let vent = step_tile(c.core_tile, 8, 0);
+        c.world.landmarks = vec![crate::voxel::BiomeLandmark {
+            tile: vent,
+            kind: crate::voxel::LandmarkKind::GeothermalVent,
+        }];
+        c.discovered.fill(0);
+        c.discovered[vent.index()] = 255;
+        c.buildings.clear();
+        c.bots.truncate(1);
+        c.bots[0].tile = step_tile(vent, 2, 0);
+        c.bots[0].energy = 10.0;
+        c.bots[0].max_energy = 100.0;
+
+        crate::sim::bot::energy_support_tick(&mut c);
+        assert!((c.bots[0].energy - 24.0).abs() < 1e-5);
+
+        c.bots[0].energy = 95.0;
+        crate::sim::bot::energy_support_tick(&mut c);
+        assert_eq!(c.bots[0].energy, 100.0, "recharge must clamp to max energy");
+
+        c.world.landmarks[0].kind = crate::voxel::LandmarkKind::HeartwoodGrove;
+        c.bots[0].energy = 10.0;
+        crate::sim::bot::energy_support_tick(&mut c);
+        assert!((c.bots[0].energy - 16.0).abs() < 1e-5);
+
+        c.discovered[vent.index()] = 0;
+        c.bots[0].energy = 10.0;
+        crate::sim::bot::energy_support_tick(&mut c);
+        assert_eq!(c.bots[0].energy, 10.0, "undiscovered landmark recharged a bot");
     }
 
     #[test]
