@@ -171,6 +171,8 @@ pub struct ColonySnapshot {
     pub planet_history: Vec<PlanetRecord>,
     #[serde(default)]
     pub dyson_nodes: u32,
+    #[serde(default)]
+    pub exotics: [u32; 5],
 }
 
 /// M22: legacy snapshots (pre-expedition) boot at Planet #1.
@@ -237,6 +239,7 @@ impl ColonySnapshot {
             conquered_biomes: colony.conquered_biomes.clone(),
             planet_history: colony.planet_history.clone(),
             dyson_nodes: colony.dyson_nodes,
+            exotics: colony.exotics,
         }
     }
 }
@@ -365,6 +368,7 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         conquered_biomes: snap.conquered_biomes,
         planet_history: snap.planet_history,
         dyson_nodes: snap.dyson_nodes,
+        exotics: snap.exotics,
         god_power_ready_tick: [0; 4],
         god_vfx: Vec::new(),
         // M30 orbital deliveries are transient and never serialized.

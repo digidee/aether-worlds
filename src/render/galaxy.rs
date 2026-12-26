@@ -623,11 +623,21 @@ impl GalaxySystem {
         }
         if dyson_nodes > 0 {
             let built = dyson_nodes.min(crate::sim::Colony::DYSON_MAX_NODES);
-            for slot in 0..crate::sim::Colony::DYSON_MAX_NODES {
-                let start = dyson_ring_point(self, slot as f32 / 24.0, time).0;
-                let end = dyson_ring_point(self, (slot + 1) as f32 / 24.0, time).0;
-                let color = if slot < built {
-                    [1.0, 0.76, 0.24, 0.95]
+            for node in 0..crate::sim::Colony::DYSON_MAX_NODES {
+                let (ring_start, slots, _) = dyson_ring(node);
+                let next = if node == ring_start + slots - 1 {
+                    ring_start
+                } else {
+                    node + 1
+                };
+                let start = dyson_ring_point(self, node, time).0;
+                let end = dyson_ring_point(self, next, time).0;
+                let color = if node < built {
+                    match node / 12 {
+                        0 => [1.0, 0.76, 0.24, 0.95],
+                        1 => [0.30, 0.94, 0.82, 0.95],
+                        _ => [0.25, 0.66, 1.0, 0.95],
+                    }
                 } else {
                     [0.20, 0.65, 0.80, 0.16]
                 };
@@ -650,7 +660,7 @@ impl GalaxySystem {
         dyson_nodes: u32,
     ) -> Vec<(Vec3, Vec3)> {
         (0..dyson_nodes.min(crate::sim::Colony::DYSON_MAX_NODES))
-            .map(|node| dyson_ring_point(self, node as f32 / 24.0, time))
+            .map(|node| dyson_ring_point(self, node, time))
             .collect()
     }
 }
@@ -665,10 +675,20 @@ fn flight_arc(start: Vec3, end: Vec3, t: f32) -> (Vec3, Vec3) {
     (pos, tangent)
 }
 
-fn dyson_ring_point(system: &GalaxySystem, fraction: f32, time: f32) -> (Vec3, Vec3) {
-    let angle = fraction * std::f32::consts::TAU + time * 0.08;
+fn dyson_ring(node: u32) -> (u32, u32, f32) {
+    match node {
+        0..=11 => (0, 12, 0.0),
+        12..=17 => (12, 6, 52.0f32.to_radians()),
+        _ => (18, 6, -52.0f32.to_radians()),
+    }
+}
+
+fn dyson_ring_point(system: &GalaxySystem, node: u32, time: f32) -> (Vec3, Vec3) {
+    let (ring_start, slots, inclination) = dyson_ring(node);
+    let angle = (node - ring_start) as f32 / slots as f32 * std::f32::consts::TAU
+        + time * 0.08;
     let (sin_a, cos_a) = angle.sin_cos();
-    let (sin_i, cos_i) = 0.32f32.sin_cos();
+    let (sin_i, cos_i) = inclination.sin_cos();
     let radius = system.star_radius * 1.65;
     let pos = Vec3::new(
         radius * cos_a,
@@ -1003,6 +1023,43 @@ mod tests {
         for (position, tangent) in nodes {
             assert!((position.length() - system.star_radius * 1.65).abs() < 0.001);
             assert!((tangent.length() - 1.0).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn dyson_sphere_uses_three_rings_and_wraps_each_ring() {
+        let system = system();
+        let time = 4.0;
+        let nodes = system.dyson_node_transforms(time, 24);
+        assert_eq!(nodes.len(), 24);
+
+        for (start, slots, inclination) in [
+            (0, 12, 0.0),
+            (12, 6, 52.0f32.to_radians()),
+            (18, 6, -52.0f32.to_radians()),
+        ] {
+            let (sin_i, cos_i) = inclination.sin_cos();
+            for node in start..start + slots {
+                let (position, tangent) = nodes[node as usize];
+                assert_eq!(dyson_ring(node), (start, slots, inclination));
+                assert!(position.y * cos_i - position.z * sin_i < 0.001);
+                assert!(position.y * cos_i - position.z * sin_i > -0.001);
+                assert!(position.dot(tangent).abs() < 0.001);
+            }
+        }
+
+        let lines = system.build_trade_and_preview_lines(time, None, 24);
+        assert_eq!(lines.len(), 48);
+        for (node, segment) in lines.as_chunks::<2>().0.iter().enumerate() {
+            let node = node as u32;
+            let (ring_start, slots, _) = dyson_ring(node);
+            let next = if node == ring_start + slots - 1 {
+                ring_start
+            } else {
+                node + 1
+            };
+            assert_eq!(segment[0].pos, nodes[node as usize].0.to_array());
+            assert_eq!(segment[1].pos, nodes[next as usize].0.to_array());
         }
     }
 

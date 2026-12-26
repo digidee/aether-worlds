@@ -129,6 +129,8 @@ struct App {
     galaxy_mode: bool,
     /// Real home colony preserved while inspecting an uncolonized world.
     stashed_home_colony: Option<(usize, Colony)>,
+    /// Real-time interplanetary freighter delivery timer.
+    freighter_import_timer: f32,
     // ---- Milestone 3: audio + event SFX bookkeeping ----
     audio: audio::AudioEngine,
     prev_wood_chopped: u32,
@@ -186,6 +188,7 @@ impl App {
             galaxy_cam: render::galaxy::GalaxyCamera::default(),
             galaxy_mode: false,
             stashed_home_colony: None,
+            freighter_import_timer: 0.0,
             audio: audio::AudioEngine::new(),
             prev_wood_chopped: 0,
             prev_mineral_mined: 0,
@@ -907,6 +910,61 @@ impl App {
             *rem -= dt;
             if *rem <= 0.0 {
                 self.hud.active_toast = None;
+            }
+        }
+
+        if self.stashed_home_colony.is_none() && self.hud.speed > 0 {
+            let other_colonies: Vec<(PlanetTheme, String)> = self
+                .galaxy
+                .planets
+                .iter()
+                .enumerate()
+                .filter(|(idx, planet)| {
+                    *idx != self.galaxy.viewed_planet_idx && planet.colonized
+                })
+                .map(|(_, planet)| (planet.theme, planet.name.clone()))
+                .collect();
+            if !other_colonies.is_empty() {
+                self.freighter_import_timer += dt * self.hud.speed as f32;
+                while self.freighter_import_timer >= 40.0 {
+                    self.freighter_import_timer -= 40.0;
+                    let drop_tile = self.colony.core_tile;
+                    for (theme, from_name) in &other_colonies {
+                        let (resource, amount) = match theme {
+                            PlanetTheme::Terran | PlanetTheme::Archipelago => {
+                                (Resource::Planks, 4)
+                            }
+                            PlanetTheme::FrozenAlpine => (Resource::StoneBrick, 4),
+                            PlanetTheme::VolcanicIron => (Resource::IronIngot, 4),
+                            PlanetTheme::AetherDesert => (Resource::AetherCell, 2),
+                        };
+                        self.colony.stockpile.add(resource, amount);
+                        let exotic = Colony::exotic_index(*theme);
+                        self.colony.exotics[exotic] += 1;
+                        self.colony.spawn_drop_pod(
+                            drop_tile,
+                            resource,
+                            amount,
+                            from_name.clone(),
+                        );
+                        self.audio.trigger(audio::Sfx::DropPodLand);
+                        self.note_action(
+                            &ActionResult {
+                                executed: true,
+                                label: format!(
+                                    "{} +{} {} +1 {}",
+                                    from_name,
+                                    amount,
+                                    resource.name(),
+                                    Colony::exotic_name(*theme)
+                                ),
+                                tile: Some(drop_tile),
+                                feed: Some(FeedKind::Build),
+                            },
+                            "[FREIGHT]",
+                        );
+                    }
+                }
             }
         }
 
@@ -2359,37 +2417,6 @@ impl ApplicationHandler for App {
                         .tick_count
                         .is_multiple_of(Colony::FREIGHTER_DELIVERY_TICKS)
                 {
-                    let offworld: Vec<(PlanetTheme, String)> = self
-                        .galaxy
-                        .planets
-                        .iter()
-                        .filter(|planet| planet.colonized && !planet.is_current)
-                        .map(|planet| (planet.theme, planet.name.clone()))
-                        .collect();
-                    if !offworld.is_empty() {
-                        let drop_tile = self.colony.launchpad_tile().unwrap_or(self.colony.core_tile);
-                        for (theme, from_name) in offworld.iter() {
-                            let resource = Colony::biome_export_resource(*theme);
-                            self.colony.stockpile.add(resource, 2);
-                            self.colony
-                                .spawn_drop_pod(drop_tile, resource, 2, from_name.clone());
-                            self.colony.tech.add_science(8);
-                        }
-                        self.audio.trigger(audio::Sfx::DropPodLand);
-                        self.note_action(
-                            &ActionResult {
-                                executed: true,
-                                label: format!(
-                                    "Freighter delivery from {} off-world colony(s) (+{} Sci)",
-                                    offworld.len(),
-                                    offworld.len() * 8
-                                ),
-                                tile: Some(self.colony.core_tile),
-                                feed: Some(FeedKind::Tech),
-                            },
-                            "[Manual]",
-                        );
-                    }
                     let rival_pacts = u32::from(self.galaxy.solaris_pact)
                         + u32::from(self.galaxy.vesper_pact);
                     self.colony.tech.add_science(6 * rival_pacts);

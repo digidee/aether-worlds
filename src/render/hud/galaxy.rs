@@ -265,7 +265,7 @@ pub(super) fn galaxy_hud(
                 ui.set_width(230.0);
                 ui.label(
                     RichText::new(format!(
-                        "AETHER DYSON RING: {}/{} (+{}% Speed)",
+                        "AETHER DYSON SPHERE: {}/{} (+{}% Speed)",
                         colony.dyson_nodes,
                         Colony::DYSON_MAX_NODES,
                         colony.dyson_nodes.min(Colony::DYSON_MAX_NODES) * 5
@@ -273,6 +273,26 @@ pub(super) fn galaxy_hud(
                     .strong()
                     .color(OV_AMBER),
                 );
+                let tier = match colony.dyson_nodes {
+                    0..=5 => "Swarm",
+                    6..=11 => "Ring",
+                    12..=17 => "Tri-Ring",
+                    18..=23 => "Cage",
+                    _ => "STELLAR FORGE COMPLETE",
+                };
+                ui.label(RichText::new(tier).strong().color(OV_AMBER));
+                let mut exotics = Vec::new();
+                for (theme, count) in PlanetTheme::ALL.into_iter().zip(colony.exotics) {
+                    if count > 0 {
+                        exotics.push(format!("{} {count}", Colony::exotic_name(theme)));
+                    }
+                }
+                if exotics.is_empty() {
+                    ui.label("Exotics: none (refine Aether)");
+                } else {
+                    ui.label(format!("Exotics: {}", exotics.join(" | ")));
+                }
+                ui.label("Or: 3 Ingot + 2 Aether + 1 Exotic");
                 if system.rivals_enabled {
                     ui.label(RichText::new(format!(
                         "Race -- You {} | Sol {} | Vsp {}",
@@ -298,10 +318,7 @@ pub(super) fn galaxy_hud(
                     .fill(OV_AMBER),
                 );
                 if colony.dyson_nodes >= Colony::DYSON_MAX_NODES {
-                    ui.label(
-                        RichText::new("DYSON RING COMPLETE -- MAX SOLAR HARVEST")
-                            .color(OV_AMBER),
-                    );
+                    ui.label(RichText::new("MAX SOLAR HARVEST").color(OV_AMBER));
                 } else {
                     ui.label("Cost: 6 IronIngot + 4 AetherCell");
                     if ui

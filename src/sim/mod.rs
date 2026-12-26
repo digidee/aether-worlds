@@ -725,8 +725,10 @@ pub struct Colony {
     pub conquered_biomes: Vec<PlanetTheme>,
     /// Departed planets, oldest launch first.
     pub planet_history: Vec<PlanetRecord>,
-    /// Built collectors in the dynasty-wide orbital Dyson ring.
+    /// Built collectors in the dynasty-wide orbital Dyson sphere.
     pub dyson_nodes: u32,
+    /// Biome-unique materials extracted by refineries and delivered by freighters.
+    pub exotics: [u32; 5],
     /// Cached O(1) connected-component ID per tile (`0` = unreachable, `1..=K`
     /// = flat-connected continent/highway component), recomputed only when
     /// `(sculpt_epoch, road_count, tunnel_count, city_count)` changes so bots
@@ -762,6 +764,30 @@ impl Colony {
         1.0 + (self.dyson_nodes.min(Self::DYSON_MAX_NODES) as f32) * 0.05
     }
 
+    pub fn exotic_index(theme: PlanetTheme) -> usize {
+        match theme {
+            PlanetTheme::Terran => 0,
+            PlanetTheme::Archipelago => 1,
+            PlanetTheme::FrozenAlpine => 2,
+            PlanetTheme::VolcanicIron => 3,
+            PlanetTheme::AetherDesert => 4,
+        }
+    }
+
+    pub fn exotic_name(theme: PlanetTheme) -> &'static str {
+        match theme {
+            PlanetTheme::Terran => "Bio-Core",
+            PlanetTheme::Archipelago => "Bio-Resin",
+            PlanetTheme::FrozenAlpine => "Cryo-Lattice",
+            PlanetTheme::VolcanicIron => "Magma Core",
+            PlanetTheme::AetherDesert => "Aether Prism",
+        }
+    }
+
+    pub fn total_exotics(&self) -> u32 {
+        self.exotics.iter().sum()
+    }
+
     pub fn can_build_dyson_node(&self) -> Result<(), String> {
         if self.dyson_nodes >= Self::DYSON_MAX_NODES {
             return Err("Aether Dyson Ring complete (24/24)".to_string());
@@ -775,16 +801,32 @@ impl Colony {
                 "Reach Starship Stage 4 or colonize 2nd world to unlock Dyson Ring".to_string(),
             );
         }
-        if let Some(missing) = actions::resource_shortfall(self, &Self::DYSON_NODE_COST) {
-            return Err(missing);
+        let regular = self.stockpile.has(Resource::IronIngot, 6)
+            && self.stockpile.has(Resource::AetherCell, 4);
+        let discounted = self.exotics.iter().any(|&n| n > 0)
+            && self.stockpile.has(Resource::IronIngot, 3)
+            && self.stockpile.has(Resource::AetherCell, 2);
+        if !regular && !discounted {
+            return Err(actions::resource_shortfall(self, &Self::DYSON_NODE_COST)
+                .unwrap_or_else(|| "Missing exotic Dyson construction materials".to_string()));
         }
         Ok(())
     }
 
     pub fn build_dyson_node(&mut self) -> Result<u32, String> {
         self.can_build_dyson_node()?;
-        for &(resource, amount) in &Self::DYSON_NODE_COST {
-            self.stockpile.remove(resource, amount);
+        let discounted = self.exotics.iter().position(|&n| n > 0).is_some()
+            && self.stockpile.has(Resource::IronIngot, 3)
+            && self.stockpile.has(Resource::AetherCell, 2);
+        if discounted {
+            self.stockpile.remove(Resource::IronIngot, 3);
+            self.stockpile.remove(Resource::AetherCell, 2);
+            let exotic = self.exotics.iter_mut().find(|&&mut n| n > 0).expect("exotic present");
+            *exotic -= 1;
+        } else {
+            for &(resource, amount) in &Self::DYSON_NODE_COST {
+                self.stockpile.remove(resource, amount);
+            }
         }
         self.dyson_nodes += 1;
         Ok(self.dyson_nodes)
@@ -829,6 +871,7 @@ impl Colony {
         self.planet_history = other.planet_history.clone();
         self.dynasty = other.dynasty.clone();
         self.dyson_nodes = other.dyson_nodes;
+        self.exotics = other.exotics;
         self.planet_index = other.planet_index;
     }
 
@@ -936,6 +979,7 @@ impl Colony {
             conquered_biomes: Vec::new(),
             planet_history: Vec::new(),
             dyson_nodes: 0,
+            exotics: [0; 5],
             reachable: Vec::new(),
             reachable_sig: (u64::MAX, usize::MAX, usize::MAX, usize::MAX),
             god_power_ready_tick: [0; 4],
@@ -1677,6 +1721,7 @@ impl Colony {
         col.conquered_biomes = conquered_biomes;
         col.planet_history = planet_history;
         col.dyson_nodes = self.dyson_nodes;
+        col.exotics = self.exotics;
         col.selection_pressure = self.selection_pressure;
         let has_cryo_cells = col.has_relic(PlanetTheme::FrozenAlpine);
         for bot in &mut col.bots {
@@ -3182,6 +3227,10 @@ impl Colony {
                 self.stockpile.remove(Resource::IronIngot, 1);
                 self.stockpile.add(Resource::AetherCell, 1);
                 self.refinery_runs = self.refinery_runs.saturating_add(1);
+                if self.refinery_runs.is_multiple_of(2) {
+                    let exotic = Self::exotic_index(self.world.theme);
+                    self.exotics[exotic] += 1;
+                }
                 if self.world.theme == PlanetTheme::AetherDesert
                     && self.refinery_runs.is_multiple_of(3)
                 {
@@ -5645,6 +5694,60 @@ mod tests {
         assert_eq!(legacy.dynasty, DynastyRecord::default());
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(legacy_path);
+    }
+
+    #[test]
+    fn exotic_materials_and_discounted_dyson_construction() {
+        let themes = [
+            PlanetTheme::Terran,
+            PlanetTheme::Archipelago,
+            PlanetTheme::FrozenAlpine,
+            PlanetTheme::VolcanicIron,
+            PlanetTheme::AetherDesert,
+        ];
+        let names = [
+            "Bio-Core",
+            "Bio-Resin",
+            "Cryo-Lattice",
+            "Magma Core",
+            "Aether Prism",
+        ];
+        for (index, theme) in themes.into_iter().enumerate() {
+            assert_eq!(Colony::exotic_index(theme), index);
+            assert_eq!(Colony::exotic_name(theme), names[index]);
+        }
+
+        let mut source = Colony::new(25);
+        source.exotics = [2, 1, 0, 3, 4];
+        assert_eq!(source.total_exotics(), 10);
+        let mut synced = Colony::new(26);
+        synced.sync_dynasty_from(&source);
+        assert_eq!(synced.exotics, source.exotics);
+        assert_eq!(source.deploy_to_new_planet(27, PlanetTheme::Archipelago).exotics, source.exotics);
+
+        let mut colony = Colony::new(28);
+        colony.starship_stage = 4;
+        colony.exotics[0] = 1;
+        colony.stockpile.add(Resource::IronIngot, 3);
+        colony.stockpile.add(Resource::AetherCell, 2);
+        assert_eq!(colony.build_dyson_node(), Ok(1));
+        assert_eq!(colony.stockpile.get(Resource::IronIngot), 0);
+        assert_eq!(colony.stockpile.get(Resource::AetherCell), 0);
+        assert_eq!(colony.total_exotics(), 0);
+
+        let mut refined = Colony::new(29);
+        refined.buildings.clear();
+        refined.buildings.push(Placed {
+            kind: Building::AetherRefinery,
+            tile: refined.core_tile,
+        });
+        refined.stockpile.add(Resource::AetherCrystal, 2);
+        refined.stockpile.add(Resource::IronIngot, 2);
+        refined.refine_tick();
+        assert_eq!(refined.total_exotics(), 0);
+        refined.refine_tick();
+        let exotic = Colony::exotic_index(refined.world.theme);
+        assert_eq!(refined.exotics[exotic], 1);
     }
 
     #[test]
