@@ -854,3 +854,25 @@ GPU/runtime modes were not run while the local LLM service was active.
 - **Multi-Slot Dynasty Saves & Seed Loader** (`src/sim/save.rs`, `src/render/hud.rs`, `src/main.rs`):
   - Added 3 named save slots (`slot_1.json`..`slot_3.json`) with live metadata inspection (`SaveSlotSummary`: Planet #, Biome, Day, Bots, Dyson Nodes, Seed) plus a custom `u64` Seed launcher inside the `[Slots]` modal.
 - **Final Gates**: `git diff --check` clean; `cargo clippy --all-targets -- -D warnings` 0 warnings; `cargo test --release` **316 passed, 0 failed, 1 ignored**; `cargo build --release` clean; `--render-test` **11/11 PNGs PASS**. Pushed to `origin/main`.
+
+
+## Milestone 30 — Orbital & Surface VFX Overhaul — DONE
+
+- **Orbital Drop Pods** (`src/sim/mod.rs`, `src/sim/save.rs`, `src/render/entities.rs`, `src/main.rs`): off-world freighter deliveries now drop a blazing cyan-gold Orbital Drop Pod with a fiery re-entry plasma tail onto the Launchpad/Core followed by a golden touchdown burst ring (`DropPod`, 48-tick lifetime).
+- **Signature 3D God-Power VFX, Blueprint Welding Sparks & Warm Night Windows** (`src/render/entities.rs`, `src/shaders/halo.wgsl`): added cyan lightning spires (`OverchargeAura`), rising golden dust motes (`TerraformBurst`), emerald crystal pillars (`AetherBloom`), twin counter-rotating violet-gold DNA helixes (`MutationPulse`), flickering welding sparks on active blueprints, warm amber night windows on industrial buildings, and a richer bounded sunset/sunrise terminator in `halo.wgsl`.
+- **Visual QA**: verified `screenshots/vfx_drop_pod.png` (mean 0.477, std 0.163). Pushed (`5028aec`).
+
+## Milestone 31 — Rival AI Spacefaring Factions & Star-System Diplomacy — DONE
+
+- **Rival Factions & Dyson Race** (`src/render/galaxy.rs`, `src/render/mod.rs`, `src/render/hud.rs`, `src/main.rs`): added `Faction::{Player, Neutral, Solaris, Vesper}` with distinct amber/violet faction orbits, equatorial rings, night-side city lights, toggleable `[Rivals: ON/OFF]`, Dyson Race standings (`You | Sol | Vsp`), `[Sign Trade Pact (4 IronIngot)]` (+6 Sci/cycle + faction trade lanes/freighters), and `[Diplomatic Annex (6 AetherCell)]`. Pushed (`4962dea`).
+
+## Milestone 32 — Colony Automation, Logistics Overlay & Multi-Planet Empire Table — DONE
+
+- **3D Logistics Flow Overlay** (`src/render/entities.rs`, `src/render/mod.rs`, `src/render/hud.rs`, `src/main.rs`): toggled via `L` or `[Flow]` in the top bar; renders cyan/red bot haul flow lines and 16-segment glowing emerald-cyan charger coverage rings around every `ColonyCore`/`CityHub`/`ChargingStation`.
+- **One-Click District Stamps & Live Empire Table** (`src/sim/actions.rs`, `src/render/hud.rs`, `src/main.rs`): added `[Outpost]` and `[Refinery Hub]` stamps using real placement rules + a Live Star-System Empire table with one-click `[Travel]` buttons inside Colony Overview's `Dynasty` tab. Pushed (`6d34028`).
+
+## Milestone 33 — Reactive Space & Biome Soundscape, Final Visual QA & Soak Verification — DONE
+
+- **Reactive Audio & New SFX** (`src/audio/mod.rs`, `src/main.rs`): added lock-free `set_space_mode` (ethereal deep-space fifth/octave harmonic pad in Galaxy Mode / Voyage Transit) and `set_biome` (5 biome-tailored surface ambient harmonic profiles), plus 3 new bounded DSP SFX (`GodPowerCast`, `DropPodLand`, `GeneSplice`).
+- **Visual QA**: fixed a great-circle radius bug in `build_logistics_overlay` caught via `screenshots/logistics_overlay.png` (mean 0.496, std 0.159).
+- **Final Gates**: `git diff --check` clean; `cargo clippy --all-targets -- -D warnings` 0 warnings; `cargo test --release` **322 passed, 0 failed, 1 ignored**; `cargo build --release` clean; `--render-test` **13/13 PNGs PASS**; `--soak-space --max-ticks 4800 --threads 16` **14/16 LAUNCHED (5/5 biomes, median 2099.5 ticks)**. Pushed to `origin/main`.

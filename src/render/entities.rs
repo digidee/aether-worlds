@@ -3436,15 +3436,15 @@ pub fn build_logistics_overlay(colony: &Colony, offset: Vec3) -> Vec<EInst> {
             .length();
         let tile_width = (neighbor - normal).length() * radius;
         let angle = 5.8 * tile_width / radius;
-        let segment_len = 2.0 * radius * angle * (std::f32::consts::PI / 16.0).sin() * 0.92;
+        let segment_len = 2.0 * radius * angle.sin() * (std::f32::consts::PI / 16.0).sin() * 0.92;
         for segment in 0..16 {
             let a = segment as f32 * std::f32::consts::TAU / 16.0;
             let radial = tangent * a.cos() + bitangent * a.sin();
-            let up = (normal * a.cos() + radial * a.sin()).normalize_or(normal);
+            let up = (normal * angle.cos() + radial * angle.sin()).normalize_or(normal);
             let around = -tangent * a.sin() + bitangent * a.cos();
             let right = up.cross(around).normalize_or(Vec3::X);
             let forward = up.cross(right).normalize_or(around);
-            let frame = Mat4::from_translation(up * (radius + 0.08) + offset)
+            let frame = Mat4::from_translation(up * (radius + 0.45) + offset)
                 * Mat4::from_mat3(Mat3::from_cols(right, up, forward));
             push_box_local(
                 &mut out,

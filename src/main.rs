@@ -1088,7 +1088,7 @@ impl App {
         if let Some(bot_id) = std::mem::take(&mut self.hud.clone_bot_request) {
             match self.colony.clone_bot(bot_id) {
                 Ok(new_id) => {
-                    self.audio.trigger(audio::Sfx::TechUnlock); // chime
+                    self.audio.trigger(audio::Sfx::GeneSplice); // chime
                     let tile = self
                         .colony
                         .bots
@@ -1251,7 +1251,7 @@ impl App {
         if let Some((parent_a, parent_b)) = std::mem::take(&mut self.hud.splice_request) {
             match self.colony.splice_bots(parent_a, parent_b) {
                 Ok(new_id) => {
-                    self.audio.trigger(audio::Sfx::TechUnlock);
+                    self.audio.trigger(audio::Sfx::GeneSplice);
                     let hybrid = self
                         .colony
                         .bots
@@ -1383,6 +1383,18 @@ impl App {
             charger_level * work_prox
         };
         self.audio.set_charger_hum(charger_hum);
+        self.audio.set_space_mode(
+            self.galaxy_mode
+                || self
+                    .voyage
+                    .as_ref()
+                    .is_some_and(|v| v.act() == render::voyage::VoyageAct::Transit),
+        );
+        let biome_id = PlanetTheme::ALL
+            .iter()
+            .position(|&t| t == self.colony.world.theme)
+            .unwrap_or(0) as u32;
+        self.audio.set_biome(biome_id);
 
         let new_wood = self
             .colony
@@ -1873,7 +1885,7 @@ impl ApplicationHandler for App {
                                 if let Some(hit) = self.pick() {
                                     match self.colony.cast_god_power(power, hit.tile) {
                                         Ok(summary) => {
-                                            self.audio.trigger(audio::Sfx::TechUnlock);
+                                            self.audio.trigger(audio::Sfx::GodPowerCast);
                                             self.hud.active_god_power = None;
                                             self.note_action(
                                                 &ActionResult {
@@ -2068,6 +2080,7 @@ impl ApplicationHandler for App {
                                 .spawn_drop_pod(drop_tile, resource, 2, from_name.clone());
                             self.colony.tech.add_science(8);
                         }
+                        self.audio.trigger(audio::Sfx::DropPodLand);
                         self.note_action(
                             &ActionResult {
                                 executed: true,
@@ -2281,6 +2294,14 @@ fn render_test() {
             dist: 38.0,
             space: false,
         },
+        // 8. M32 3D logistics flow & charger coverage overlay.
+        FrameSpec {
+            name: "logistics_overlay",
+            yaw: 0.85,
+            pitch: 0.72,
+            dist: 44.0,
+            space: false,
+        },
     ];
 
     std::fs::create_dir_all("screenshots").expect("screenshots dir");
@@ -2321,6 +2342,7 @@ fn render_test() {
             ..Default::default()
         };
         let view = color.create_view(&wgpu::TextureViewDescriptor::default());
+        renderer.logistics_overlay = f.name == "logistics_overlay";
         renderer.render(
             &mut colony,
             &cam,
@@ -2333,6 +2355,7 @@ fn render_test() {
             None,
             None,
         );
+        renderer.logistics_overlay = false;
         renderer.readback_copy(&color, &staging, size);
 
         // Map + stats + PNG.
@@ -2610,7 +2633,7 @@ fn render_test() {
     );
 
     println!("[render-test] OK: {saved} PNGs in ./screenshots/");
-    assert_eq!(saved, 12);
+    assert_eq!(saved, 13);
 }
 
 // ------------------------------------------------------------------ playtest

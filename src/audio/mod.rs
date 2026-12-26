@@ -52,6 +52,9 @@ pub enum Sfx {
     MilestoneFanfare,
     RocketLaunch,
     DiscoveryChime,
+    GodPowerCast,
+    DropPodLand,
+    GeneSplice,
 }
 
 impl Sfx {
@@ -67,6 +70,9 @@ impl Sfx {
             Sfx::MilestoneFanfare => 7,
             Sfx::RocketLaunch => 8,
             Sfx::DiscoveryChime => 9,
+            Sfx::GodPowerCast => 10,
+            Sfx::DropPodLand => 11,
+            Sfx::GeneSplice => 12,
         }
     }
 
@@ -81,6 +87,9 @@ impl Sfx {
             7 => Sfx::MilestoneFanfare,
             8 => Sfx::RocketLaunch,
             9 => Sfx::DiscoveryChime,
+            10 => Sfx::GodPowerCast,
+            11 => Sfx::DropPodLand,
+            12 => Sfx::GeneSplice,
             _ => Sfx::MineClink,
         }
     }
@@ -96,6 +105,9 @@ impl Sfx {
             Sfx::MilestoneFanfare => 2.2,
             Sfx::RocketLaunch => 4.8,
             Sfx::DiscoveryChime => 1.2,
+            Sfx::GodPowerCast => 2.4,
+            Sfx::DropPodLand => 1.5,
+            Sfx::GeneSplice => 1.4,
         }
     }
 
@@ -212,6 +224,7 @@ impl Schroeder {
 struct SfxVoice {
     t: f32,
     active: bool,
+    noise: f32,
 }
 
 struct DspState {
@@ -230,9 +243,16 @@ struct DspState {
     hum_noise: f32,
     // Space pad.
     pad_ph: [f32; 3],
+    // Reactive space / biome ambience, crossfaded without audio-thread locks.
+    space_mix: f32,
+    space_ph: [f32; 3],
+    biome_ph: [f32; 2],
+    ambient_t: f32,
+    space_mode: bool,
+    biome_id: u32,
     reverb: Schroeder,
     // Independent event voices; a voice is never shared by two cues.
-    voices: [SfxVoice; 10],
+    voices: [SfxVoice; 13],
     work_proximity: f32,
     charger_hum: f32,
     charger_t: f32,
@@ -261,8 +281,14 @@ impl DspState {
             hum_t: 0.0,
             hum_noise: 0.0,
             pad_ph: [0.0, 0.0, 0.0],
+            space_mix: 0.0,
+            space_ph: [0.0, 0.0, 0.0],
+            biome_ph: [0.0, 0.0],
+            ambient_t: 0.0,
+            space_mode: false,
+            biome_id: 0,
             reverb: Schroeder::new(sr),
-            voices: [SfxVoice::default(); 10],
+            voices: [SfxVoice::default(); 13],
             work_proximity: 1.0,
             charger_hum: 0.0,
             charger_t: 0.0,
@@ -287,7 +313,11 @@ impl DspState {
 
     fn trigger(&mut self, s: Sfx) {
         let index = s.index();
-        self.voices[index] = SfxVoice { t: 0.0, active: true };
+        self.voices[index] = SfxVoice {
+            t: 0.0,
+            active: true,
+            noise: 0.0,
+        };
         if s == Sfx::RocketLaunch {
             self.launch_sub_phase = 0.0;
             self.launch_harm_phase = 0.0;
@@ -377,6 +407,58 @@ impl DspState {
                             * attack
                             * tail
                             * 0.085;
+                    }
+                }
+                out
+            }
+            Sfx::GodPowerCast => {
+                let p = (t / s.duration()).clamp(0.0, 1.0);
+                let attack = (t / 0.35).clamp(0.0, 1.0);
+                let tail = (1.0 - p).max(0.0);
+                let swell = attack * tail * tail;
+                let deep = (t * 110.0 * TAU).sin() * 0.13
+                    + (t * 220.0 * TAU).sin() * 0.065;
+                let chime_phase = TAU * (660.0 * t + 0.5 * (330.0 / s.duration()) * t * t);
+                let chime = (chime_phase.sin() + 0.22 * (chime_phase * 2.0).sin()) * 0.075;
+                (deep * swell + chime * attack * tail) * 0.9
+            }
+            Sfx::DropPodLand => {
+                let voice = &mut self.voices[s.index()];
+                voice.noise = voice.noise * 0.86 + white * 0.14;
+                let whoosh_p = (t / 0.42).clamp(0.0, 1.0);
+                let whoosh = voice.noise * 7.0 * whoosh_p.sin() * 0.12;
+                let mut out = whoosh;
+                let impact_t = t - 0.16;
+                if impact_t >= 0.0 {
+                    let impact = (impact_t * 72.0 * TAU).sin() * env_decay(impact_t, 0.09) * 0.18
+                        + (impact_t * 1240.0 * TAU).sin() * env_decay(impact_t, 0.045) * 0.08
+                        + (impact_t * 2380.0 * TAU).sin() * env_decay(impact_t, 0.03) * 0.045;
+                    out += impact;
+                }
+                let chime_t = t - 0.30;
+                if chime_t >= 0.0 {
+                    let tail = (1.0 - t / s.duration()).max(0.0);
+                    out += ((chime_t * 392.0 * TAU).sin() * 0.065
+                        + (chime_t * 523.25 * TAU).sin() * 0.045)
+                        * env_decay(chime_t, 0.32)
+                        * (chime_t / 0.012).clamp(0.0, 1.0)
+                        * tail;
+                }
+                out
+            }
+            Sfx::GeneSplice => {
+                let mut out = 0.0;
+                for (k, f) in [523.25f32, 659.25, 783.99].iter().enumerate() {
+                    let start = k as f32 * 0.16;
+                    if t >= start {
+                        let tt = t - start;
+                        let crystal = (tt * f * TAU).sin()
+                            + 0.18 * (tt * f * 2.0 * TAU).sin();
+                        out += crystal
+                            * env_decay(tt, 0.30)
+                            * (tt / 0.010).clamp(0.0, 1.0)
+                            * (1.0 - t / s.duration()).max(0.0)
+                            * 0.075;
                     }
                 }
                 out
@@ -498,6 +580,38 @@ impl DspState {
             out += (pad * 0.55 + wet * 0.45) * self.mix[2];
         }
 
+        // ---- Reactive deep-space / surface-biome ambience ----
+        self.ambient_t += dt;
+        let space_target = if self.space_mode { 1.0 } else { 0.0 };
+        self.space_mix += (space_target - self.space_mix) * (dt / 0.8).min(1.0);
+        if self.space_mix > 0.001 {
+            let mut space_pad = 0.0;
+            for (k, f) in [130.8f32, 196.0, 261.6].iter().enumerate() {
+                self.space_ph[k] = (self.space_ph[k] + f / self.sr).fract();
+                let breath = 0.6 + 0.4 * (self.ambient_t * 0.09 * TAU + k as f32).sin();
+                space_pad += (self.space_ph[k] * TAU).sin() * breath * 0.026;
+            }
+            out += space_pad * self.space_mix;
+        }
+        let surface_gain = (1.0 - self.space_mix) * self.mix[0];
+        if surface_gain > 0.001 {
+            let (f0, f1, harmonic) = match self.biome_id {
+                1 => (261.63, 392.0, 0.18),
+                2 => (523.25, 783.99, 0.30),
+                3 => (98.0, 146.83, 0.35),
+                4 => (329.63, 493.88, 0.22),
+                _ => (110.0, 164.81, 0.08),
+            };
+            let mut biome_pad = 0.0;
+            for (k, f) in [f0, f1].iter().enumerate() {
+                self.biome_ph[k] = (self.biome_ph[k] + f / self.sr).fract();
+                let fundamental = (self.biome_ph[k] * TAU).sin();
+                let overtone = (self.biome_ph[k] * 2.0 * TAU).sin() * harmonic;
+                biome_pad += (fundamental + overtone) * 0.018;
+            }
+            out += biome_pad * surface_gain;
+        }
+
         // ---- Continuous, quiet charger hum (120 Hz + 240 Hz + 0.4 Hz LFO) ----
         self.charger_t += dt;
         if self.charger_hum > 0.0 {
@@ -546,6 +660,8 @@ pub struct AudioEngine {
     pub muted: Arc<AtomicBool>,
     pub work_proximity: Arc<AtomicU32>,
     pub charger_hum: Arc<AtomicU32>,
+    pub space_mode: Arc<AtomicBool>,
+    pub biome_id: Arc<AtomicU32>,
     events: Arc<Mutex<VecDeque<Sfx>>>,
     pub active: bool,
 }
@@ -558,6 +674,8 @@ impl AudioEngine {
         let muted = Arc::new(AtomicBool::new(false));
         let work_proximity = Arc::new(AtomicU32::new(1.0f32.to_bits()));
         let charger_hum = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let space_mode = Arc::new(AtomicBool::new(false));
+        let biome_id = Arc::new(AtomicU32::new(0));
         let events: Arc<Mutex<VecDeque<Sfx>>> = Arc::new(Mutex::new(VecDeque::new()));
 
         let mut engine = Self {
@@ -567,6 +685,8 @@ impl AudioEngine {
             muted: muted.clone(),
             work_proximity: work_proximity.clone(),
             charger_hum: charger_hum.clone(),
+            space_mode: space_mode.clone(),
+            biome_id: biome_id.clone(),
             events: events.clone(),
             active: false,
         };
@@ -592,6 +712,8 @@ impl AudioEngine {
                                  muted: Arc<AtomicBool>,
                                  work_proximity: Arc<AtomicU32>,
                                  charger_hum: Arc<AtomicU32>,
+                                 space_mode: Arc<AtomicBool>,
+                                 biome_id: Arc<AtomicU32>,
                                  events: Arc<Mutex<VecDeque<Sfx>>>| {
                 let sc = Scene::from_id(scene.load(Ordering::Relaxed));
                 let vol = f32::from_bits(volume.load(Ordering::Relaxed));
@@ -602,6 +724,8 @@ impl AudioEngine {
                 dsp.charger_hum = unit_value(f32::from_bits(
                     charger_hum.load(Ordering::Relaxed),
                 ));
+                dsp.space_mode = space_mode.load(Ordering::Relaxed);
+                dsp.biome_id = biome_id.load(Ordering::Relaxed);
                 // Non-blocking: use an empty queue if the main thread holds the lock.
                 let mut q = events.try_lock().ok();
                 let mut owned = match q.as_mut() {
@@ -628,6 +752,8 @@ impl AudioEngine {
                     muted.clone(),
                     work_proximity.clone(),
                     charger_hum.clone(),
+                    space_mode.clone(),
+                    biome_id.clone(),
                     events.clone(),
                 )
             };
@@ -672,6 +798,14 @@ impl AudioEngine {
     pub fn set_charger_hum(&self, h: f32) {
         self.charger_hum
             .store(unit_value(h).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn set_space_mode(&self, in_space: bool) {
+        self.space_mode.store(in_space, Ordering::Relaxed);
+    }
+
+    pub fn set_biome(&self, theme_id: u32) {
+        self.biome_id.store(theme_id, Ordering::Relaxed);
     }
 
     pub fn trigger(&self, s: Sfx) {
@@ -887,5 +1021,29 @@ mod tests {
         assert!(e.volume.load(Ordering::Relaxed) == 0.5f32.to_bits());
         assert_eq!(e.work_proximity.load(Ordering::Relaxed), 0.25f32.to_bits());
         assert_eq!(e.charger_hum.load(Ordering::Relaxed), 0.5f32.to_bits());
+    }
+
+    #[test]
+    fn new_sfx_and_space_biome_modes_are_finite_and_bounded() {
+        let mut dsp = DspState::new(44_100.0);
+        let mut q = VecDeque::new();
+        for sfx in [Sfx::GodPowerCast, Sfx::DropPodLand, Sfx::GeneSplice] {
+            q.push_back(sfx);
+            let mut peak = 0.0f32;
+            for _ in 0..4_410 {
+                let (l, r) = dsp.render_frame(Scene::SurfaceDay, 1.0, false, &mut q);
+                assert!(l.is_finite() && r.is_finite() && l.abs() <= 1.0 && r.abs() <= 1.0);
+                peak = peak.max(l.abs().max(r.abs()));
+            }
+            assert!(peak > 0.005, "{sfx:?} produced near-silent audio ({peak})");
+        }
+        for biome in 0..5u32 {
+            dsp.biome_id = biome;
+            dsp.space_mode = biome == 4;
+            for _ in 0..2_048 {
+                let (l, r) = dsp.render_frame(Scene::SurfaceDay, 1.0, false, &mut q);
+                assert!(l.is_finite() && r.is_finite() && l.abs() <= 1.0 && r.abs() <= 1.0);
+            }
+        }
     }
 }
