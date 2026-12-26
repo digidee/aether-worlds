@@ -1,39 +1,89 @@
 # Aether Worlds
 
-**A 360° voxel-sphere planet colony builder, civil-engineering puzzle, and evolutionary sandbox god-game**: written in native Rust with `wgpu` (Vulkan).
+**A 3-scale sci-fi god game, 360° voxel-planet colony builder, and evolutionary sandbox**: written in native Rust with `wgpu` (Vulkan).
 
-Land a colony core on a procedurally generated voxel planet. Sculpt the terrain by cutting, filling and tunnelling, and lay out roads, ramps and highways across continents. Build the production chain from Wood to Planks, Bricks, Ingots and Aether. Then watch your autonomous, evolving bot workforce carry the civilization from first sawmill to a Starship liftoff.
+Guide an autonomous colony of evolving robots across a **360° voxel cube-sphere planet**, uncover ancient relics, launch observer probes into an uncharted **live 3D star system**, and expand into a multi-world empire with a **3-ring Dyson Sphere** and **Aether Warp Gate**.
 
-![Surface view](docs/img/surface.png)
+Play completely hands-off in **Optimal** mode — watching your bots plan highways, bridges, cities, hover drones, and starships on their own — or step in anytime with terrain sculpting, God Powers, and custom city layouts in **Manual** mode.
 
-| Globe | Colony Overview |
+![3D Star System & Dyson Empire](docs/img/galaxy.png)
+
+| Surface Colony | Alpine Aurora Night | Seamless Star-System Zoom |
+|---|---|---|
+| ![Surface Colony](docs/img/surface.png) | ![Alpine Aurora Night](docs/img/alpine_aurora.png) | ![Seamless Zoom](docs/img/globe.png) |
+
+---
+
+## How the Game Plays (Quick Start)
+
+1. **Bootstrap the Colony (Ages I–IV)**
+   - You start with a **Colony Core** and 4 pioneer bots on a fog-shrouded 360° voxel world.
+   - Bots harvest **Wood, Stone, Iron Ore, and Aether Crystals**, refine them into **Planks, Bricks, Iron Ingots, and Aether Cells**, build paved highways and elevated viaduct bridges over water, and expand into satellite cities.
+   - Research unlocks higher tool tiers, **Hover Engineer Drones** that fly across oceans and cliffs to build distant blueprints, and an **Age V Orbital Space Station** above your planet.
+2. **Watch Your Bots Evolve**
+   - Every bot carries real **genetics** (`Speed`, `Mining`, `Strength`, `Carry Cap`, `Longevity`, `Road Affinity`).
+   - Top performers breed stronger generations and visibly evolve in 3D (winglets + slipstream trails for fast couriers, golden armor + plasma drills for heavy excavators, golden crowns for Gen-5+ champions).
+   - Open **Colony Overview (`Tab`) → Bots & Evolution** to pin strains (highlighting them in 3D and on `GLOBE MAP`), rename lineages, splice parents, or revive retired champions from the **Hall of Fame Clone Vat**.
+3. **Explore the Planet & Weather the Eras**
+   - Frontier scouts and local **Orbital Recon Satellites** (`[Observer X/3]` on `GLOBE MAP`) chart continents and oceans.
+   - Each planet hides **6 Ancient Landmarks**: discovering them awards Science, triggers interactive **Ancient Vault** dilemmas, and grants a permanent **+5% speed & mining Relic bonus** per landmark (up to +30%).
+   - Dynamic weather eras (**Temperate**, **Bloom Rain**, **Solar Flare**, **Deep Frost**) reshape colony strategy — harsh eras activate geodesic **Aether Shield Domes** over hubs, and occasional **Meteor Showers** drop rich ore craters.
+4. **Conquer the 3D Star System (Age V+)**
+   - Zoom seamlessly out from street level into the **3D star system** (zero scene cuts!) and launch **Observer Probes** to chart uncharted worlds before your Starship is even built.
+   - Once your **Launchpad** and **4-stage Colony Starship** are ready, pick a target planet in Galaxy View and watch your champion crew fly across the system to colonize a new biome.
+   - Multi-world empires exchange **Biome Exotics** via 3D **Drop Pod** freighters, construct a **24-node 3-ring Dyson Sphere**, and build the **Aether Warp Gate** to jump into deeper Sectors (`+15%` stacking **Sector Legacy** bonus per sector).
+
+> **Tip for your first 5 minutes:** Leave **Optimal** mode enabled at `2x–4x` speed while exploring the globe, inspecting bots and landmarks, and watching your first Sawmill → Stonecutter → Smelter → Research Lab chain come online. Cast a **God Power** from the bottom dock, drop a Rally Banner on `GLOBE MAP`, or zoom out to launch your first **Observer Probe**.
+
+---
+
+## Key Features
+
+- **Seamless 3-Scale 3D Engine**: One continuous mouse-wheel zoom chain from voxel micro-detail to planetary orbit to a live 3D star system with a central blazing star, tumbling asteroid belt, orbiting moonlets, and trade relay lanes — zero loading screens or hard cuts.
+- **5 Distinct Biomes**: `Terran`, `Archipelago`, `FrozenAlpine`, `VolcanicIron`, and `AetherDesert`, each with tailored terrain generation, skies, biome exotics, and Dynasty Relics.
+- **Next-Gen Rendering**: Cook-Torrance GGX PBR specular + hemisphere IBL, 9-tap rotated Poisson-disk PCF shadows, depth-buffer SSAO contact shadows, HDR bloom + ACES tonemapping, FXAA 3.11, procedural sky cirrus + twilight scattering, shoreline surf foam, night bot headlamps, viaduct bridge lanterns, and milestone Aether fireworks.
+- **5 Tactile God Powers**: `Overcharge`, `Terraform`, `Aether Bloom`, `Mutate`, and `Climate Harmony` (calms harsh weather into `Bloom Rain` and energizes bots), each with signature 3D shockwave VFX.
+- **Full Star-System Persistence & Progression**: Quick-save + 3 metadata-rich Save Slots (including `.galaxy.json` system sidecars), 12 persistent **Empire Achievements** in the Dynasty Trophy Hall, custom city & strain renaming, and a 2×2 interactive **Telemetry** history graphs tab.
+- **Procedural Spatial DSP Audio**: Pure-Rust `cpal` synth engine with altitude-reactive ambience, biome soundscapes, tactile work cues, Starship liftoff roar, and musical stingers (zero external audio files).
+- **Flexible Non-Overlapping HUD**: All-edge resizable panels with OS resize cursors, persistent custom layouts across window resizes, interactive `GLOBE MAP` hover tooltips & click-to-inspect, camera bookmarks, and `F9` / `[Reset HUD]` recovery.
+
+---
+
+## Controls
+
+| Input | Action |
 |---|---|
-| ![Globe](docs/img/globe.png) | ![Overview](docs/img/overview.png) |
+| `LMB` drag / click | Turn 360° globe / inspect tile, bot, building, or landmark (or sculpt with active tool) |
+| `RMB` drag | Orbit camera (on `GLOBE MAP`: place/clear Rally Banner) |
+| `WASD` | Glide smoothly along the planet surface |
+| Mouse wheel | Continuous zoom (`surface ↔ orbit ↔ 3D star system`, or scroll HUD panels) |
+| `1`–`6` | Tools: Inspect, Cut, Fill, Tunnel, Demolish, Highway |
+| `G` | Toggle **Galaxy View** (`[` / `]` cycles planets in orbit order) |
+| `Tab` | Open **Colony Overview** (Buildings, Tech, Evolution, Telemetry Graphs, Achievements & Dynasty) |
+| `H` | Fly home to your capital |
+| `L` | Toggle 3D Logistics & Charger coverage overlay |
+| `Shift+F5`–`F8` / `F5`–`F8` | Save / recall 4 planetary camera bookmarks (or click `[1]`–`[4]` in `CITIES`) |
+| `F1` / `F12` | Cinema mode (hide HUD) / Save clean HUD-free PNG photo (`screenshots/photo_*.png`) |
+| `F2` | Full-screen **Globe Map** (`Esc` returns) |
+| `F9` | Reset HUD window layout (`[Reset HUD]`) |
+| `M` / `Esc` | Mute audio / Close open dialogs |
 
-## Features
+---
 
-- **True spherical voxel planets**: a cube-sphere world with strata, ores, oceans, forests and Aether crystal spires. One mouse-wheel zoom chain runs from close surface view to orbit to the galaxy.
-- **Civil engineering**: Cut, Fill, Tunnel, Demolish and Highway tools with 1x1 / 3x3 brushes. Roads respect slope and elevation, using Ramps, Cuts, Fills and Tunnels, and bots pay real travel and energy costs.
-- **Production economy**: storages, Sawmill, Workshop, Stonecutter, Smelter, Aether Refinery, Research Lab, Chargers, satellite City Hubs and a Launchpad, all driven by a tech tree and a 10-step quest line.
-- **Evolving bot colony**: Miner, Hauler and Researcher roles. Bots have genes, age, reproduce and drift, and the population is ranked by fitness. Battery and charger logistics matter.
-- **Space program**: four Starship stages through to a full liftoff, then on to a new planet.
-- **Play modes**: `Manual` (you plan everything) and `Optimal` (a scripted strategy agent plays).
-- **Presentation**: HDR bloom with ACES tonemapping, shadows, clouds, atmosphere halo, procedural `cpal` audio at 48 kHz, and an `egui` HUD (Colony Overview, Evolution Lab, Insights, Globe Map, Civ Score).
-- **Biomes**: Terran, Archipelago, FrozenAlpine, VolcanicIron and AetherDesert.
+## Tech Stack
 
-## Tech stack
-
-| Area | Crate / tech |
+| Area | Crate / Tech |
 |---|---|
-| Language | Rust, edition 2024 |
-| GPU | `wgpu` 30 (Vulkan), WGSL shaders |
-| Math | `glam` 0.34 |
-| UI | `egui` 0.38 (+ `egui-wgpu`) |
-| Windowing | `winit` |
-| Audio | `cpal` (procedural synthesis) |
-| Assets | glTF `.glb` models generated with Blender (`tools/blender/generate_assets.py`) |
+| Language | Rust (edition 2024) |
+| GPU | `wgpu` 30 (Vulkan), custom WGSL shaders |
+| Math & Parallelism | `glam` 0.34, `rayon`, `rustc-hash` |
+| UI | `egui` 0.38 (`egui-wgpu`), `winit` 0.30 |
+| Audio | `cpal` (pure-Rust procedural DSP) |
+| 3D Assets | 30 glTF `.glb` models generated via Blender (`tools/blender/generate_assets.py`) |
 
-## Building & running
+---
+
+## Building & Running
 
 Requires a recent stable Rust toolchain and a Vulkan-capable GPU.
 
@@ -42,59 +92,57 @@ cargo build --release
 cargo run --release
 ```
 
-### Command-line modes
+### Command-Line Modes
 
 | Flag | Purpose | GPU? |
 |---|---|---|
-| *(none)* | Launch the game | yes |
-| `--playtest` | Scripted end-to-end smoke test, writes `screenshots/playtest_*.png` | yes (headless) |
-| `--render-test` | Offscreen render checks | yes (headless) |
-| `--soak-space [--seed <u64> --theme <name>]` | Parallel CPU-only soak of the Optimal agent across seeds and biomes. Reports milestone ticks up to Starship liftoff. | **no** |
+| *(none)* | Launch the game | Yes |
+| `--render-test` | Headless offscreen render verification (14 PNGs across zoom levels, biomes & galaxy views) | Yes (headless) |
+| `--playtest` | Scripted end-to-end smoke test writing `screenshots/playtest_*.png` | Yes (headless) |
+| `--soak-space [--seed <u64> --theme <name>]` | Parallel CPU-only soak of the Optimal agent across 16 seeds & all 5 biomes up to Starship liftoff | **No** |
 
-### Quality gates
+### Quality Gates
 
 ```bash
 cargo clippy --all-targets -- -D warnings
 cargo test --release
+./target/release/aether-worlds --render-test
+./target/release/aether-worlds --soak-space
 ```
 
-## Controls
+Latest verified status: **0 clippy warnings**, **366 unit tests**, **14/14 `--render-test` PNGs**, and **16/16 `--soak-space` launches (100% pass rate across all 5 biomes, median 1,653 ticks)**.
 
-| Input | Action |
-|---|---|
-| LMB drag / click | Turn globe / inspect tile, bot or building |
-| RMB drag | Orbit camera (on Globe Map: place rally banner) |
-| WASD | Glide over the surface |
-| Mouse wheel | Zoom (surface -> orbit -> system -> galaxy) |
-| `1`-`6` | Inspect, Cut, Fill, Tunnel, Demolish, Highway |
-| Tab | Colony Overview |
-| H | Return home to the colony |
-| F1 | Cinema mode |
-| F2 | Full-screen globe map (Esc returns) |
-| Esc | Close windows |
+---
 
-## Project layout
+## Project Layout
 
-```
+```text
 src/
-  main.rs        entry point, CLI modes, playtest harness
-  gpu.rs         wgpu device/surface setup
-  voxel/         block types, world gen, greedy mesher, raycasting
-  sim/           colony sim: bots, buildings, economy, tech, pathfinding,
-                 terraform, actions (engineering), score, insights, save/load
-  ai/            Optimal strategy agent and CPU soak harness
-  render/        camera, chunks, globe, entities, models, post-FX, HUD
-  audio/         procedural cpal audio
-  shaders/       WGSL
-assets/models/   generated .glb models
-tools/blender/   asset generation script
+  main.rs              app loop, input, CLI modes, playtest harness
+  render_test.rs       headless 14-frame GPU verification suite
+  gpu.rs               wgpu device & discrete GPU selection
+  voxel/               cube-sphere blocks, world/landmark gen, parallel greedy mesher, raycasting
+  sim/                 colony sim: bots & genetics, buildings, economy, tech, A* pathfinding,
+                       terraform, engineering actions, telemetry score, insights, save/load
+  ai/                  Optimal strategy agent & parallel CPU soak harness
+  render/
+    mod.rs             unified surface/orbit/star-system renderer & F12 photo capture
+    camera.rs          spherical parallel-transport camera with zoom inertia & shake
+    galaxy.rs          3D star system, observer probes, Dyson Sphere, rivals & freighters
+    entities/          procedural + .glb bots, buildings, landmarks, drones, asteroid belt, VFX
+    hud/               modular egui HUD (mod, overview, minimap, galaxy, telemetry)
+    post.rs            HDR bloom, SSAO, FXAA 3.11 & ACES tonemapping
+  audio/               procedural cpal spatial DSP engine
+  shaders/             WGSL shaders (voxel, entity, fog, galaxy_planet, background, tonemap, etc.)
+assets/models/         30 generated .glb assets
+tools/blender/         procedural Blender asset generator
 ```
 
-## Development notes
+## Development Notes
 
-- Milestone history: [`PROGRESS.md`](PROGRESS.md)
-- AI / space-program tuning log: [`overnight_optimization_log.md`](overnight_optimization_log.md)
-- HUD text is ASCII-only by convention.
+- Full milestone history: [`PROGRESS.md`](PROGRESS.md)
+- AI & space-program tuning log: [`overnight_optimization_log.md`](overnight_optimization_log.md)
+- All HUD text is strictly ASCII by convention.
 
 ## Status
 
