@@ -702,7 +702,7 @@ impl Renderer {
                 .draw_blur(&mut rp, self.post.bloom_b_view(), [0.0, texel[1]]);
             drop(rp);
             let mut rp = post_pass(&mut encoder, color_view, "galaxy-aces").forget_lifetime();
-            self.post.draw_composite(&mut rp);
+            self.post.draw_composite(&mut rp, &depth_view, 0.0);
         }
 
         let mut extra = Vec::new();
@@ -1471,7 +1471,7 @@ impl Renderer {
             {
                 let mut rp =
                     post_pass(&mut encoder, color_view, "aces-composite").forget_lifetime();
-                self.post.draw_composite(&mut rp);
+                self.post.draw_composite(&mut rp, &depth_view, 0.85);
             }
         }
 

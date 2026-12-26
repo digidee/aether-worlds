@@ -14,6 +14,7 @@ use glam::Mat4;
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct PostUniforms {
     pub params: [f32; 4],
+    pub ssao: [f32; 4], // x = strength, y = near plane, z = far plane
 }
 
 /// Sky uniform mirror (matches background.wgsl `SkyUniforms`).
@@ -96,7 +97,7 @@ pub struct PostFx {
     composite_pipeline: wgpu::RenderPipeline,
     /// uniform@0 + tex@1 + smp@2 (bright pass, one blur direction).
     bloom_src_bgl: wgpu::BindGroupLayout,
-    /// uniform@0 + (hdr tex@1 + smp@2) + (bloom tex@3 + smp@4) (composite).
+    /// uniform@0 + (hdr tex@1 + smp@2) + (bloom tex@3 + smp@4) + depth@5
     composite_bgl: wgpu::BindGroupLayout,
     hdr: Option<Target>,
     bloom_a: Option<Target>,
@@ -158,6 +159,16 @@ impl PostFx {
             ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
             count: None,
         };
+        let depth_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
 
         let sky_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sky-bgl"),
@@ -171,6 +182,7 @@ impl PostFx {
                 smp_entry(2),
                 tex_entry(3),
                 smp_entry(4),
+                depth_entry(5),
             ],
         });
         let bloom_src_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -344,11 +356,11 @@ impl PostFx {
         rp.draw(0..3, 0..1);
     }
 
-    fn write_params(&self, params: [f32; 4]) {
+    fn write_params(&self, params: [f32; 4], ssao: [f32; 4]) {
         self.queue.write_buffer(
             &self.uniform_buf,
             0,
-            cast_slice(&[PostUniforms { params }]),
+            cast_slice(&[PostUniforms { params, ssao }]),
         );
     }
 
@@ -377,7 +389,7 @@ impl PostFx {
     pub fn draw_bright(&self, rp: &mut wgpu::RenderPass<'static>) {
         let hdr = self.hdr.as_ref().expect("hdr").view.clone();
         let bg = self.src_bind_group(&self.bloom_src_bgl, &hdr);
-        self.write_params([0.0, 0.0, BLOOM_THRESHOLD, BLOOM_KNEE]);
+        self.write_params([0.0, 0.0, BLOOM_THRESHOLD, BLOOM_KNEE], [0.0; 4]);
         rp.set_pipeline(&self.bright_pipeline);
         rp.set_bind_group(0, &bg, &[]);
         rp.draw(0..3, 0..1);
@@ -386,14 +398,19 @@ impl PostFx {
     /// One separable blur direction: `src` -> current target.
     pub fn draw_blur(&self, rp: &mut wgpu::RenderPass<'static>, src: &wgpu::TextureView, dir: [f32; 2]) {
         let bg = self.src_bind_group(&self.bloom_src_bgl, src);
-        self.write_params([dir[0], dir[1], 0.0, 0.0]);
+        self.write_params([dir[0], dir[1], 0.0, 0.0], [0.0; 4]);
         rp.set_pipeline(&self.blur_pipeline);
         rp.set_bind_group(0, &bg, &[]);
         rp.draw(0..3, 0..1);
     }
 
-    /// Final composite: HDR + bloom_a -> ACES -> current target (surface).
-    pub fn draw_composite(&self, rp: &mut wgpu::RenderPass<'static>) {
+    /// Final composite: depth-aware HDR + bloom_a -> ACES -> surface.
+    pub fn draw_composite(
+        &self,
+        rp: &mut wgpu::RenderPass<'static>,
+        depth_view: &wgpu::TextureView,
+        ssao_strength: f32,
+    ) {
         let hdr = self.hdr.as_ref().expect("hdr").view.clone();
         let bloom = self.bloom_a.as_ref().expect("bloom_a").view.clone();
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -420,14 +437,21 @@ impl PostFx {
                     binding: 4,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(depth_view),
+                },
             ],
         });
-        self.write_params([
-            1.0 / self.size[0].max(1) as f32,
-            1.0 / self.size[1].max(1) as f32,
-            BLOOM_INTENSITY,
-            EXPOSURE,
-        ]);
+        self.write_params(
+            [
+                1.0 / self.size[0].max(1) as f32,
+                1.0 / self.size[1].max(1) as f32,
+                BLOOM_INTENSITY,
+                EXPOSURE,
+            ],
+            [ssao_strength, 0.5, 18000.0, 0.0],
+        );
         rp.set_pipeline(&self.composite_pipeline);
         rp.set_bind_group(0, &bg, &[]);
         rp.draw(0..3, 0..1);

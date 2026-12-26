@@ -197,6 +197,19 @@ fn apply_mist(col: vec3<f32>, wpos: vec3<f32>, vis: f32, local_night: f32, twili
     return mix(col, mist, fog * (0.88 + 0.12 * swirl));
 }
 
+fn ggx_specular(n: vec3<f32>, view_dir: vec3<f32>, sun: vec3<f32>, roughness: f32, f0: f32) -> vec3<f32> {
+    let half_dir = normalize(sun + view_dir);
+    let ndh = max(dot(n, half_dir), 0.0);
+    let ndv = max(dot(n, view_dir), 0.001);
+    let ndl = max(dot(n, sun), 0.0);
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    let distribution = a2 / max(3.14159265359 * denom * denom, 0.00001);
+    let fresnel = f0 + (1.0 - f0) * pow(1.0 - max(dot(view_dir, half_dir), 0.0), 5.0);
+    return vec3<f32>(distribution * fresnel * ndl / (4.0 * ndv));
+}
+
 @fragment
 fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     let n = normalize(i.nrm);
@@ -242,6 +255,14 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     sun_col = sun_col + vec3<f32>(1.0, 0.48, 0.22) * twilight * 0.12;
     var col = i.color * (amb + sun_col * ndl * sun_i);
 
+    // Neutral bright metals read as rough steel; saturated or dark paint stays matte.
+    let luma = dot(i.color, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let saturation = max(i.color.r, max(i.color.g, i.color.b)) - min(i.color.r, min(i.color.g, i.color.b));
+    let metallic = smoothstep(0.45, 0.75, luma) * (1.0 - smoothstep(0.08, 0.24, saturation));
+    let roughness = mix(0.60, 0.30, metallic);
+    let f0 = mix(0.04, 0.22, metallic);
+    col = col + sun_col * ggx_specular(n, view_dir, sun, roughness, f0) * sun_i;
+
     // Ground every asset at its base, then let the same drifting cloud
     // field pass over buildings, bots, trees, and terrain.
     let terrain_r = sample_terrain_r(up);
@@ -259,6 +280,13 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     let rim_color = mix(vec3<f32>(0.16, 0.28, 0.52), rim_sun, rim_mod);
     let rim_strength = 0.16 + 0.06 * rim_mod;
     col = col + rim_color * fresnel * rim_strength;
+    let up_dot = dot(n, up);
+    let sky_ground = mix(
+        vec3<f32>(0.10, 0.075, 0.055),
+        vec3<f32>(0.42, 0.58, 0.82) * g.era_tint.rgb,
+        0.5 + 0.5 * up_dot
+    );
+    col = col + sky_ground * fresnel * 0.20 * (1.0 - local_night * 0.65);
 
     // M13: additive emissive glow, boosted at night.
     col = col + i.emissive * mix(0.7, 2.0, local_night);

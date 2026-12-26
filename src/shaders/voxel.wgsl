@@ -288,6 +288,19 @@ fn apply_mist(col: vec3<f32>, wpos: vec3<f32>, vis: f32, local_night: f32, twili
     return mix(col, mist, fog * (0.88 + 0.12 * swirl));
 }
 
+fn ggx_specular(n: vec3<f32>, view_dir: vec3<f32>, sun: vec3<f32>, roughness: f32, f0: f32) -> vec3<f32> {
+    let half_dir = normalize(sun + view_dir);
+    let ndh = max(dot(n, half_dir), 0.0);
+    let ndv = max(dot(n, view_dir), 0.001);
+    let ndl = max(dot(n, sun), 0.0);
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    let distribution = a2 / max(3.14159265359 * denom * denom, 0.00001);
+    let fresnel = f0 + (1.0 - f0) * pow(1.0 - max(dot(view_dir, half_dir), 0.0), 5.0);
+    return vec3<f32>(distribution * fresnel * ndl / (4.0 * ndv));
+}
+
 @fragment
 fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     let n = normalize(i.nrm);
@@ -364,25 +377,11 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
         col = col * shadow;
         col = col * cloud_shadow_factor(i.wpos, t, sun_elev);
 
-        // A restrained Blinn-Phong glint on upward-facing bright, icy and
-        // mineral surfaces. Dark grass/dirt stays matte; the small highlight
-        // ceiling keeps the existing ACES + bloom exposure in check.
+        // GGX sun highlight plus a restrained hemisphere sky-fill rim.
         let view_dir = normalize(g.cam_pos.xyz - i.wpos);
-        let half_dir = normalize(sun + view_dir);
-        let luma = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let bright_surface = smoothstep(0.48, 0.88, luma);
-        let ice_surface = smoothstep(0.60, 0.90, albedo.b) * smoothstep(0.45, 0.80, albedo.r);
-        let mineral_surface = max(
-            smoothstep(0.03, 0.40, i.emissive),
-            smoothstep(0.42, 0.72, albedo.r - albedo.b)
-        );
-        let gloss = clamp(bright_surface * 0.75 + ice_surface * 0.35 + mineral_surface * 0.65, 0.0, 1.0);
-        let top_face = smoothstep(0.55, 0.80, dot(n, up));
-        // Micro-noise varies the specular roughness without changing geometry.
-        let spec_power = mix(18.0, 48.0, gloss) * (0.90 + micro_noise * 0.20);
-        let spec = pow(max(dot(n, half_dir), 0.0), spec_power);
-        let spec_strength = top_face * gloss * (0.025 + gloss * 0.045) * (1.0 - local_night);
-        col = col + sun_col * spec * spec_strength;
+        col = col + sun_col * ggx_specular(n, view_dir, sun, 0.78, 0.04) * sun_i * 0.26;
+        let spec_fresnel = pow(1.0 - max(dot(n, view_dir), 0.0), 5.0);
+        col = col + hemi * spec_fresnel * 0.08 * (1.0 - local_night);
     }
 
     // Dynamic point lights (ColonyCore / CityHub / Smelters / AetherRefinery).

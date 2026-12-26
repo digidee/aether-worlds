@@ -4,6 +4,7 @@
 
 struct PostUniforms {
     params: vec4<f32>, // xy = texel size, z = bloom intensity, w = exposure
+    ssao: vec4<f32>,   // x = strength, y = near plane, z = far plane
 };
 
 @group(0) @binding(0) var<uniform> pu : PostUniforms;
@@ -11,6 +12,7 @@ struct PostUniforms {
 @group(0) @binding(2) var hdr_smp : sampler;
 @group(0) @binding(3) var bloom_tex : texture_2d<f32>;
 @group(0) @binding(4) var bloom_smp : sampler;
+@group(0) @binding(5) var depth_tex : texture_depth_2d;
 
 struct VSOut {
     @builtin(position) clip : vec4<f32>,
@@ -86,9 +88,48 @@ fn fxaa(uv : vec2<f32>) -> vec3<f32> {
     return select(b, a, lb < lmin || lb > lmax);
 }
 
+fn lin_z(d: f32, near: f32, far: f32) -> f32 {
+    return (near * far) / (far - d * (far - near));
+}
+
+fn compute_ssao(uv: vec2<f32>, pixel_coord: vec2<i32>) -> f32 {
+    if pu.ssao.x <= 0.001 {
+        return 1.0;
+    }
+    let d0 = textureLoad(depth_tex, pixel_coord, 0);
+    if d0 >= 0.9995 {
+        return 1.0;
+    }
+    let z0 = lin_z(d0, pu.ssao.y, pu.ssao.z);
+    let dist_fade = 1.0 - smoothstep(110.0, 240.0, z0);
+    let angle = fract(sin(dot(uv, vec2<f32>(12.9898, 78.233))) * 43758.5453) * 6.28318530718;
+    let rotation = mat2x2<f32>(cos(angle), -sin(angle), sin(angle), cos(angle));
+    let offsets = array<vec2<f32>, 8>(
+        vec2<f32>(1.0, 0.0) * 3.0,
+        vec2<f32>(-1.0, 0.0) * 5.5,
+        vec2<f32>(0.0, 1.0) * 8.5,
+        vec2<f32>(0.0, -1.0) * 4.0,
+        vec2<f32>(0.7071, 0.7071) * 6.0,
+        vec2<f32>(-0.7071, 0.7071) * 7.5,
+        vec2<f32>(0.7071, -0.7071) * 8.0,
+        vec2<f32>(-0.7071, -0.7071) * 3.5
+    );
+    let dims = vec2<i32>(textureDimensions(depth_tex));
+    var occ = 0.0;
+    for (var k = 0; k < 8; k = k + 1) {
+        let sample_coord = clamp(pixel_coord + vec2<i32>(rotation * offsets[k]), vec2<i32>(0), dims - vec2<i32>(1));
+        let zs = lin_z(textureLoad(depth_tex, sample_coord, 0), pu.ssao.y, pu.ssao.z);
+        let delta = z0 - zs;
+        if delta > 0.06 && delta < 2.8 {
+            occ = occ + 1.0;
+        }
+    }
+    return 1.0 - clamp((occ / 8.0) * pu.ssao.x * dist_fade, 0.0, 0.36);
+}
+
 @fragment
 fn fs_composite(i : VSOut) -> @location(0) vec4<f32> {
-    let hdr = fxaa(i.uv);
+    let hdr = fxaa(i.uv) * compute_ssao(i.uv, vec2<i32>(i.clip.xy));
     let bloom = textureSample(bloom_tex, bloom_smp, i.uv).rgb;
     var c = (hdr + bloom * pu.params.z) * pu.params.w;
     c = aces(c);
