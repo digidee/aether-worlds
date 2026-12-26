@@ -939,3 +939,46 @@ GPU/runtime modes were not run while the local LLM service was active.
   - Added sleek cyan winglets & moving slipstream trails for fast couriers (`speed >= 1.20`), golden armor & plasma-drill tips for heavy excavators (`mining_power >= 1.20`), golden crowns for Gen-5+ champions, Town streetlamp pylons (`6+` local buildings), and glowing Metropolis spires with counter-rotating halos (`12+` local buildings).
 - **M44 (Imp #5) — Surface Micro-Detail, Shoreline Surf Foam & Night Urban Glow** (`src/shaders/voxel.wgsl`):
   - Added radial cliff strata banding, organic flat-top micro-dapple, animated lapping coastal surf-foam ribbons, and subtle warm golden/cyan night-hemisphere urban shimmer.
+
+
+## Milestones 45–59 — Endgame Expansion, HUD Overhaul, Game Feel, Living Atmosphere & Visual Polish — DONE
+
+- **Anti-Stall Hardening & HUD Layout Overhaul** (`5e559df`, `d4fa2a5`, `be4444a`, `963cebb`):
+  - Added overseas Drop-Pod Pioneer Deployment in `migration_tick`, deep-crust AetherCore fissure fallback, periodic dead-blueprint pruning, and Recon surplus guards -> **16/16 `--soak-space` (100% pass rate)**.
+  - Rebuilt HUD window docking & ergonomics: `BOT ROSTER` anchored on the left beneath `CITIES`, `GLOBE MAP` auto-resizing to full custom window width/height, `12px` all-edge resize handles with cyan hover glow + OS cursor icons, custom window rect persistence across OS resizes, strict non-overlap on drags, pre-launch `PLANET MASTERY` modal, and direct click-to-target/click-to-launch in Galaxy View.
+- **M45 — Star-System Persistence, 3D Aether Warp Gate & Interstellar Sector Jump** (`acaf0b2`):
+  - Added `.galaxy.json` sidecar persistence across quick-save & Slots 1–3, a 16-segment violet-cyan 3D Aether Warp Gate megastructure, and Sector Jump (`Sector #1 -> #2 -> #3...`, `+15%` Sector Legacy bonus per sector).
+- **M46 — Hovering Aether Engineer Drones & Hazard Shield Domes** (`2c3ae11`):
+  - Added up to 4 hovering Aether Engineer Drones (`4 IronIngot + 2 AetherCell`) that glide over water/cliffs to construct distant blueprints, plus glowing geodesic Aether Shield Domes over hubs/chargers during `SolarFlare` & `DeepFrost`.
+- **M47 — Evolution Lab 2.0 Custom Strain Renaming, Pinning & Dynasty Lineage Timeline** (`8d7f4e3`):
+  - Added persistent ASCII custom strain names (`custom_strain_names`), Evolution Lab `[Pin]`/`[Rename]` tools, pulsing magenta highlights on `GLOBE MAP`, and a Dynasty Lineage Timeline.
+- **M48 — Game Feel, Camera Juice, F12 Photo Mode & Altitude-Reactive Soundscape** (`e15c84f`):
+  - Added smooth logarithmic mouse-wheel zoom inertia (`zoom_impulse`), HUD scroll-wheel forwarding for `egui`, damped camera shake on Starship liftoff / meteor impacts / God Powers, clean HUD-free `F12` PNG photo capture (`capture_clean_png` with 256-byte row alignment), altitude-reactive DSP ambience, and `DysonChime` + `VaultAwaken` stingers.
+- **M49 — Hover Drone Autonomy, 3D Pinned-Strain Halos & Minimap Drone Telemetry** (`7c28d6b`):
+  - Added surplus-guarded Optimal Hover Drone auto-deployment, pulsing 3D magenta-cyan halos + overhead diamonds above pinned-strain bots, and Hover Drone icons + blueprint tethers on `GLOBE MAP`.
+- **M50 — Cinematic Sky Scattering, Star-System Solar Corona & Volcanic Night Haze** (`830269e`):
+  - Added drifting procedural sky cirrus clouds, enhanced Rayleigh twilight scattering, volcanic night horizon glow (`background.wgsl`), animated solar corona prominences/flares, and golden planetary terminator glow (`galaxy_planet.wgsl`).
+- **M51 — Colony Telemetry History Graphs & Prestige Badges** (`e29c095`):
+  - Extended `ScoreHistory` with rolling 240-sample `population`, `explored %`, `technology`, and `industry` histories, added a modular `Telemetry` tab (`src/render/hud/telemetry.rs`) with 2x2 interactive hover-crosshair charts, and added `Sector Legacy` & `Dyson Swarm` prestige badges to `CIV SCORE`.
+- **M52 — Age V Rotating Orbital Space Station Ring & Milestone Aether Fireworks** (`8322a61`):
+  - Added a rotating 3D toroidal Orbital Space Station unlocked with `OrbitalRocketry` and ascending/blooming 3D Aether Fireworks on tech unlocks, landmark discoveries, and Starship Stage 4 completion.
+- **M53 — Deep-Space Asteroid Belt, Interplanetary Trade Relay Buoys, Planetary Moonlets & `spark_rand` Fix** (`b0d701e`):
+  - Added 72 deterministic tumbling asteroids in a planet-cleared orbital belt, sequentially pulsing cyan-gold trade relay buoys between colonized worlds, and orbiting moonlets on surveyed worlds.
+  - Fixed a longstanding `u64 -> u32` cast bug in `spark_rand` that restored era weather particles (snow/rain/petals/embers), blueprint welding sparks, mining sparks, and exact asteroid belt bounds.
+- **M54 — Climate Harmony God Power & `F9` / `[Reset HUD]` Layout Recovery** (`493fa31`):
+  - Added 5th God Power `ClimateHarmony` (calms hazards into `BloomRain`, restores bot energy, emits emerald-aqua sky wave VFX) and `F9` / `[Reset HUD]` one-click recovery for non-overlapping default HUD docking.
+- **M55 — Code-Health Modularity Refactor** (`2004310`):
+  - Extracted 1,465 lines of Colony Overview tabs cleanly into `src/render/hud/overview.rs`.
+- **M56 — Ancient Landmark Lore Cards & Interactive Minimap Hover Tooltips** (`f8533b4`):
+  - Added `LandmarkKind::display_name` & atmospheric lore cards + Relic bonus readouts in Tile Inspector (strictly discovered-only) and prioritized hover tooltips + click-to-inspect for landmarks, cities, hover drones, and bots on `GLOBE MAP`.
+- **M57 — Persistent Empire Achievements & Dynasty Trophy Hall** (`31a2d4b`):
+  - Added 12 persistent achievements (`achievements_mask`) with celebratory unlock toasts/fireworks and a 2-column Trophy Hall inside `Colony Overview -> Dynasty`.
+- **M58 — Illuminated Viaduct Bridge Lanterns, Awake Bot Headlamps & Landmark Directory** (`38dd9c7`):
+  - Added glowing cyan viaduct bridge bollards, warm-white roving headlamps on awake bots for night-side colonies, and a discovered-only `ANCIENT LANDMARKS (X/6)` directory with `[Fly To]` in `Cities & World`.
+- **M59 — Planetary Camera Bookmarks & Building Quick-Focus Tour** (`6e56aa3`):
+  - Added 4 planetary camera bookmarks (`F5..F8` / `Shift+F5..F8` + clickable `[1]..[4]` pills in `CITIES`) and cycling `[Focus]` buttons for built discovered structures in `Colony Overview -> Buildings`.
+- **M60 Verification Gates**:
+  - `cargo clippy --all-targets -- -D warnings`: **0 warnings**
+  - `cargo test --release`: **359 passed, 0 failed, 1 ignored** (41.3s)
+  - `--render-test`: **14/14 PNGs PASS** (visually verified)
+  - `--soak-space`: **16/16 LAUNCHED (12/12 Terran 100%, 5/5 biomes, median 1,653.0 ticks)**
