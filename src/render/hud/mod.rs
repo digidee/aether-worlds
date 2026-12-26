@@ -5577,4 +5577,64 @@ mod tests {
         assert!(rendered.contains("[X] Aether Awakened"));
         assert!(rendered.is_ascii());
     }
+
+    #[test]
+    fn cities_world_lists_only_discovered_ancient_landmarks() {
+        let mut colony = Colony::new(58);
+        let known = TileCoord::new(crate::voxel::Face::PosY, 1, 2);
+        let hidden = TileCoord::new(crate::voxel::Face::NegY, 6, 7);
+        let known_kind = crate::voxel::LandmarkKind::AncientMonolith;
+        let hidden_kind = crate::voxel::LandmarkKind::GeothermalVent;
+        colony.world.landmarks = vec![
+            crate::voxel::BiomeLandmark {
+                tile: known,
+                kind: known_kind,
+            },
+            crate::voxel::BiomeLandmark {
+                tile: hidden,
+                kind: hidden_kind,
+            },
+        ];
+        colony.discovered.fill(0);
+        colony.discovered[known.index()] = 255;
+        let mut st = HudState::default();
+        let render = |colony: &Colony, st: &mut HudState| {
+            let ctx = egui::Context::default();
+            let input = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 700.0),
+                )),
+                ..Default::default()
+            };
+            let mut first = ctx.run_ui(input(), |ui| {
+                overview::overview_cities_world_tab(ui, colony, st);
+            });
+            first.textures_delta.clear();
+            let out = ctx.run_ui(input(), |ui| {
+                overview::overview_cities_world_tab(ui, colony, st);
+            });
+            let mut text = Vec::new();
+            for shape in &out.shapes {
+                collect_inspector_text(&shape.shape, &mut text);
+            }
+            text.join("\n")
+        };
+
+        let discovered = render(&colony, &mut st);
+        assert!(discovered.contains("ANCIENT LANDMARKS (1/6)  Relic Bonus: +5% Speed & Mining"));
+        assert!(discovered.contains(known_kind.display_name()));
+        assert!(discovered.contains("(+Y 1,2)"));
+        assert!(!discovered.contains(hidden_kind.display_name()));
+        assert!(!discovered.contains("(-Y 6,7)"));
+
+        colony.discovered[known.index()] = 0;
+        let concealed = render(&colony, &mut st);
+        assert!(concealed.contains("ANCIENT LANDMARKS (0/6)  Relic Bonus: +0% Speed & Mining"));
+        assert!(concealed.contains("(explore the globe to uncover Ancient Landmarks)"));
+        assert!(!concealed.contains(known_kind.display_name()));
+        assert!(!concealed.contains(hidden_kind.display_name()));
+        assert!(!concealed.contains("(+Y 1,2)"));
+        assert!(!concealed.contains("(-Y 6,7)"));
+    }
 }

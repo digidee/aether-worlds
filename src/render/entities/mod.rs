@@ -330,6 +330,17 @@ fn push_road_or_bridge(
             [0.0, 0.0, 0.0],
             0.0,
         );
+        for sx in [-tw * 0.38, tw * 0.38] {
+            push_box_local(
+                out,
+                frame,
+                [sx, 0.34, 0.0],
+                [0.075, 0.09, 0.075],
+                [0.45, 0.92, 1.0],
+                [0.30, 0.88, 1.0],
+                0.95,
+            );
+        }
 
         // Connected bridge spans (plus shore ramps when meeting dry land) and
         // protective side railings along open water edges.
@@ -3301,6 +3312,18 @@ pub fn build_scene_instances(
         };
         push_model(&mut models, ModelId::for_bot(b.kind), bot_mat, tint, em);
 
+        if !depleted {
+            push_box_local(
+                &mut insts,
+                frame,
+                [0.0, 0.56, 0.25],
+                [0.13, 0.055, 0.05],
+                [1.0, 0.96, 0.84],
+                [1.0, 0.92, 0.65],
+                1.10,
+            );
+        }
+
         // M28 visual speciation: high physical genes add readable anatomy.
         if b.genome.strength >= 1.25 {
             for side in [-1.0, 1.0] {
@@ -5858,5 +5881,72 @@ mod tests {
                 && instance.color.iter().all(|v| v.is_finite())
                 && instance.emissive.iter().all(|v| v.is_finite())
         }));
+    }
+
+    #[test]
+    fn viaduct_lanterns_and_awake_bot_headlamps_respect_fog() {
+        let mut c = Colony::new(58);
+        c.discovered.fill(255);
+        c.buildings.clear();
+        c.bots.clear();
+        c.blueprints.clear();
+        c.energy_arcs.clear();
+        c.tunnels.clear();
+        c.road_decks.clear();
+        c.celebrations.clear();
+        c.set_rally(None);
+
+        let bridge = step_tile(c.core_tile, 3, 0);
+        c.world.set_height(bridge, 4);
+        c.road_decks.insert(bridge, 6);
+        c.buildings.push(Placed {
+            kind: Building::Road,
+            tile: bridge,
+        });
+        let bot_tile = step_tile(c.core_tile, 8, 0);
+        c.bots.push(Bot::spawn(
+            0,
+            BotKind::Miner,
+            bot_tile,
+            0,
+            1,
+            crate::sim::bot::BotGenome::random_starter(58, 0),
+            0,
+        ));
+        c.bots[0].energy = 100.0;
+
+        let lantern_count = |insts: &[EInst]| {
+            insts
+                .iter()
+                .filter(|i| {
+                    i.color[..3] == [0.45, 0.92, 1.0]
+                        && i.emissive == [0.30 * 0.95, 0.88 * 0.95, 1.0 * 0.95, 0.0]
+                })
+                .count()
+        };
+        let headlamp_count = |insts: &[EInst]| {
+            insts
+                .iter()
+                .filter(|i| {
+                    i.color[..3] == [1.0, 0.96, 0.84]
+                        && i.emissive == [1.0 * 1.10, 0.92 * 1.10, 0.65 * 1.10, 0.0]
+                })
+                .count()
+        };
+
+        let (model_insts, _) = build_scene_instances(&c, Vec3::ZERO, true);
+        assert_eq!(lantern_count(&model_insts), 2);
+        assert_eq!(headlamp_count(&model_insts), 1);
+        let procedural_insts = build_scene_instances(&c, Vec3::ZERO, false).0;
+        assert_eq!(lantern_count(&procedural_insts), 2);
+
+        c.bots[0].energy = 0.0;
+        let (depleted_insts, _) = build_scene_instances(&c, Vec3::ZERO, true);
+        assert_eq!(headlamp_count(&depleted_insts), 0);
+
+        c.discovered.fill(0);
+        let (hidden_insts, _) = build_scene_instances(&c, Vec3::ZERO, true);
+        assert_eq!(lantern_count(&hidden_insts), 0);
+        assert_eq!(headlamp_count(&hidden_insts), 0);
     }
 }

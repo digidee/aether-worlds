@@ -1251,6 +1251,52 @@ pub(super) fn overview_cities_world_tab(ui: &mut egui::Ui, colony: &Colony, st: 
         });
     }
     ui.separator();
+    // ---- Section C: discovered Ancient Landmarks directory ----
+    let landmarks: Vec<_> = colony
+        .world
+        .landmarks
+        .iter()
+        .filter(|lm| colony.is_tile_discovered(lm.tile))
+        .collect();
+    ui.label(
+        RichText::new(format!(
+            "ANCIENT LANDMARKS ({}/6)  Relic Bonus: +{}% Speed & Mining",
+            landmarks.len(),
+            landmarks.len() * 5
+        ))
+        .strong()
+        .color(Color32::from_rgb(255, 215, 95)),
+    );
+    if landmarks.is_empty() {
+        ui.label(
+            RichText::new("(explore the globe to uncover Ancient Landmarks)")
+                .color(OV_GRAY)
+                .size(10.0),
+        );
+    }
+    for lm in landmarks {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{} ({} {},{})",
+                    lm.kind.display_name(),
+                    lm.tile.face.name(),
+                    lm.tile.u,
+                    lm.tile.v
+                ))
+                .color(OV_TEXT)
+                .size(10.5),
+            );
+            if ui.button("[Fly To]").clicked() {
+                st.jump_request = Some(lm.tile);
+                st.selected_tile = Some(lm.tile);
+                st.selected_building = None;
+                st.selected_bot = None;
+                st.overview_open = false;
+            }
+        });
+    }
+    ui.separator();
     ui.label(
         RichText::new("C. EXPEDITION DYNASTY LOG")
             .strong()
