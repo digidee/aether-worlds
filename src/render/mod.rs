@@ -791,9 +791,9 @@ impl Renderer {
         let eye = cam.eye();
         let space = camera::space_alpha(cam.dist);
         // Altitude shells: cloud + rim halo fade in for low orbit (80..230),
-        // then fade back out smoothly at high altitude (360..580) so galaxy
+        // then fade back out smoothly at high altitude (260..380) so galaxy
         // zoom handoff has zero cloud/halo pop.
-        let high_fade = 1.0 - camera::smoothstepf(360.0, 580.0, cam.dist);
+        let high_fade = 1.0 - camera::smoothstepf(260.0, 380.0, cam.dist);
         let cloud_a = if viewed_uncharted {
             0.0
         } else {

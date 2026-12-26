@@ -129,7 +129,7 @@ impl OrbitCamera {
         let base = self
             .surface_point()
             .lerp(Vec3::ZERO, focus_blend(self.dist));
-        let sys_w = smoothstepf(280.0, 460.0, self.dist);
+        let sys_w = smoothstepf(220.0, 320.0, self.dist);
         base.lerp(self.system_offset, sys_w)
     }
 

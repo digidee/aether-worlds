@@ -94,7 +94,7 @@ struct Surface {
     emission : vec3<f32>,
 };
 
-fn terrain(theme : f32, n : vec3<f32>, p : vec3<f32>) -> Surface {
+fn terrain(theme : f32, n : vec3<f32>, p : vec3<f32>, polar_cap : f32) -> Surface {
     let warp = vec3<f32>(
         fbm(p * 1.35 + vec3<f32>(4.2)),
         fbm(p * 1.35 + vec3<f32>(17.8)),
@@ -117,7 +117,7 @@ fn terrain(theme : f32, n : vec3<f32>, p : vec3<f32>) -> Surface {
         color = mix(color, land, smoothstep(0.525, 0.57, elevation));
         color = mix(color, vec3<f32>(0.29, 0.27, 0.24), smoothstep(0.66, 0.76, elevation));
         color = mix(color, vec3<f32>(0.88, 0.94, 1.0), smoothstep(0.74, 0.84, elevation));
-        color = mix(color, vec3<f32>(0.82, 0.92, 1.0), smoothstep(0.69, 0.82, abs(n.y)));
+        color = mix(color, vec3<f32>(0.82, 0.92, 1.0), smoothstep(0.69, 0.82, abs(n.y)) * polar_cap);
         result.color = color;
     } else if theme < 1.5 {
         var color = mix(vec3<f32>(0.008, 0.12, 0.30), vec3<f32>(0.01, 0.46, 0.52), smoothstep(0.12, 0.30, elevation));
@@ -237,14 +237,16 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let surface = terrain(theme, n, p);
+    let surface = terrain(theme, n, p, select(0.0, 1.0, i.tint.w >= 0.99));
 
     let cloud_p = rotate_y(n, angle + time * 0.009) * 3.7 + vec3<f32>(time * 0.018, 0.0, 0.0);
     let cloud_field = fbm(cloud_p);
     let clouds = smoothstep(0.55, 0.73, cloud_field);
     let shadow_field = fbm(rotate_y(n, angle) * 3.7 + vec3<f32>(0.16, -0.10, 0.08));
     let cloud_shadow = mix(1.0, 0.76, smoothstep(0.52, 0.70, shadow_field));
-    var color = surface.color * (0.035 + diffuse * 1.18) * cloud_shadow;
+    let ambient = select(0.035, 0.34, i.tint.w < 0.99);
+    let diff_gain = select(1.18, 0.88, i.tint.w < 0.99);
+    var color = surface.color * (ambient + diffuse * diff_gain) * cloud_shadow;
     color = mix(color, vec3<f32>(0.72, 0.80, 0.88) * (0.055 + diffuse * 0.82), clouds * 0.68);
 
     let half_dir = normalize(sun_dir + view_dir);
@@ -268,7 +270,7 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     color = color + vec3<f32>(1.0, 0.38, 0.08) * terminator * fresnel * 0.42;
     color = color + surface.emission * (0.45 + day * 0.75);
 
-    if i.params.z > 0.5 && surface.ocean < 0.5 {
+    if i.params.z > 0.5 && surface.ocean < 0.5 && i.tint.w >= 0.99 {
         let city_noise = fbm(rotate_y(n, -angle) * 38.0);
         let cities = smoothstep(0.64, 0.79, city_noise) * (1.0 - day);
         color = color + mix(vec3<f32>(1.0, 0.52, 0.12), vec3<f32>(0.20, 0.90, 1.0), detail_mask(p)) * cities * 1.8;
