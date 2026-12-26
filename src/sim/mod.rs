@@ -35,6 +35,8 @@ use crate::voxel::{FACE_TILES, PlanetTheme, SEA_LEVEL, TileCoord, World, step_ti
 /// Discovery values below this threshold are visual mist only; the tile is
 /// not known to the player or to colony AI until it reaches half explored.
 pub const DISCOVERED_KNOWN_THRESHOLD: u8 = 128;
+/// Maximum number of local planetary Orbital Recon Satellites per planet.
+pub const MAX_RECON_SATELLITES: u8 = 3;
 
 /// Hall of Fame size: the colony remembers its 8 fittest genomes ever lived.
 pub const GENE_POOL_MAX: usize = 8;
@@ -693,6 +695,9 @@ pub struct Colony {
     /// Aether Drive, 4 = Cryo-Seed Capsule & Fuel (100% READY TO LAUNCH),
     /// 5 = LAUNCHED.
     pub starship_stage: u8,
+    /// Orbital Recon Satellites (local Observer Rockets) currently orbiting
+    /// this planet and sweeping away planetary fog (0..=MAX_RECON_SATELLITES).
+    pub recon_satellites: u8,
     /// True once the Colony Starship has lifted off (`starship_stage >= 5`).
     pub starship_launched: bool,
     /// Seconds since ignition (Pass B animates the 3D rocket ascending):
@@ -913,6 +918,7 @@ impl Colony {
             smelter_runs: 0,
             refinery_runs: 0,
             starship_stage: 0,
+            recon_satellites: 0,
             starship_launched: false,
             launch_anim: None,
             starship_crew: Vec::new(),
@@ -1135,6 +1141,14 @@ impl Colony {
         }
         for (tile, radius, amount) in reveals {
             self.reveal_disc(tile, radius, amount);
+        }
+
+        // Local Orbital Recon Satellites (planetary Observer Rockets) sweep a
+        // live circular sensor swath directly beneath their 3D polar orbits.
+        for sat in 0..self.recon_satellites {
+            let dir = Self::recon_satellite_dir(sat, self.sim_seconds);
+            let tile = crate::voxel::sphere_to_tile(dir);
+            self.reveal_disc(tile, 8, 96);
         }
 
         // Pay each cube face once when its first tile crosses the knowledge
@@ -1403,6 +1417,39 @@ impl Colony {
             return Some((stage, (bp.progress / need).clamp(0.0, 1.0)));
         }
         None
+    }
+
+    /// Deterministic 3D unit direction of local Orbital Recon Satellite `sat`
+    /// in a precessing polar orbit so each satellite sweeps all 6 faces.
+    pub fn recon_satellite_dir(sat: u8, sim_seconds: f64) -> glam::Vec3 {
+        let idx = sat as f32;
+        let t = sim_seconds as f32;
+        let incl = match sat % 3 {
+            0 => 1.38_f32, // ~79 deg polar
+            1 => 1.12_f32, // ~64 deg mid-high
+            _ => 1.50_f32, // ~86 deg near-polar
+        };
+        let phase = t * (0.24 + idx * 0.045) + idx * 2.094;
+        let asc_node = t * (0.055 + idx * 0.012) + idx * 2.1;
+        let x0 = phase.cos();
+        let y0 = phase.sin() * incl.sin();
+        let z0 = phase.sin() * incl.cos();
+        let ca = asc_node.cos();
+        let sa = asc_node.sin();
+        glam::Vec3::new(x0 * ca - z0 * sa, y0, x0 * sa + z0 * ca).normalize_or(glam::Vec3::Y)
+    }
+
+    /// Launch a local Orbital Recon Satellite (planetary Observer Rocket) into
+    /// polar orbit around this world using the same Observer tech & cost.
+    pub fn launch_recon_satellite(&mut self) -> Result<u8, String> {
+        if self.recon_satellites >= MAX_RECON_SATELLITES {
+            return Err(format!(
+                "Max {MAX_RECON_SATELLITES} Orbital Recon Satellites active"
+            ));
+        }
+        self.pay_observer_cost()?;
+        self.recon_satellites += 1;
+        Ok(self.recon_satellites)
     }
 
     /// M21: may the player/AI queue the ONE Launchpad? (Age V tech +

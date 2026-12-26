@@ -149,6 +149,8 @@ pub struct ColonySnapshot {
     #[serde(default)]
     pub starship_stage: u8,
     #[serde(default)]
+    pub recon_satellites: u8,
+    #[serde(default)]
     pub starship_launched: bool,
     #[serde(default)]
     pub starship_crew: Vec<(crate::sim::bot::BotGenome, u32, String)>,
@@ -224,6 +226,7 @@ impl ColonySnapshot {
             favored_species: colony.favored_species.clone(),
             selection_pressure: colony.selection_pressure,
             starship_stage: colony.starship_stage,
+            recon_satellites: colony.recon_satellites,
             starship_launched: colony.starship_launched,
             starship_crew: colony.starship_crew.clone(),
             launch_day: colony.launch_day,
@@ -349,6 +352,7 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         // M21 space program state survives the roundtrip; the Pass B
         // launch animation re-arms from zero on a loaded launched colony.
         starship_stage: snap.starship_stage,
+        recon_satellites: snap.recon_satellites,
         starship_launched: snap.starship_launched,
         launch_anim: if snap.starship_launched { Some(0.0) } else { None },
         starship_crew: snap.starship_crew,

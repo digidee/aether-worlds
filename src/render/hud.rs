@@ -687,6 +687,7 @@ pub struct HudState {
     pub sign_pact_request: Option<crate::render::galaxy::Faction>,
     pub annex_planet_request: Option<usize>,
     pub launch_observer_request: Option<usize>,
+    pub launch_recon_satellite_request: bool,
     pub auto_observer_request: bool,
     /// Uncolonized planet currently being surveyed up close (no bots/buildings).
     pub inspecting_planet:
@@ -6490,6 +6491,18 @@ fn globe_minimap_card(
                     Stroke::new(1.0, ret_col),
                 );
 
+                // Local Orbital Recon Satellites on the minimap (bright cyan pings).
+                for sat in 0..colony.recon_satellites {
+                    let sdir = crate::sim::Colony::recon_satellite_dir(sat, colony.sim_seconds);
+                    let sp = to_pos(sdir);
+                    painter.circle_stroke(
+                        sp,
+                        7.5,
+                        Stroke::new(1.2, Color32::from_rgba_unmultiplied(70, 235, 255, 175)),
+                    );
+                    painter.circle_filled(sp, 3.0, Color32::from_rgb(120, 245, 255));
+                }
+
                 // Crisp frame border.
                 painter.rect_stroke(
                     rect,
@@ -6602,6 +6615,35 @@ fn globe_minimap_card(
                         if clear.clicked() {
                             st.rally_request = Some(None);
                         }
+                    }
+                    let sat_count = colony.recon_satellites;
+                    let max_sats = crate::sim::MAX_RECON_SATELLITES;
+                    let can_sat = sat_count < max_sats && colony.can_launch_observer().is_ok();
+                    let sat_lbl = format!("[Observer {sat_count}/{max_sats}]");
+                    let sat_tip = if sat_count >= max_sats {
+                        "All 3 Orbital Recon Satellites are actively scanning this world"
+                    } else if can_sat {
+                        "Launch an Orbital Observer Rocket (4 IronIngot + 4 StoneBrick) into polar orbit to scan this planet's fog"
+                    } else {
+                        "Needs Metallurgy + ResearchLab + 4 IronIngot + 4 StoneBrick"
+                    };
+                    if ui
+                        .add_enabled(
+                            can_sat,
+                            egui::Button::new(
+                                RichText::new(sat_lbl)
+                                    .color(if can_sat {
+                                        Color32::from_rgb(120, 240, 255)
+                                    } else {
+                                        Color32::from_rgb(130, 145, 165)
+                                    })
+                                    .size(9.5),
+                            ),
+                        )
+                        .on_hover_text(sat_tip)
+                        .clicked()
+                    {
+                        st.launch_recon_satellite_request = true;
                     }
                 });
                 ui.label(
@@ -6729,6 +6771,7 @@ impl Default for HudState {
             sign_pact_request: None,
             annex_planet_request: None,
             launch_observer_request: None,
+            launch_recon_satellite_request: false,
             auto_observer_request: false,
             inspecting_planet: None,
             return_home_colony_request: false,

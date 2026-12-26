@@ -951,6 +951,39 @@ impl App {
         } else {
             None
         };
+        if std::mem::take(&mut self.hud.launch_recon_satellite_request) {
+            match self.colony.launch_recon_satellite() {
+                Ok(n) => {
+                    self.audio.trigger(audio::Sfx::RocketLaunch);
+                    self.note_action(
+                        &ActionResult {
+                            executed: true,
+                            label: format!(
+                                "Orbital Observer Satellite #{n} deployed into polar orbit"
+                            ),
+                            tile: Some(self.colony.core_tile),
+                            feed: Some(FeedKind::Build),
+                        },
+                        "[RECON]",
+                    );
+                }
+                Err(msg) => self.hud.build_reason = Some(msg),
+            }
+        }
+        // In Optimal autonomy mode, automatically deploy up to 2 Orbital Recon
+        // Satellites once Metallurgy + ResearchLab + spare ingots/bricks are
+        // ready so the colony actively charts the whole planet alongside scouts.
+        if self.hud.play_mode == render::hud::PlayMode::SimOptimal
+            && self.stashed_home_colony.is_none()
+            && self.colony.recon_satellites < 2
+            && self.colony.discovered_pct() < 80.0
+            && self.colony.can_launch_observer().is_ok()
+            && self.colony.stockpile.get(Resource::IronIngot) >= 8
+            && self.colony.stockpile.get(Resource::StoneBrick) >= 8
+            && self.colony.launch_recon_satellite().is_ok()
+        {
+            self.audio.trigger(audio::Sfx::RocketLaunch);
+        }
         if let Some(idx) = std::mem::take(&mut self.hud.launch_observer_request)
             .or(auto_observer_target)
         {

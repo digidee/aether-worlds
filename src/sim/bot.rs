@@ -783,6 +783,17 @@ pub fn pick_fog_frontier_target(
     bot_tile: TileCoord,
     bot_idx: usize,
 ) -> Option<(TileCoord, Vec<TileCoord>)> {
+    // Spread scouts across 6 distinct compass sectors so they fan out across
+    // all faces of the globe instead of clumping toward one frontier tile.
+    let sector_dirs = [
+        glam::Vec3::X,
+        -glam::Vec3::X,
+        glam::Vec3::Z,
+        -glam::Vec3::Z,
+        glam::Vec3::new(0.707, -0.35, 0.707).normalize(),
+        glam::Vec3::new(-0.707, -0.35, -0.707).normalize(),
+    ];
+    let sector = sector_dirs[bot_idx % sector_dirs.len()];
     let mut scored = Vec::new();
     for face in crate::voxel::Face::ALL {
         for u in 0..crate::voxel::FACE_N {
@@ -800,19 +811,20 @@ pub fn pick_fog_frontier_target(
                 }
                 let distance = crate::sim::pathfinding::heuristic(bot_tile, tile) as i64;
                 let new_face_bonus =
-                    if tile.face == colony.core_tile.face { 0 } else { 12 };
+                    if tile.face == colony.core_tile.face { 0 } else { 24 };
                 let outward_bonus = if crate::sim::pathfinding::heuristic(
                     colony.core_tile,
                     tile,
                 ) > crate::sim::pathfinding::heuristic(colony.core_tile, bot_tile)
                 {
-                    4
+                    14
                 } else {
                     0
                 };
+                let sector_bonus = (crate::voxel::tile_normal(tile).dot(sector) * 18.0) as i64;
                 let jitter = ((tile.index().wrapping_add(bot_idx * 17)) % 7) as i64;
                 scored.push((
-                    distance - new_face_bonus - outward_bonus + jitter,
+                    distance - new_face_bonus - outward_bonus - sector_bonus + jitter,
                     tile.index(),
                     tile,
                 ));
@@ -820,12 +832,12 @@ pub fn pick_fog_frontier_target(
         }
     }
     scored.sort_by_key(|&(score, index, _)| (score, index));
-    for &(_, _, tile) in scored.iter().take(8) {
+    for &(_, _, tile) in scored.iter().take(10) {
         let Some(mut path) = knowledge.path_to_reach(
             bot_tile,
             tile,
             neutral_genome().road_affinity,
-            2_000,
+            4_500,
         ) else {
             continue;
         };

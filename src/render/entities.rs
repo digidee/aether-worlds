@@ -3133,6 +3133,60 @@ pub fn build_scene_instances(
         }
     }
 
+    // 4. Local Orbital Recon Satellites (planetary Observer Rockets) orbiting
+    //    above the planet with twin golden solar wings & cyan ground scanner beam.
+    let sat_t = super::scene_time(colony);
+    for sat in 0..colony.recon_satellites {
+        let dir = crate::sim::Colony::recon_satellite_dir(sat, colony.sim_seconds);
+        let dir_next = crate::sim::Colony::recon_satellite_dir(sat, colony.sim_seconds + 0.05);
+        let fwd = (dir_next - dir).normalize_or(Vec3::X);
+        let right = dir.cross(fwd).normalize_or(Vec3::Z);
+        let up = dir;
+        let sat_pos = dir * (crate::voxel::PLANET_R + 13.5) + offset;
+        let basis = Mat3::from_cols(right, up, fwd);
+        let frame = Mat4::from_translation(sat_pos) * Mat4::from_mat3(basis);
+        // Satellite core hull
+        push_box_local(
+            &mut insts,
+            frame,
+            [0.0, 0.0, 0.0],
+            [0.75, 0.55, 1.05],
+            [0.82, 0.88, 0.96],
+            [0.25, 0.85, 1.0],
+            0.35,
+        );
+        // Twin golden solar panels
+        push_box_local(
+            &mut insts,
+            frame,
+            [1.65, 0.0, 0.0],
+            [2.1, 0.08, 0.72],
+            [0.95, 0.72, 0.22],
+            [0.95, 0.70, 0.20],
+            0.25,
+        );
+        push_box_local(
+            &mut insts,
+            frame,
+            [-1.65, 0.0, 0.0],
+            [2.1, 0.08, 0.72],
+            [0.95, 0.72, 0.22],
+            [0.95, 0.70, 0.20],
+            0.25,
+        );
+        // Pulsing cyan ground scanner beam toward the planet surface
+        let pulse = 0.75 + 0.35 * (sat_t * 5.0 + sat as f32 * 2.1).sin();
+        push_box_local(
+            &mut insts,
+            frame,
+            [0.0, -4.2, 0.0],
+            [0.16, 7.6, 0.16],
+            [0.20, 0.92, 1.0],
+            [0.25, 0.95, 1.0],
+            1.4 * pulse,
+        );
+    }
+
     // 4. Roads, Bridges (sculpted Blender deck pads + connected procedural
     //    spans/piers/railings), Ramps, model tunnel arches, Blueprints & FX.
     for p in &colony.buildings {

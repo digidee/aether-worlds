@@ -492,15 +492,15 @@ fn scatter_nodes(
                     place_node(world, t, Block::IronOre);
                     continue;
                 }
-                // M34: crystals are frontier-only and spread across the outer
-                // faces of the globe (sparser on the home face rim so bots
-                // organically explore multiple hemispheres for Starship Aether).
-                let aether_stride = if face == Face::PosY { 9 } else { 3 };
-                if frontier
+                // M34: crystals are frontier-only and concentrated on the 5
+                // outer faces of the globe so colonies must send scouts &
+                // orbital observers across multiple hemispheres for Starship Aether.
+                if face != Face::PosY
+                    && frontier
                     && h >= 8
                     && aether_n.get([p[0] * 1.5, p[1] * 1.5, p[2] * 1.5])
                         > tune.aether_min * 0.5
-                    && hsh.is_multiple_of(aether_stride)
+                    && hsh.is_multiple_of(3)
                 {
                     place_node(world, t, Block::AetherCore);
                 }
@@ -596,23 +596,24 @@ fn guarantee_frontier_aether(world: &mut World, seed: u64) {
         place_node(world, tile, Block::AetherCore);
     };
 
-    // 6 deposits on the outer rim of the landing face (22..=28).
+    // 2 trace deposits on the far rim of the landing face (24..=28) to hint
+    // at Aether; major veins live across the 5 outer faces of the cube-sphere.
     let mut rim = Vec::new();
     for u in 0..super::FACE_N {
         for v in 0..super::FACE_N {
             let tile = TileCoord::new(Face::PosY, u, v);
             let d = tile.face_dist(LANDING);
-            if (22..=28).contains(&d) && world.node_at(tile).is_none() {
+            if (24..=28).contains(&d) && world.node_at(tile).is_none() {
                 rim.push(tile);
             }
         }
     }
     rim.sort_by_key(|&tile| (cell_hash(seed ^ 0xA37E_2024, tile.index() as u64, 0, 0), tile.index()));
-    for tile in rim.into_iter().take(6) {
+    for tile in rim.into_iter().take(2) {
         place_aether(world, tile);
     }
 
-    // 4 deposits spread onto each of the 5 outer faces of the cube-sphere.
+    // 6 deposits spread onto each of the 5 outer faces of the cube-sphere (30 total).
     for &face in &Face::ALL {
         if face == Face::PosY {
             continue;
@@ -629,7 +630,7 @@ fn guarantee_frontier_aether(world: &mut World, seed: u64) {
         face_tiles.sort_by_key(|&tile| {
             (cell_hash(seed ^ 0xA37E_5F4C, tile.index() as u64, 0, 0), tile.index())
         });
-        for tile in face_tiles.into_iter().take(4) {
+        for tile in face_tiles.into_iter().take(6) {
             place_aether(world, tile);
         }
     }
@@ -1008,7 +1009,13 @@ mod tests {
                     && (20..=28).contains(&n.tile.face_dist(LANDING))
             })
             .count();
-        assert!(near_frontier >= 6, "frontier AetherCore: {near_frontier}");
+        assert!(near_frontier >= 2, "frontier AetherCore: {near_frontier}");
+        let outer_aether = w
+            .nodes
+            .iter()
+            .filter(|n| n.kind == Block::AetherCore && n.tile.face != Face::PosY)
+            .count();
+        assert!(outer_aether >= 24, "outer-face AetherCore: {outer_aether}");
         // M12: NO decorative ore nodes scattered any more.
         assert_eq!(census.get(&Block::Coal).copied(), None);
         assert_eq!(census.get(&Block::CopperOre).copied(), None);
