@@ -11,7 +11,8 @@ use crate::sim::economy::Resource;
 use crate::sim::r#terraform::{self, Brush};
 use crate::voxel::block::Block;
 use crate::voxel::{
-    CutawayMode, PlanetTheme, SEA_LEVEL, UndergroundCell, step_tile, tile_normal,
+    CutawayMode, PlanetTheme, SEA_LEVEL, UndergroundCell, step_tile, tile_normal, BiomeLandmark,
+    LandmarkKind,
 };
 
 const SEED: u64 = 1337;
@@ -290,6 +291,13 @@ pub fn render_test() {
             dist: 175.0,
             space: true,
         },
+        FrameSpec {
+            name: "deep_mining_landmarks_closeup",
+            yaw: 0.7,
+            pitch: 36f32.to_radians(),
+            dist: 28.0,
+            space: false,
+        },
     ];
 
     std::fs::create_dir_all("screenshots").expect("screenshots dir");
@@ -340,6 +348,38 @@ pub fn render_test() {
         } else {
             None
         };
+        let saved_showcase = if f.name == "deep_mining_landmarks_closeup" {
+            let previous_landmarks = colony.world.landmarks.clone();
+            colony.world.landmarks = [
+                (-2, -2, LandmarkKind::HeartwoodGrove),
+                (0, -2, LandmarkKind::GeothermalVent),
+                (2, -2, LandmarkKind::AncientMonolith),
+            ]
+            .into_iter()
+            .map(|(du, dv, kind)| BiomeLandmark {
+                tile: step_tile(core, du, dv),
+                kind,
+            })
+            .collect();
+            let previous_discovered = colony.discovered.clone();
+            colony.discovered.fill(255);
+            colony.fog_dirty = true;
+            colony.world.mark_all_dirty();
+            let previous_depths = colony
+                .bots
+                .iter_mut()
+                .filter(|bot| bot.kind == BotKind::DeepMiner)
+                .map(|bot| {
+                    let previous = (bot.depth, bot.prev_depth);
+                    bot.depth = 0;
+                    bot.prev_depth = 0;
+                    previous
+                })
+                .collect::<Vec<_>>();
+            Some((previous_landmarks, previous_discovered, previous_depths))
+        } else {
+            None
+        };
         let cam = OrbitCamera {
             focus_dir: if f.name == "cutaway_core_xray" {
                 Vec3::new(0.42, 0.74, 0.52).normalize()
@@ -372,6 +412,21 @@ pub fn render_test() {
             colony.discovered = prev;
             colony.fog_dirty = true;
             colony.world.mark_all_dirty();
+        }
+        if let Some((landmarks, discovered, depths)) = saved_showcase {
+            colony.world.landmarks = landmarks;
+            colony.discovered = discovered;
+            colony.fog_dirty = true;
+            colony.world.mark_all_dirty();
+            for (bot, (depth, prev_depth)) in colony
+                .bots
+                .iter_mut()
+                .filter(|bot| bot.kind == BotKind::DeepMiner)
+                .zip(depths)
+            {
+                bot.depth = depth;
+                bot.prev_depth = prev_depth;
+            }
         }
         renderer.logistics_overlay = false;
         renderer.readback_copy(&color, &staging, size);
@@ -650,5 +705,5 @@ pub fn render_test() {
     );
 
     println!("[render-test] OK: {saved} PNGs in ./screenshots/");
-    assert_eq!(saved, 16);
+    assert_eq!(saved, 17);
 }

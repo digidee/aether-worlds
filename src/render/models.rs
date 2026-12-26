@@ -59,10 +59,17 @@ pub enum ModelId {
     TreeDesert,
     OreCrystal,
     TunnelArch,
+    BotDeepMiner,
+    MineShaft,
+    LandmarkHeartwood,
+    LandmarkGeothermal,
+    LandmarkMonolith,
+    LandmarkCrystalRidge,
+    LandmarkTidalBeacon,
 }
 
 impl ModelId {
-    pub const ALL: [ModelId; 30] = [
+    pub const ALL: [ModelId; 37] = [
         ModelId::BotMiner,
         ModelId::BotHauler,
         ModelId::BotResearcher,
@@ -93,6 +100,13 @@ impl ModelId {
         ModelId::TreeDesert,
         ModelId::OreCrystal,
         ModelId::TunnelArch,
+        ModelId::BotDeepMiner,
+        ModelId::MineShaft,
+        ModelId::LandmarkHeartwood,
+        ModelId::LandmarkGeothermal,
+        ModelId::LandmarkMonolith,
+        ModelId::LandmarkCrystalRidge,
+        ModelId::LandmarkTidalBeacon,
     ];
 
     pub fn filename(self) -> &'static str {
@@ -127,6 +141,13 @@ impl ModelId {
             ModelId::TreeDesert => "tree_desert.glb",
             ModelId::OreCrystal => "ore_crystal.glb",
             ModelId::TunnelArch => "tunnel_arch.glb",
+            ModelId::BotDeepMiner => "bot_deep_miner.glb",
+            ModelId::MineShaft => "mine_shaft.glb",
+            ModelId::LandmarkHeartwood => "landmark_heartwood.glb",
+            ModelId::LandmarkGeothermal => "landmark_geothermal.glb",
+            ModelId::LandmarkMonolith => "landmark_monolith.glb",
+            ModelId::LandmarkCrystalRidge => "landmark_crystal_ridge.glb",
+            ModelId::LandmarkTidalBeacon => "landmark_tidal_beacon.glb",
         }
     }
 
@@ -147,7 +168,8 @@ impl ModelId {
             Building::ResearchLab => Some(ModelId::ResearchLab),
             Building::ChargingStation => Some(ModelId::ChargingStation),
             Building::Launchpad => Some(ModelId::Launchpad),
-            Building::Road | Building::Ramp | Building::MineShaft => None,
+            Building::MineShaft => Some(ModelId::MineShaft),
+            Building::Road | Building::Ramp => None,
         }
     }
 
@@ -165,9 +187,20 @@ impl ModelId {
         use crate::sim::bot::BotKind;
         match kind {
             BotKind::Miner => ModelId::BotMiner,
-            BotKind::DeepMiner => ModelId::BotMiner,
+            BotKind::DeepMiner => ModelId::BotDeepMiner,
             BotKind::Hauler => ModelId::BotHauler,
             BotKind::Researcher => ModelId::BotResearcher,
+        }
+    }
+
+    pub fn for_landmark(kind: crate::voxel::LandmarkKind) -> Self {
+        use crate::voxel::LandmarkKind;
+        match kind {
+            LandmarkKind::HeartwoodGrove => ModelId::LandmarkHeartwood,
+            LandmarkKind::GeothermalVent => ModelId::LandmarkGeothermal,
+            LandmarkKind::AncientMonolith => ModelId::LandmarkMonolith,
+            LandmarkKind::CrystallineRidge => ModelId::LandmarkCrystalRidge,
+            LandmarkKind::TidalBeacon => ModelId::LandmarkTidalBeacon,
         }
     }
 }
@@ -465,7 +498,7 @@ pub struct ModelLibrary {
     pub vbuf: wgpu::Buffer,
     pub ibuf: wgpu::Buffer,
     pub inst_buf: wgpu::Buffer,
-    pub slices: [Option<ModelSlice>; 30],
+    pub slices: [Option<ModelSlice>; 37],
 }
 
 impl ModelLibrary {
@@ -475,7 +508,7 @@ impl ModelLibrary {
         let dir = resolve_models_dir()?;
         let mut all_verts: Vec<MeshVertex> = Vec::new();
         let mut all_indices: Vec<u32> = Vec::new();
-        let mut slices: [Option<ModelSlice>; 30] = [None; 30];
+        let mut slices: [Option<ModelSlice>; 37] = [None; 37];
         let mut loaded_count = 0usize;
 
         for id in ModelId::ALL {
@@ -544,7 +577,7 @@ mod tests {
 
     #[test]
     fn all_blender_glb_models_parse_cleanly_with_valid_geometry() {
-        assert_eq!(ModelId::ALL.len(), 30);
+        assert_eq!(ModelId::ALL.len(), 37);
         let dir = resolve_models_dir().expect("assets/models directory must exist");
         for id in ModelId::ALL {
             let path = dir.join(id.filename());

@@ -3761,6 +3761,7 @@ pub fn build_scene_instances(
     use super::models::ModelId;
     if !use_models {
         let mut insts = build_entity_instances(colony, offset);
+        push_landmark_instances(&mut insts, colony, offset, super::scene_time(colony));
         push_celebration_instances(&mut insts, colony, offset);
         push_orbital_station(&mut insts, colony, offset, super::scene_time(colony));
         push_night_accents(&mut insts, colony, offset);
@@ -3814,12 +3815,13 @@ pub fn build_scene_instances(
         }
         let frame = tile_frame(colony, p.tile, 0.0, offset);
         if p.kind == Building::MineShaft {
-            building_visuals(
-                &mut insts,
-                frame,
-                p.kind,
-                time,
-                building_phase(p.tile),
+            let pulse = building_pulse(p.kind, time, building_phase(p.tile));
+            push_model(
+                &mut models,
+                ModelId::MineShaft,
+                frame * Mat4::from_scale(Vec3::splat(1.65)),
+                [1.0; 3],
+                [0.16 * pulse, 0.11 * pulse, 0.03 * pulse],
             );
         } else if p.kind == Building::Launchpad {
             let pad_mat = frame * Mat4::from_scale(Vec3::splat(1.90));
@@ -3904,6 +3906,32 @@ pub fn build_scene_instances(
         }
     }
     push_chimney_smoke(&mut insts, colony, offset);
+
+    let landmark_pulse = 0.78 + 0.22 * (time * 2.4).sin();
+    for landmark in &colony.world.landmarks {
+        if !colony.is_tile_discovered(landmark.tile) {
+            continue;
+        }
+        let color = match landmark.kind {
+            crate::voxel::LandmarkKind::HeartwoodGrove => [0.12, 0.62, 0.25],
+            crate::voxel::LandmarkKind::GeothermalVent => [1.0, 0.20, 0.035],
+            crate::voxel::LandmarkKind::AncientMonolith => [1.0, 0.58, 0.16],
+            crate::voxel::LandmarkKind::CrystallineRidge => [0.40, 0.88, 1.0],
+            crate::voxel::LandmarkKind::TidalBeacon => [0.20, 0.90, 1.0],
+        };
+        let frame = tile_frame(colony, landmark.tile, 0.04, offset);
+        push_model(
+            &mut models,
+            ModelId::for_landmark(landmark.kind),
+            frame * Mat4::from_scale(Vec3::splat(1.95)),
+            [1.0; 3],
+            [
+                0.14 * landmark_pulse * color[0],
+                0.14 * landmark_pulse * color[1],
+                0.14 * landmark_pulse * color[2],
+            ],
+        );
+    }
 
     // 2. Sculpted nature and ore nodes replace the flat-tile voxel nodules.
     //    Wood keeps its surface placement and gets a stable per-(u, v) yaw.
@@ -4024,8 +4052,16 @@ pub fn build_scene_instances(
             }
         }
         push_evolved_bot_visuals(&mut insts, b, frame);
-        if b.kind == BotKind::DeepMiner {
-            push_deep_miner_attachments(&mut insts, frame, b.tier, time);
+        if b.kind == BotKind::DeepMiner && (underground || b.mining_accum > 0.01) {
+            push_box_local(
+                &mut insts,
+                frame,
+                [0.0, 0.24, 0.52],
+                [0.09; 3],
+                [1.0, 0.58, 0.12],
+                [1.0, 0.95, 0.55],
+                1.2,
+            );
         }
 
         if b.mining_accum > 0.01
@@ -5254,8 +5290,6 @@ pub fn build_fx_instances(
     }
     // Pulsing action beacons.
     out.extend(build_beacon_instances(beacons, colony, offset, tick));
-    // Discovered signature landmarks (procedural, sphere-upright silhouettes).
-    push_landmark_instances(&mut out, colony, offset, time);
     out.truncate(MAX_ENTITIES);
     out
 }
@@ -5287,6 +5321,65 @@ mod tests {
             .iter()
             .map(|i| i.model.col(1).truncate().length())
             .fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn new_deep_mining_and_landmark_models_emit_on_model_path() {
+        use crate::render::models::ModelId;
+        use crate::voxel::{BiomeLandmark, LandmarkKind};
+
+        let mut c = Colony::new(7);
+        c.buildings.clear();
+        c.bots.clear();
+        c.discovered.fill(255);
+        c.buildings.push(Placed {
+            kind: Building::MineShaft,
+            tile: step_tile(c.core_tile, 2, 0),
+        });
+        c.bots.push(Bot::spawn(
+            0,
+            BotKind::DeepMiner,
+            step_tile(c.core_tile, 3, 0),
+            0,
+            1,
+            crate::sim::bot::BotGenome::random_starter(7, 0),
+            0,
+        ));
+        let kinds = [
+            LandmarkKind::HeartwoodGrove,
+            LandmarkKind::GeothermalVent,
+            LandmarkKind::AncientMonolith,
+            LandmarkKind::CrystallineRidge,
+            LandmarkKind::TidalBeacon,
+        ];
+        c.world.landmarks = kinds
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| BiomeLandmark {
+                tile: step_tile(c.core_tile, 4, i as i32),
+                kind,
+            })
+            .collect();
+
+        let (_, models) = build_scene_instances(&c, Vec3::ZERO, true);
+        for expected in [
+            ModelId::MineShaft,
+            ModelId::BotDeepMiner,
+            ModelId::LandmarkHeartwood,
+            ModelId::LandmarkGeothermal,
+            ModelId::LandmarkMonolith,
+            ModelId::LandmarkCrystalRidge,
+            ModelId::LandmarkTidalBeacon,
+        ] {
+            assert!(
+                models.iter().any(|(id, _)| *id == expected),
+                "missing model {expected:?}"
+            );
+        }
+
+        let (procedural, fallback_models) = build_scene_instances(&c, Vec3::ZERO, false);
+        assert!(fallback_models.is_empty());
+        assert!(!procedural.is_empty());
     }
 
     #[test]
@@ -5335,7 +5428,7 @@ mod tests {
             for (_, instance) in &models {
                 assert!(instance.model.to_cols_array().iter().all(|v| v.is_finite()));
             }
-            (entity.len(), scene.len())
+            (entity.len(), scene.len() + models.len())
         };
 
         let off = counts(CutawayMode::Off);
