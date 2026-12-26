@@ -482,7 +482,7 @@ pub(super) fn overview_buildings_tab(ui: &mut egui::Ui, colony: &Colony, st: &mu
             let built: Vec<TileCoord> = colony
                 .buildings
                 .iter()
-                .filter(|b| b.kind == kind)
+                .filter(|b| b.kind == kind && colony.is_tile_discovered(b.tile))
                 .map(|b| b.tile)
                 .collect();
             ui.group(|ui| {
@@ -574,6 +574,15 @@ pub(super) fn overview_buildings_tab(ui: &mut egui::Ui, colony: &Colony, st: &mu
                         st.selected_tile = Some(built[idx]);
                         st.overview_open = false;
                         st.locate_building_idx = st.locate_building_idx.wrapping_add(1);
+                    }
+                    if !built.is_empty() && ui.button("[Focus]").clicked() {
+                        let tile = built[st.building_focus_cursor % built.len()];
+                        st.building_focus_cursor = st.building_focus_cursor.wrapping_add(1);
+                        st.jump_request = Some(tile);
+                        st.selected_building = Some(tile);
+                        st.selected_tile = Some(tile);
+                        st.selected_bot = None;
+                        st.overview_open = false;
                     }
                 });
             });

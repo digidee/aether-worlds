@@ -26,7 +26,7 @@ use winit::{
     dpi::{LogicalPosition, PhysicalPosition},
     event::{ElementState, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop},
-    keyboard::{KeyCode, PhysicalKey},
+    keyboard::{KeyCode, ModifiersState, PhysicalKey},
     window::{Window, WindowAttributes, WindowId},
 };
 
@@ -113,6 +113,7 @@ struct App {
     left_dragged: bool,
     left_started_over_hud: bool,
     keys_held: HashSet<PhysicalKey>,
+    modifiers: ModifiersState,
     sim_tick_acc: f64,
     last_frame: Instant,
     size: [u32; 2],
@@ -180,6 +181,7 @@ impl App {
             left_dragged: false,
             left_started_over_hud: false,
             keys_held: HashSet::new(),
+            modifiers: ModifiersState::default(),
             sim_tick_acc: 0.0,
             last_frame: Instant::now(),
             size: [1280, 720],
@@ -264,6 +266,7 @@ impl App {
         self.hud.selected_tile = None;
         self.hud.selected_bot = None;
         self.hud.highway_start = None;
+        self.hud.camera_bookmarks = [None; 4];
         self.hud.victory_modal_open = false;
         self.hud.victory_modal_shown = false;
         self.prev_wood_chopped = self.colony.wood_chopped_total;
@@ -295,6 +298,30 @@ impl App {
         ];
         let (origin, dir) = self.cam.ray(ndc, aspect);
         raycast(&self.colony.world, origin, dir, 800.0)
+    }
+
+    fn handle_camera_bookmark(&mut self, slot: usize, force_save: bool) {
+        if force_save || self.hud.camera_bookmarks[slot].is_none() {
+            self.hud.camera_bookmarks[slot] = Some(render::hud::CameraBookmark {
+                focus_dir: self.cam.focus_dir,
+                yaw: self.cam.yaw,
+                pitch: self.cam.pitch,
+                dist: self.cam.dist,
+            });
+            self.hud.active_toast =
+                Some((format!("VIEW BOOKMARK #{} SAVED", slot + 1), 3.0));
+            self.audio.trigger(audio::Sfx::DiscoveryChime);
+        } else if let Some(bm) = self.hud.camera_bookmarks[slot] {
+            self.cam.glide_to_dir(bm.focus_dir);
+            self.cam.zoom_preset(bm.dist);
+            self.cam.yaw = bm.yaw;
+            self.cam.pitch = bm.pitch;
+            self.hud.follow_ai = false;
+            self.hud.follow_bot_id = None;
+            if self.galaxy_mode {
+                self.galaxy_mode = false;
+            }
+        }
     }
 
     fn toggle_galaxy_mode(&mut self) {
@@ -1336,6 +1363,7 @@ impl App {
             self.galaxy_mode = false;
             self.hud.selected_bot = None;
             self.hud.selected_tile = None;
+            self.hud.camera_bookmarks = [None; 4];
             self.hud.insights_cache = render::hud::InsightsCache::default();
             self.beacons.clear();
             self.rebuild_renderer();
@@ -1392,6 +1420,13 @@ impl App {
                 self.hud.victory_modal_shown = true;
                 self.hud.voyage_caption = self.voyage.as_ref().map(|v| v.caption());
             }
+        }
+        // HUD camera bookmarks share the keyboard save/recall implementation.
+        if let Some(slot) = std::mem::take(&mut self.hud.bookmark_save_request) {
+            self.handle_camera_bookmark(slot, true);
+        }
+        if let Some(slot) = std::mem::take(&mut self.hud.bookmark_recall_request) {
+            self.handle_camera_bookmark(slot, false);
         }
         // HUD requests: Home glide / city jump.
         if std::mem::take(&mut self.hud.home_request) {
@@ -2167,6 +2202,7 @@ impl ApplicationHandler for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput {
                 event: key,
                 is_synthetic: false,
@@ -2299,6 +2335,18 @@ impl ApplicationHandler for App {
                             self.hud.minimap_fullscreen = !self.hud.minimap_fullscreen;
                             self.hud.minimap_open = true;
                             self.hud.cinema_mode = false;
+                        }
+                        PhysicalKey::Code(KeyCode::F5) => {
+                            self.handle_camera_bookmark(0, self.modifiers.shift_key())
+                        }
+                        PhysicalKey::Code(KeyCode::F6) => {
+                            self.handle_camera_bookmark(1, self.modifiers.shift_key())
+                        }
+                        PhysicalKey::Code(KeyCode::F7) => {
+                            self.handle_camera_bookmark(2, self.modifiers.shift_key())
+                        }
+                        PhysicalKey::Code(KeyCode::F8) => {
+                            self.handle_camera_bookmark(3, self.modifiers.shift_key())
                         }
                         PhysicalKey::Code(KeyCode::F9) => {
                             self.hud.reset_window_layout();

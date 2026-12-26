@@ -361,6 +361,14 @@ impl SunMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraBookmark {
+    pub focus_dir: glam::Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub dist: f32,
+}
+
 pub struct HudState {
     pub speed: u32,
     pub last_speed: u32,
@@ -382,6 +390,10 @@ pub struct HudState {
     pub overview_tab: OverviewTab,
     /// M16 P2: cycles through built instances when clicking [Locate].
     pub locate_building_idx: usize,
+    pub camera_bookmarks: [Option<CameraBookmark>; 4],
+    pub bookmark_save_request: Option<usize>,
+    pub bookmark_recall_request: Option<usize>,
+    pub building_focus_cursor: usize,
     /// App consumes + clears (New Seed request).
     pub new_planet: bool,
     /// M22: app consumes + clears — boot a fresh planet of this class
@@ -2448,6 +2460,41 @@ pub fn draw(
                 if ui.small_button("Home (colony)").clicked() {
                     st.home_request = true;
                 }
+                ui.horizontal(|ui| {
+                    ui.label("Views:");
+                    for slot in 0..4 {
+                        let saved = st.camera_bookmarks[slot].is_some();
+                        let (fill, text_col) = if saved {
+                            (
+                                Color32::from_rgb(20, 75, 95),
+                                Color32::from_rgb(130, 245, 255),
+                            )
+                        } else {
+                            (
+                                Color32::from_rgb(28, 34, 44),
+                                Color32::from_rgb(145, 160, 180),
+                            )
+                        };
+                        let resp = ui.add(
+                            egui::Button::new(
+                                RichText::new(format!("[{}]", slot + 1))
+                                    .color(text_col)
+                                    .size(10.0),
+                            )
+                            .fill(fill),
+                        )
+                        .on_hover_text("LMB: fly to saved view (or save if empty) | RMB: overwrite bookmark | F5-F8 / Shift+F5-F8");
+                        if resp.clicked() {
+                            if saved {
+                                st.bookmark_recall_request = Some(slot);
+                            } else {
+                                st.bookmark_save_request = Some(slot);
+                            }
+                        } else if resp.secondary_clicked() {
+                            st.bookmark_save_request = Some(slot);
+                        }
+                    }
+                });
             });
         });
 
@@ -4585,6 +4632,10 @@ impl Default for HudState {
             overview_open: false,
             overview_tab: OverviewTab::default(),
             locate_building_idx: 0,
+            camera_bookmarks: [None; 4],
+            bookmark_save_request: None,
+            bookmark_recall_request: None,
+            building_focus_cursor: 0,
             new_planet: false,
             new_themed_planet: None,
             next_planet_theme: None,
@@ -4709,6 +4760,83 @@ mod tests {
         assert!(st.auto_recruit);
         assert!(!st.follow_ai);
         assert!(st.optimal_thought.is_empty());
+    }
+
+    #[test]
+    fn camera_bookmarks_default_and_cities_views_are_ascii() {
+        let st = HudState::default();
+        assert!(st.camera_bookmarks == [None; 4]);
+        assert!(st.bookmark_save_request.is_none());
+        assert!(st.bookmark_recall_request.is_none());
+        assert_eq!(st.building_focus_cursor, 0);
+
+        let colony = Colony::new(11);
+        let mut st = HudState::default();
+        let cam = crate::render::camera::OrbitCamera::default();
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            ctx.begin_pass(input());
+            draw(&ctx, &colony, &mut st, cam.dist, cam.focus_dir, &cam, None);
+            let _ = ctx.end_pass();
+        }
+        ctx.begin_pass(input());
+        draw(&ctx, &colony, &mut st, cam.dist, cam.focus_dir, &cam, None);
+        let out = ctx.end_pass();
+        let mut text = Vec::new();
+        for shape in &out.shapes {
+            collect_inspector_text(&shape.shape, &mut text);
+        }
+        let rendered = text.join("\n");
+        let views = "Views:\n[1]\n[2]\n[3]\n[4]";
+        assert!(rendered.contains(views), "missing bookmark row: {rendered}");
+        assert!(views.is_ascii());
+    }
+
+    #[test]
+    fn overview_focus_only_renders_for_discovered_buildings() {
+        let mut colony = Colony::new(11);
+        colony.buildings.clear();
+        colony.discovered.fill(0);
+        let hidden = TileCoord::new(crate::voxel::Face::NegY, 0, 0);
+        colony.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::WoodStorage,
+            tile: hidden,
+        });
+        let mut st = HudState::default();
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                [800.0, 600.0].into(),
+            )),
+            ..Default::default()
+        };
+        let render = |colony: &Colony, st: &mut HudState| {
+            let mut first = ctx.run_ui(input(), |ui| {
+                overview::overview_buildings_tab(ui, colony, st);
+            });
+            first.textures_delta.clear();
+            let out = ctx.run_ui(input(), |ui| {
+                overview::overview_buildings_tab(ui, colony, st);
+            });
+            let mut text = Vec::new();
+            for shape in &out.shapes {
+                collect_inspector_text(&shape.shape, &mut text);
+            }
+            text.join("\n")
+        };
+        assert!(!render(&colony, &mut st).contains("[Focus]"));
+
+        colony.discovered[hidden.index()] = 255;
+        let rendered = render(&colony, &mut st);
+        assert_eq!(rendered.matches("[Focus]").count(), 1, "{rendered}");
     }
 
     #[test]
