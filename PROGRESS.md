@@ -888,3 +888,14 @@ GPU/runtime modes were not run while the local LLM service was active.
   - Extended `OrbitCamera` to continuous `16..2400` zoom (`FAR_PLANE = 18000`) with smooth `system_offset` tracking, rendering the live 360° voxel planet at `Vec3::ZERO` intact inside its real 3D orbit alongside the central star, Dyson Ring, freighters, orbital rings, and all 6 other 3D planets in ONE unified render pass — zero scene cut!
   - Click any planet at system altitude to focus it, and scroll IN (or click `[Zoom Down to Surface]`) to descend seamlessly onto ANY planet's live 360° voxel surface (auto-saving colonized worlds) and zoom smoothly back out into the exact same intact star system.
 - **Final Gates**: `git diff --check` clean; `cargo clippy --all-targets -- -D warnings` 0 warnings; `cargo test --release` **322 passed, 0 failed, 1 ignored**; `cargo build --release` clean; `--render-test` **14/14 PNGs PASS** (including visually verified `zoom_05_globe_260.png` and `seamless_zoom_900.png`); `--soak-space --max-ticks 4800 --threads 16` **15/16 LAUNCHED (12/12 Terran 100%, 5/5 biomes, median 1760 ticks)**. Pushed to `origin/main`.
+
+
+## Milestone 35 — Observer Probes, Uncharted Star-System Exploration & Pristine Planet Inspection — DONE
+
+- **Uncharted Star System & Observer Probes** (`src/sim/mod.rs`, `src/render/galaxy.rs`, `src/render/entities.rs`, `src/render/hud.rs`, `src/main.rs`):
+  - Only the starting homeworld begins surveyed (`surveyed: true`); all other planets start `UNCHARTED` (`???` Biome/Ocean/Iron/Crystal/Hazards/Export/Relic) and remain shrouded in their 3D cloud-fog globe until scanned.
+  - Unlocked **Observer Probes** mid-game (`Tech::Metallurgy` + `Building::ResearchLab`, cost `4 IronIngot + 4 StoneBrick` — well before Starship Stage 4).
+  - Clicking **`[Launch Observer Probe]`** or **`[Send Auto-Observer]`** launches a glowing electric-cyan 3D Observer Probe along a dashed telemetry arc across the unified star system (~7 s flight); on arrival, plays `DiscoveryChime`, marks the world surveyed, reveals its full Survey Card & pristine 360° surface, and awards `+25 Science`.
+- **Effortless Zoom-In Inspection & Startup UX** (`src/main.rs`, `src/render/hud.rs`, `src/render/galaxy.rs`):
+  - Fixed the zoom-in handoff threshold (`dist < 500` with hover-pick fallback) and added lossless homeworld stashing so zooming into any uncolonized planet renders a pristine read-only 360° world with zero bots/buildings; defaulted `rivals_enabled: false` (1-click toggleable) and `follow_ai: false` on startup.
+- **Gates**: `cargo clippy --all-targets -- -D warnings` 0 warnings; `render::galaxy` 11/11 + `render::hud` 20/20 passing; `cargo build --release` clean; `--render-test` 14/14 PNGs PASS. Pushed to `origin/main`.

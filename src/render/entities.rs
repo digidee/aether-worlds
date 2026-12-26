@@ -3291,6 +3291,46 @@ pub fn build_galaxy_empire_instances(
         ));
     }
 
+    for (pos, forward) in system.probe_positions(time) {
+        let fwd = forward.normalize_or(Vec3::Z);
+        let radial = pos.normalize_or(Vec3::Y);
+        let right = fwd.cross(radial).normalize_or(Vec3::X);
+        let up = right.cross(fwd).normalize_or(Vec3::Y);
+        let frame = Mat4::from_translation(pos) * Mat4::from_mat3(Mat3::from_cols(right, up, fwd));
+
+        out.push(voyage_cube(
+            frame * Mat4::from_scale(Vec3::new(1.25, 0.22, 1.55)),
+            [0.96, 0.91, 0.74],
+            [0.32, 0.25, 0.10],
+        ));
+        out.push(voyage_cube(
+            frame
+                * Mat4::from_translation(Vec3::new(0.0, 0.20, -0.15))
+                * Mat4::from_scale(Vec3::new(0.70, 0.18, 0.85)),
+            [0.25, 0.95, 1.0],
+            [0.35, 1.45, 1.80],
+        ));
+        for side in [-1.0, 1.0] {
+            out.push(voyage_cube(
+                frame
+                    * Mat4::from_translation(Vec3::new(side * 1.55, 0.0, 0.0))
+                    * Mat4::from_scale(Vec3::new(2.25, 0.10, 0.85)),
+                [0.16, 0.65, 0.90],
+                [0.20, 1.25, 1.65],
+            ));
+        }
+        for (i, distance) in [1.7, 2.6, 3.5].into_iter().enumerate() {
+            let glow = 2.1 - i as f32 * 0.45;
+            out.push(voyage_cube(
+                frame
+                    * Mat4::from_translation(Vec3::new(0.0, 0.0, -distance))
+                    * Mat4::from_scale(Vec3::splat(0.30 - i as f32 * 0.05)),
+                [0.25, 0.95, 1.0],
+                [0.25 * glow, 0.85 * glow, glow],
+            ));
+        }
+    }
+
     for ship in system.freighter_ships(time) {
         let color = ship.color;
         let tint = [

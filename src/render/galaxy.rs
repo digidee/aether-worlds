@@ -62,8 +62,17 @@ pub struct GalaxyPlanet {
     pub crystal_richness: u8,
     pub hazards: String,
     pub colonized: bool,
+    pub surveyed: bool,
     pub is_current: bool,
     pub owner: Faction,
+}
+
+#[derive(Clone, Debug)]
+pub struct ObserverProbe {
+    pub from_idx: usize,
+    pub to_idx: usize,
+    pub elapsed: f32,
+    pub duration: f32,
 }
 
 #[allow(dead_code)]
@@ -82,6 +91,7 @@ pub struct GalaxySystem {
     pub star_name: String,
     pub star_radius: f32,
     pub planets: Vec<GalaxyPlanet>,
+    pub probes: Vec<ObserverProbe>,
     pub viewed_planet_idx: usize,
     pub rivals_enabled: bool,
     pub solaris_dyson: u32,
@@ -145,6 +155,7 @@ fn candidate(base_seed: u64, id: usize, theme: PlanetTheme, radius: f32) -> Gala
         crystal_richness,
         hazards: hazards.to_string(),
         colonized: false,
+        surveyed: false,
         is_current: false,
         owner: Faction::Neutral,
     }
@@ -163,6 +174,7 @@ impl GalaxySystem {
         current.planet_radius = 12.5;
         current.orbit_inclination = rng.range(-0.025, 0.025);
         current.colonized = true;
+        current.surveyed = true;
         current.is_current = true;
         current.owner = Faction::Player;
 
@@ -201,6 +213,7 @@ impl GalaxySystem {
             star_name: "Aether Sun".to_string(),
             star_radius: 26.0,
             planets,
+            probes: Vec::new(),
             viewed_planet_idx: 0,
             rivals_enabled: false,
             solaris_dyson: 1,
@@ -257,6 +270,7 @@ impl GalaxySystem {
         }
         planet.owner = Faction::Player;
         planet.colonized = true;
+        planet.surveyed = true;
         Ok(format!("Integrated {} into your Dynasty!", planet.name))
     }
 
@@ -280,6 +294,77 @@ impl GalaxySystem {
             .iter()
             .position(|planet| planet.is_current)
             .expect("galaxy system has a current planet")
+    }
+
+    pub fn probe_en_route(&self, to_idx: usize) -> Option<f32> {
+        self.probes
+            .iter()
+            .find(|probe| probe.to_idx == to_idx)
+            .map(|probe| (probe.elapsed / probe.duration).clamp(0.0, 1.0))
+    }
+
+    pub fn nearest_uncharted_planet(&self) -> Option<usize> {
+        let origin = self.planet_pos(self.current_planet_idx(), 0.0);
+        self.planets
+            .iter()
+            .enumerate()
+            .filter(|(idx, planet)| !planet.surveyed && self.probe_en_route(*idx).is_none())
+            .min_by(|(_, a), (_, b)| {
+                Self::position(a, 0.0)
+                    .distance(origin)
+                    .total_cmp(&Self::position(b, 0.0).distance(origin))
+            })
+            .map(|(idx, _)| idx)
+    }
+
+    pub fn launch_observer(&mut self, to_idx: usize) -> Result<String, String> {
+        let Some(planet) = self.planets.get(to_idx) else {
+            return Err("Planet not found".to_string());
+        };
+        if planet.surveyed {
+            return Err("Planet is already surveyed".to_string());
+        }
+        if self.probe_en_route(to_idx).is_some() {
+            return Err("Observer Probe already en route".to_string());
+        }
+        self.probes.push(ObserverProbe {
+            from_idx: self.current_planet_idx(),
+            to_idx,
+            elapsed: 0.0,
+            duration: 7.0,
+        });
+        Ok(planet.name.clone())
+    }
+
+    pub fn tick_probes(&mut self, dt: f32) -> Vec<(usize, String)> {
+        for probe in &mut self.probes {
+            probe.elapsed += dt;
+        }
+        let mut completed = Vec::new();
+        self.probes.retain(|probe| {
+            if probe.elapsed < probe.duration {
+                return true;
+            }
+            if let Some(planet) = self.planets.get_mut(probe.to_idx) {
+                planet.surveyed = true;
+                completed.push((probe.to_idx, planet.name.clone()));
+            }
+            false
+        });
+        completed
+    }
+
+    pub fn probe_positions(&self, time: f32) -> Vec<(Vec3, Vec3)> {
+        self.probes
+            .iter()
+            .map(|probe| {
+                flight_arc(
+                    self.planet_pos(probe.from_idx, time),
+                    self.planet_pos(probe.to_idx, time),
+                    probe.elapsed / probe.duration,
+                )
+            })
+            .collect()
     }
 
     pub fn set_viewed_planet(&mut self, idx: usize) {
@@ -366,6 +451,7 @@ impl GalaxySystem {
         self.planets[old].colonized = true;
         self.planets[dest_idx].is_current = true;
         self.planets[dest_idx].colonized = true;
+        self.planets[dest_idx].surveyed = true;
         self.planets[dest_idx].owner = Faction::Player;
         self.viewed_planet_idx = self.current_planet_idx();
 
@@ -523,6 +609,14 @@ impl GalaxySystem {
                 self.planet_pos(current_idx, time),
                 self.planet_pos(dest_idx, time),
                 [1.0, 0.78, 0.20, 1.0],
+            );
+        }
+        for probe in &self.probes {
+            push_dashed_arc(
+                &mut vertices,
+                self.planet_pos(probe.from_idx, time),
+                self.planet_pos(probe.to_idx, time),
+                [0.25, 0.95, 1.0, 0.85],
             );
         }
         if dyson_nodes > 0 {
@@ -752,6 +846,25 @@ mod tests {
         assert!((a.planets[0].orbit_radius - 105.0).abs() < 0.001);
         assert!((a.planets[0].planet_radius - 12.5).abs() < 0.001);
         assert!(a.planets.iter().skip(1).all(|planet| !planet.colonized));
+    }
+
+    #[test]
+    fn observer_probes_survey_uncharted_planets() {
+        let mut system = system();
+        assert!(system.planets[0].surveyed);
+        assert!(system.planets.iter().skip(1).all(|planet| !planet.surveyed));
+
+        let name = system.launch_observer(1).expect("launch observer");
+        assert_eq!(system.probes.len(), 1);
+        assert_eq!(system.probe_en_route(1), Some(0.0));
+        let positions = system.probe_positions(3.0);
+        assert_eq!(positions.len(), 1);
+        assert!(positions[0].0.is_finite() && positions[0].1.is_finite());
+
+        let completed = system.tick_probes(7.5);
+        assert_eq!(completed, vec![(1, name)]);
+        assert!(system.planets[1].surveyed);
+        assert!(system.probes.is_empty());
     }
 
     #[test]

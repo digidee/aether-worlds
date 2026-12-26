@@ -329,12 +329,12 @@ impl App {
             let mut preview = Colony::new_themed(target.seed, target.theme);
             preview.buildings.clear();
             preview.bots.clear();
-            preview.discovered.fill(255);
+            preview.discovered.fill(if target.surveyed { 255 } else { 0 });
             preview.fog_dirty = true;
             preview.sync_dynasty_from(&self.colony);
             self.colony = preview;
             self.hud.inspecting_planet =
-                Some((target.name.clone(), target.theme, target.owner));
+                Some((target.name.clone(), target.theme, target.owner, target.surveyed));
         } else if self
             .stashed_home_colony
             .as_ref()
@@ -879,6 +879,23 @@ impl App {
         let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
 
+        for (idx, name) in self.galaxy.tick_probes(dt) {
+            if let Some((_, home)) = self.stashed_home_colony.as_mut() {
+                home.tech.add_science(25);
+            } else {
+                self.colony.tech.add_science(25);
+            }
+            self.audio.trigger(audio::Sfx::DiscoveryChime);
+            println!("[OBSERVER] Surveyed {name}! (+25 Sci)");
+            if self.galaxy.viewed_planet_idx == idx {
+                self.colony.discovered.fill(255);
+                self.colony.fog_dirty = true;
+                if let Some(info) = self.hud.inspecting_planet.as_mut() {
+                    info.3 = true;
+                }
+            }
+        }
+
         // Animated camera targets (presets / fly-to / follow).
         self.cam.tick(dt);
         // M22 Pass B: advance the smooth tile-to-tile bot glide with REAL
@@ -905,6 +922,31 @@ impl App {
         // Phase 2: galaxy navigation and destination selection requests.
         if std::mem::take(&mut self.hud.toggle_galaxy_request) && self.voyage.is_none() {
             self.toggle_galaxy_mode();
+        }
+        let auto_observer_target = if std::mem::take(&mut self.hud.auto_observer_request) {
+            self.galaxy.nearest_uncharted_planet()
+        } else {
+            None
+        };
+        if let Some(idx) = std::mem::take(&mut self.hud.launch_observer_request)
+            .or(auto_observer_target)
+        {
+            let result = if let Some((_, home)) = self.stashed_home_colony.as_mut() {
+                home.pay_observer_cost()
+            } else {
+                self.colony.pay_observer_cost()
+            };
+            let result = match result {
+                Ok(()) => self.galaxy.launch_observer(idx),
+                Err(msg) => Err(msg),
+            };
+            match result {
+                Ok(name) => {
+                    self.audio.trigger(audio::Sfx::RocketLaunch);
+                    println!("[OBSERVER] Launched Observer Probe to {name}");
+                }
+                Err(msg) => self.hud.build_reason = Some(msg),
+            }
         }
         if std::mem::take(&mut self.hud.exit_galaxy_request) {
             self.cam.zoom_preset(render::camera::PRESET_SURFACE);

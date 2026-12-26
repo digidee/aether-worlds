@@ -739,6 +739,8 @@ impl Colony {
     pub const DYSON_MAX_NODES: u32 = 24;
     pub const DYSON_NODE_COST: [(Resource, u32); 2] =
         [(Resource::IronIngot, 6), (Resource::AetherCell, 4)];
+    pub const OBSERVER_COST: [(Resource, u32); 2] =
+        [(Resource::IronIngot, 4), (Resource::StoneBrick, 4)];
     pub const FREIGHTER_DELIVERY_TICKS: u64 = 180;
 
     /// Whether a departed biome has unlocked this dynasty relic.
@@ -776,6 +778,31 @@ impl Colony {
         }
         self.dyson_nodes += 1;
         Ok(self.dyson_nodes)
+    }
+
+    pub fn can_launch_observer(&self) -> Result<(), String> {
+        if !self.tech.researched.contains(&Tech::Metallurgy) {
+            return Err("Research Metallurgy to unlock Observer Probes".to_string());
+        }
+        if !self
+            .buildings
+            .iter()
+            .any(|b| b.kind == Building::ResearchLab)
+        {
+            return Err("Build a ResearchLab to control Observer Probes".to_string());
+        }
+        if let Some(missing) = actions::resource_shortfall(self, &Self::OBSERVER_COST) {
+            return Err(missing);
+        }
+        Ok(())
+    }
+
+    pub fn pay_observer_cost(&mut self) -> Result<(), String> {
+        self.can_launch_observer()?;
+        for &(resource, amount) in &Self::OBSERVER_COST {
+            self.stockpile.remove(resource, amount);
+        }
+        Ok(())
     }
 
     pub fn biome_export_resource(theme: PlanetTheme) -> Resource {

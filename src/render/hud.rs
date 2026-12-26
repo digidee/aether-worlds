@@ -686,8 +686,11 @@ pub struct HudState {
     pub toggle_rivals_request: bool,
     pub sign_pact_request: Option<crate::render::galaxy::Faction>,
     pub annex_planet_request: Option<usize>,
+    pub launch_observer_request: Option<usize>,
+    pub auto_observer_request: bool,
     /// Uncolonized planet currently being surveyed up close (no bots/buildings).
-    pub inspecting_planet: Option<(String, PlanetTheme, crate::render::galaxy::Faction)>,
+    pub inspecting_planet:
+        Option<(String, PlanetTheme, crate::render::galaxy::Faction, bool)>,
     pub return_home_colony_request: bool,
     /// Track last viewport size so floating HUD windows auto-reflow to screen
     /// edges and fit the new height whenever the OS window is resized.
@@ -1106,6 +1109,18 @@ fn galaxy_hud(
                 ui.set_width(230.0);
                 ui.label(RichText::new("System Planets").strong().color(OV_CYAN));
                 for (idx, planet) in system.planets.iter().enumerate() {
+                    let biome_tag = if planet.surveyed {
+                        planet.theme.short_tag()
+                    } else {
+                        "???"
+                    };
+                    let survey_tag = if planet.surveyed {
+                        ""
+                    } else if system.probe_en_route(idx).is_some() {
+                        "[SCANNING]"
+                    } else {
+                        "[UNCHARTED]"
+                    };
                     let rival = system.rivals_enabled
                         && matches!(
                             planet.owner,
@@ -1126,10 +1141,11 @@ fn galaxy_hud(
                     };
                     let selected = selected_idx == Some(idx);
                     let row = format!(
-                        "{} {} {} {} {}",
+                        "{} {} {} {} {} {}",
                         planet.name,
-                        planet.theme.short_tag(),
+                        biome_tag,
                         marker,
+                        survey_tag,
                         faction_tag,
                         if selected { ">" } else { "" }
                     );
@@ -1147,6 +1163,17 @@ fn galaxy_hud(
                     {
                         st.select_galaxy_planet_request = Some(idx);
                     }
+                }
+                let auto_observer_enabled = system.nearest_uncharted_planet().is_some()
+                    && colony.can_launch_observer().is_ok();
+                if ui
+                    .add_enabled(
+                        auto_observer_enabled,
+                        egui::Button::new("[Send Auto-Observer]"),
+                    )
+                    .clicked()
+                {
+                    st.auto_observer_request = true;
                 }
             });
         });
@@ -1189,13 +1216,26 @@ fn galaxy_hud(
                     .corner_radius(5.0)
                     .inner_margin(3.0)
                     .show(ui, |ui| {
+                        let biome_tag = if planet.surveyed {
+                            planet.theme.short_tag()
+                        } else {
+                            "???"
+                        };
+                        let survey_tag = if planet.surveyed {
+                            ""
+                        } else if system.probe_en_route(idx).is_some() {
+                            "[SCANNING]"
+                        } else {
+                            "[UNCHARTED]"
+                        };
                         if ui
                             .add(
                                 egui::Button::new(
                                     RichText::new(format!(
-                                        "{}  {} {}",
+                                        "{}  {} {} {}",
                                         planet.name,
-                                        planet.theme.short_tag(),
+                                        biome_tag,
+                                        survey_tag,
                                         if rival {
                                             format!("[{}]", planet.owner.short_tag())
                                         } else {
@@ -1304,6 +1344,38 @@ fn galaxy_hud(
                         .color(theme_color(planet.theme))
                         .size(14.0),
                 );
+                if !planet.surveyed {
+                    ui.label(RichText::new("STATUS: UNCHARTED").color(OV_AMBER));
+                    ui.label("Biome: ???");
+                    ui.label("Ocean: ???");
+                    ui.label("Iron: ??? | Crystal: ???");
+                    ui.label("Hazards: ???");
+                    ui.label("Export: ???");
+                    ui.label("Dynasty Relic: ???");
+                    if let Some(progress) = system.probe_en_route(idx) {
+                        ui.add(
+                            egui::ProgressBar::new(progress)
+                                .fill(OV_CYAN)
+                                .text(format!("Observer Probe en route ({:.0}%)", progress * 100.0)),
+                        );
+                    } else {
+                        let observer_ready = colony.can_launch_observer();
+                        if ui
+                            .add_enabled(
+                                observer_ready.is_ok(),
+                                egui::Button::new(
+                                    "[Launch Observer Probe (4 IronIngot + 4 StoneBrick)]",
+                                ),
+                            )
+                            .clicked()
+                        {
+                            st.launch_observer_request = Some(idx);
+                        }
+                        if let Err(reason) = observer_ready {
+                            ui.label(RichText::new(reason).color(OV_AMBER));
+                        }
+                    }
+                } else {
                 ui.label(format!("Biome: {} - {}", planet.theme.name(), planet.theme.summary()));
                 ui.label(format!("Ocean Coverage: {}%", planet.ocean_pct));
                 ui.add(
@@ -1370,6 +1442,7 @@ fn galaxy_hud(
                     ))
                     .color(if unlocked { OV_GREEN } else { OV_AMBER }),
                 );
+                }
                 ui.separator();
                 if idx == system.viewed_planet_idx {
                     if ui.button("[Return to Surface]").clicked() {
@@ -1426,6 +1499,7 @@ fn inspection_hud(
     name: &str,
     theme: PlanetTheme,
     owner: crate::render::galaxy::Faction,
+    surveyed: bool,
 ) {
     ctx.root_ui(|ui| {
         bar_row(ui, |ui| {
@@ -1479,19 +1553,32 @@ fn inspection_hud(
                     ui.label(
                         RichText::new(format!(
                             "PLANET SURVEY: {name} ({}) -- {status}",
-                            theme.name()
+                            if surveyed { theme.name() } else { "???" }
                         ))
                         .strong()
                         .color(theme_color(theme))
                         .size(13.0),
                     );
-                    ui.label(
-                        RichText::new(format!(
-                            "Export: {export}  |  Dynasty Relic: {relic} ({bonus})  |  Scroll out for Galaxy View or press [H] to return home"
-                        ))
-                        .color(OV_TEXT)
-                        .size(10.5),
-                    );
+                    if surveyed {
+                        ui.label(
+                            RichText::new(format!(
+                                "Export: {export}  |  Dynasty Relic: {relic} ({bonus})  |  Scroll out for Galaxy View or press [H] to return home"
+                            ))
+                            .color(OV_TEXT)
+                            .size(10.5),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "Export: ???  |  Dynasty Relic: ???  |  Scroll out for Galaxy View or press [H] to return home",
+                            )
+                            .color(OV_TEXT)
+                            .size(10.5),
+                        );
+                        ui.label(RichText::new(
+                            "UNCHARTED -- Launch an Observer Probe from Galaxy View to scan this world",
+                        ).color(OV_AMBER));
+                    }
                 });
             });
         });
@@ -1524,8 +1611,8 @@ pub fn draw(
         galaxy_hud(ctx, colony, st, system, cam, orbit_cam);
         return;
     }
-    if let Some((name, theme, owner)) = st.inspecting_planet.clone() {
-        inspection_hud(ctx, st, &name, theme, owner);
+    if let Some((name, theme, owner, surveyed)) = st.inspecting_planet.clone() {
+        inspection_hud(ctx, st, &name, theme, owner, surveyed);
         return;
     }
     ctx.root_ui(|ui| {
@@ -6582,7 +6669,7 @@ impl Default for HudState {
             play_mode: PlayMode::SimOptimal,
             optimal_thought: String::new(),
             score_hist: score::ScoreHistory::default(),
-            follow_ai: true,
+            follow_ai: false,
             feed: Vec::new(),
             jump_request: None,
             recruit_request: None,
@@ -6641,6 +6728,8 @@ impl Default for HudState {
             toggle_rivals_request: false,
             sign_pact_request: None,
             annex_planet_request: None,
+            launch_observer_request: None,
+            auto_observer_request: false,
             inspecting_planet: None,
             return_home_colony_request: false,
             last_hud_size: egui::Vec2::ZERO,
@@ -6662,7 +6751,7 @@ mod tests {
         assert!(st.auto_build);
         assert!(st.auto_roads);
         assert!(st.auto_recruit);
-        assert!(st.follow_ai);
+        assert!(!st.follow_ai);
         assert!(st.optimal_thought.is_empty());
     }
 
