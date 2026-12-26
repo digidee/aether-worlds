@@ -756,9 +756,16 @@ fn sep(ui: &mut egui::Ui) {
     ui.label(RichText::new("|").color(Color32::from_rgb(90, 105, 125)));
 }
 
-/// Advance the displayed speed by one step, capped at the slider maximum.
-fn speed_plus_one(current: u32) -> u32 {
-    current.saturating_add(1).min(1000)
+const SPEED_MAX: u32 = 10;
+
+/// Step simulation speed down by 1x, floored at 1x.
+fn speed_step_down(current: u32) -> u32 {
+    current.saturating_sub(1).clamp(1, SPEED_MAX)
+}
+
+/// Step simulation speed up by 1x, capped at 10x.
+fn speed_step_up(current: u32) -> u32 {
+    current.saturating_add(1).clamp(1, SPEED_MAX)
 }
 
 /// Colored toggle button (active = amber). Returns the raw egui Response
@@ -1133,35 +1140,43 @@ pub fn draw(
         }
     });
 
-    // ---- top bar 2: pause + 1x..1000x log slider / 24h clock / era / night / mute / seed / play / auto ----
+    // ---- top bar 2: pause + 1x..10x minus/plus / 24h clock / era / night / mute / seed / play / auto ----
     bar_row(ui, |ui| {
-        ui.spacing_mut().slider_width = 62.0;
         ui.spacing_mut().item_spacing.x = 5.0;
         if ui.button(if st.speed == 0 { ">" } else { "||" }).clicked() {
             if st.speed == 0 {
-                st.speed = st.last_speed.max(1);
+                st.speed = st.last_speed.clamp(1, SPEED_MAX);
             } else {
-                st.last_speed = st.speed;
+                st.last_speed = st.speed.clamp(1, SPEED_MAX);
                 st.speed = 0;
             }
         }
-        let mut spd = if st.speed == 0 { st.last_speed.max(1) } else { st.speed };
-        let resp = ui.add(
-            egui::Slider::new(&mut spd, 1..=1000)
-                .logarithmic(true)
-                .suffix("x")
-                .clamping(egui::SliderClamping::Always),
-        );
-        if resp.changed() {
-            st.speed = spd;
-            st.last_speed = spd;
-        }
+        let spd = if st.speed == 0 {
+            st.last_speed.clamp(1, SPEED_MAX)
+        } else {
+            st.speed.clamp(1, SPEED_MAX)
+        };
         if ui
-            .small_button("+1")
-            .on_hover_text("Increase the displayed speed by 1x (maximum 1000x); resumes if paused")
+            .add_enabled(spd > 1, egui::Button::new("-").small())
+            .on_hover_text("Decrease simulation speed by 1x (minimum 1x)")
             .clicked()
         {
-            let next = speed_plus_one(spd);
+            let next = speed_step_down(spd);
+            st.speed = next;
+            st.last_speed = next;
+        }
+        let spd_col = if st.speed == 0 {
+            Color32::from_rgb(135, 145, 160)
+        } else {
+            Color32::from_rgb(230, 240, 255)
+        };
+        ui.label(RichText::new(format!("{spd:>2}x")).monospace().strong().color(spd_col));
+        if ui
+            .add_enabled(spd < SPEED_MAX, egui::Button::new("+").small())
+            .on_hover_text("Increase simulation speed by 1x (maximum 10x)")
+            .clicked()
+        {
+            let next = speed_step_up(spd);
             st.speed = next;
             st.last_speed = next;
         }
@@ -5730,11 +5745,15 @@ mod tests {
     }
 
     #[test]
-    fn speed_plus_one_steps_by_one_and_caps() {
-        assert_eq!(speed_plus_one(0), 1);
-        assert_eq!(speed_plus_one(1), 2);
-        assert_eq!(speed_plus_one(999), 1000);
-        assert_eq!(speed_plus_one(1000), 1000);
+    fn speed_step_buttons_clamp_to_1x_through_10x() {
+        assert_eq!(speed_step_down(0), 1);
+        assert_eq!(speed_step_down(1), 1);
+        assert_eq!(speed_step_down(5), 4);
+        assert_eq!(speed_step_down(10), 9);
+        assert_eq!(speed_step_up(0), 1);
+        assert_eq!(speed_step_up(1), 2);
+        assert_eq!(speed_step_up(9), 10);
+        assert_eq!(speed_step_up(10), 10);
     }
 
     /// M16 P2: HudState::default() initializes the overview state cleanly
