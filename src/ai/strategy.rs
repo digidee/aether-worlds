@@ -818,6 +818,79 @@ impl OptimalAgent {
             }
         }
 
+        // ---- 5. Phase 5 deep mining, after core industry and only when the
+        //      space program is not reserving materials. ----
+        let shafts_built = count(colony, Building::MineShaft);
+        let shafts_planned = colony.count_or_planned(Building::MineShaft);
+        let deep_miners = knowledge
+            .known_bots(&colony.bots)
+            .filter(|b| b.kind == BotKind::DeepMiner)
+            .count();
+        let deep_mining_ready = space_cost.is_empty()
+            && !space_supply_pending
+            && core_industry_ready
+            && count(colony, Building::Smelter) >= 1
+            && (colony.has_deep_core_boring() || count(colony, Building::AetherRefinery) >= 1);
+
+        // A. Link distant shafts through the planet core first.
+        if auto_build
+            && deep_mining_ready
+            && colony.has_deep_core_boring()
+            && colony.tools.effective() >= crate::sim::tools::TIER4
+            && crate::sim::actions::best_core_tunnel_pair(colony).is_some()
+        {
+            return OptimalDecision {
+                action: GameAction::QueueCoreTunnel,
+                reason: "Core Express: boring inter-city tunnel through planet core".to_string(),
+            };
+        }
+
+        // B. Spread MineShafts across the capital and a distant satellite.
+        if auto_build
+            && deep_mining_ready
+            && shafts_planned < cities.clamp(1, 2)
+            && colony.stockpile.get(Resource::IronIngot) >= 4
+            && colony.stockpile.get(Resource::StoneBrick) >= 8
+            && afford(colony, Building::MineShaft)
+        {
+            return OptimalDecision {
+                action: GameAction::PlaceBuilding(Building::MineShaft),
+                reason: format!(
+                    "Deep mining: building MineShaft #{}/{}",
+                    shafts_planned + 1,
+                    cities.clamp(1, 2)
+                ),
+            };
+        }
+
+        // C. Staff each built shaft with one DeepMiner.
+        if auto_recruit
+            && deep_mining_ready
+            && shafts_built >= 1
+            && deep_miners < shafts_built.min(2)
+            && recruit_afford(colony, BotKind::DeepMiner, known_bot_count, work_cap)
+        {
+            return OptimalDecision {
+                action: GameAction::RecruitBot(BotKind::DeepMiner),
+                reason: "Deep mining: recruiting DeepMiner for subterranean strata".to_string(),
+            };
+        }
+
+        // D. Queue underground excavation once a miner is ready.
+        if auto_build
+            && deep_mining_ready
+            && shafts_built >= 1
+            && deep_miners >= 1
+            && colony.tools.effective() >= crate::sim::tools::TIER1
+            && colony.dig_orders.len() < 4
+            && colony.core_tunnels.iter().all(|ct| ct.complete)
+        {
+            return OptimalDecision {
+                action: GameAction::QueueDeepDig,
+                reason: "Deep mining: queueing underground excavation zone".to_string(),
+            };
+        }
+
         // ---- 3b. WOOD-FIRST CORRIDOR: starter Wood is the early energy +
         //      plank backbone; once fewer than 4 Wood nodes remain AND wood
         //      is genuinely scarce, pave toward the nearest forest NOW
@@ -1092,6 +1165,101 @@ mod tests {
 
     fn boot() -> Colony {
         Colony::new(11)
+    }
+
+    #[test]
+    fn optimal_agent_adopts_deep_mining_and_core_express_when_unlocked() {
+        let mut c = boot();
+        c.discovered.fill(255);
+        c.blueprints.clear();
+        c.buildings.clear();
+        c.dig_orders.clear();
+        c.core_tunnels.clear();
+        c.stockpile.counts.clear();
+        for resource in Resource::ALL {
+            c.stockpile.add(resource, 100);
+        }
+        c.tech.researched.push(Tech::DeepCoreBoring);
+        c.tools.unlock_tier(crate::sim::tools::TIER4);
+        c.tools.crafted = crate::sim::tools::TIER4;
+        let satellite = TileCoord::new(crate::voxel::Face::NegY, 30, 30);
+        c.buildings.push(Placed {
+            kind: Building::ColonyCore,
+            tile: c.core_tile,
+        });
+        c.buildings.push(Placed {
+            kind: Building::CityHub,
+            tile: satellite,
+        });
+        for (kind, amount) in [
+            (Building::Sawmill, 2),
+            (Building::Workshop, 1),
+            (Building::StoneStorage, 2),
+            (Building::Stonecutter, 3),
+            (Building::ChargingStation, 2),
+            (Building::ResearchLab, 9),
+            (Building::OreStorage, 2),
+            (Building::Smelter, 3),
+            (Building::CrystalStorage, 2),
+            (Building::AetherRefinery, 2),
+            (Building::WoodStorage, 3),
+        ] {
+            for index in 0..amount {
+                c.buildings.push(Placed {
+                    kind,
+                    tile: crate::voxel::step_tile(c.core_tile, index + 1, 0),
+                });
+            }
+        }
+        while c.bots.len() < 20 {
+            let bot = c.bots[0].clone();
+            c.bots.push(bot);
+        }
+        for bot in &mut c.bots {
+            bot.kind = BotKind::Researcher;
+        }
+
+        assert_eq!(
+            OptimalAgent::decide_filtered_with_reason(&c, true, false, true).action,
+            GameAction::PlaceBuilding(Building::MineShaft)
+        );
+
+        let mut one_shaft = c.clone();
+        let shaft = crate::voxel::step_tile(one_shaft.core_tile, 20, 0);
+        one_shaft.buildings.push(Placed {
+            kind: Building::MineShaft,
+            tile: shaft,
+        });
+        one_shaft.blueprints.push(crate::sim::buildings::Blueprint {
+            tile: satellite,
+            kind: crate::sim::buildings::BlueprintKind::Build {
+                kind: Building::MineShaft,
+            },
+            progress: 0.0,
+        });
+        assert_eq!(
+            OptimalAgent::decide_filtered_with_reason(&one_shaft, true, false, true).action,
+            GameAction::RecruitBot(BotKind::DeepMiner)
+        );
+
+        let mut ready_to_dig = one_shaft.clone();
+        ready_to_dig.bots[0].kind = BotKind::DeepMiner;
+        assert_eq!(
+            OptimalAgent::decide_filtered_with_reason(&ready_to_dig, true, false, true).action,
+            GameAction::QueueDeepDig
+        );
+
+        let mut two_shafts = c.clone();
+        for tile in [crate::voxel::step_tile(two_shafts.core_tile, 20, 0), satellite] {
+            two_shafts.buildings.push(Placed {
+                kind: Building::MineShaft,
+                tile,
+            });
+        }
+        assert_eq!(
+            OptimalAgent::decide_filtered_with_reason(&two_shafts, true, false, true).action,
+            GameAction::QueueCoreTunnel
+        );
     }
 
     #[test]

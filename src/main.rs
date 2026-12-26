@@ -266,6 +266,7 @@ impl App {
         self.hud.selected_tile = None;
         self.hud.selected_bot = None;
         self.hud.highway_start = None;
+        self.hud.core_bore_start = None;
         self.hud.camera_bookmarks = [None; 4];
         self.hud.victory_modal_open = false;
         self.hud.victory_modal_shown = false;
@@ -459,7 +460,7 @@ impl App {
         match self.hud.tool {
             Tool::Inspect => None,
             // M20: the highway planner pins tiles (anchor ring FX); no ghost.
-            Tool::Highway => None,
+            Tool::Highway | Tool::DigDeep | Tool::CoreBore => None,
             Tool::Demolish => {
                 let occupied = r#terraform::building_at(&self.colony, hit.tile);
                 Some(GhostBox {
@@ -744,6 +745,79 @@ impl App {
                     }
                 }
             }
+            Tool::DigDeep => {
+                let radius = match self.hud.brush {
+                    Brush::B1 => 0,
+                    Brush::B3 => 1,
+                    Brush::B5 => 2,
+                };
+                let depth = self
+                    .hud
+                    .dig_depth
+                    .clamp(1, crate::voxel::MAX_UNDERGROUND_DEPTH);
+                let added = self.colony.add_dig_zone(hit.tile, radius, depth);
+                if added > 0 {
+                    self.note_action(
+                        &ActionResult {
+                            executed: true,
+                            label: format!("Queued {added} underground dig order(s) at D{depth}"),
+                            tile: Some(hit.tile),
+                            feed: Some(FeedKind::Build),
+                        },
+                        "[Manual]",
+                    );
+                }
+            }
+            Tool::CoreBore => {
+                let shaft = self
+                    .colony
+                    .mine_shafts()
+                    .into_iter()
+                    .filter(|&t| {
+                        self.colony.is_tile_discovered(t)
+                            && sim::pathfinding::heuristic(t, hit.tile) <= 2
+                    })
+                    .min_by_key(|&t| sim::pathfinding::heuristic(t, hit.tile));
+                match (shaft, self.hud.core_bore_start) {
+                    (None, _) => {
+                        self.hud.build_reason = Some(
+                            "Click a built MineShaft to link a Core Express Tunnel".into(),
+                        );
+                    }
+                    (Some(a), None) => {
+                        self.hud.core_bore_start = Some(a);
+                        self.hud.build_reason = Some(
+                            "CoreBore start pinned -> click destination MineShaft (Esc/RMB cancel)"
+                                .into(),
+                        );
+                    }
+                    (Some(b), Some(a)) => {
+                        match self.colony.queue_core_tunnel(a, b) {
+                            Ok(_) => {
+                                self.audio.trigger(audio::Sfx::TechUnlock);
+                                self.note_action(
+                                    &ActionResult {
+                                        executed: true,
+                                        label: format!(
+                                            "Core Express bore started: {} <-> {}",
+                                            a.face.name(),
+                                            b.face.name()
+                                        ),
+                                        tile: Some(a),
+                                        feed: Some(FeedKind::Tech),
+                                    },
+                                    "[Manual]",
+                                );
+                                self.hud.build_reason = None;
+                            }
+                            Err(msg) => {
+                                self.hud.build_reason = Some(msg);
+                            }
+                        }
+                        self.hud.core_bore_start = None;
+                    }
+                }
+            }
         }
     }
 
@@ -765,6 +839,19 @@ impl App {
             Tool::Tunnel => {
                 r#terraform::tunnel(&mut self.colony, hit.tile);
             }
+            Tool::DigDeep => {
+                let radius = match brush {
+                    Brush::B1 => 0,
+                    Brush::B3 => 1,
+                    Brush::B5 => 2,
+                };
+                let depth = self
+                    .hud
+                    .dig_depth
+                    .clamp(1, crate::voxel::MAX_UNDERGROUND_DEPTH);
+                self.colony.add_dig_zone(hit.tile, radius, depth);
+            }
+            Tool::CoreBore => {}
             _ => {}
         }
     }
@@ -2086,7 +2173,7 @@ impl App {
                 .and_then(|id| self.colony.bots.iter().find(|b| b.id == id).map(|b| b.tile))
         });
         // M20: pulsing cyan-gold anchor ring on the pinned highway start.
-        renderer.highway_anchor = self.hud.highway_start;
+        renderer.highway_anchor = self.hud.highway_start.or(self.hud.core_bore_start);
         // M22 Pass B: live highway hover preview instances (alongside the
         // pinned start anchor).
         renderer.highway_preview = self.highway_preview.clone();
@@ -2290,8 +2377,11 @@ impl ApplicationHandler for App {
                         self.hud.overview_open = false;
                         self.hud.evo_graph_open = false;
                         self.hud.victory_modal_open = false;
-                    } else if self.hud.highway_start.is_some() {
+                    } else if self.hud.highway_start.is_some()
+                        || self.hud.core_bore_start.is_some()
+                    {
                         self.hud.highway_start = None;
+                        self.hud.core_bore_start = None;
                         self.hud.build_reason = None;
                     } else if self.hud.selected_building.is_some()
                         || self.hud.selected_tile.is_some()
@@ -2329,6 +2419,15 @@ impl ApplicationHandler for App {
                         PhysicalKey::Code(KeyCode::Digit6) => {
                             self.hud.tool = Tool::Highway;
                             self.hud.build_reason = None;
+                        }
+                        PhysicalKey::Code(KeyCode::Digit7) => {
+                            self.hud.tool = Tool::DigDeep;
+                            self.hud.highway_start = None;
+                            self.hud.core_bore_start = None;
+                        }
+                        PhysicalKey::Code(KeyCode::Digit8) => {
+                            self.hud.tool = Tool::CoreBore;
+                            self.hud.highway_start = None;
                         }
                         PhysicalKey::Code(KeyCode::KeyB) => self.hud.brush = self.hud.brush.next(),
                         PhysicalKey::Code(KeyCode::Tab) => {
@@ -2574,9 +2673,12 @@ impl ApplicationHandler for App {
                 let pressed = state == ElementState::Pressed;
                 if button == winit::event::MouseButton::Right {
                     self.right_down = pressed;
-                    // M20: RMB cancels a pinned highway start.
-                    if pressed && self.hud.highway_start.is_some() {
+                    // M20: RMB cancels a pinned highway or core bore start.
+                    if pressed
+                        && (self.hud.highway_start.is_some() || self.hud.core_bore_start.is_some())
+                    {
                         self.hud.highway_start = None;
+                        self.hud.core_bore_start = None;
                         self.hud.build_reason = None;
                     }
                 }

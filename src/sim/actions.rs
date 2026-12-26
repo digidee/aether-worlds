@@ -47,6 +47,10 @@ pub enum GameAction {
     /// M21: queue the next Colony Starship stage (paid upfront) on the
     /// built Launchpad tile.
     BuildRocketStage,
+    /// Phase 5: queue underground dig orders around a built MineShaft at a mineable depth.
+    QueueDeepDig,
+    /// Phase 5: queue a Planetary Core Express Tunnel linking two distant MineShafts.
+    QueueCoreTunnel,
 }
 
 impl GameAction {
@@ -369,6 +373,8 @@ pub fn apply_action(colony: &mut Colony, action: &GameAction) -> ActionResult {
         GameAction::PlaceBuilding(kind) => place_building(colony, *kind),
         GameAction::PlaceRoad => place_road(colony),
         GameAction::BuildRocketStage => build_rocket_stage(colony),
+        GameAction::QueueDeepDig => queue_deep_dig(colony),
+        GameAction::QueueCoreTunnel => queue_core_tunnel_action(colony),
     }
 }
 
@@ -725,6 +731,93 @@ fn find_city_site(colony: &mut Colony) -> Option<TileCoord> {
     Some(tile)
 }
 
+fn queue_deep_dig(colony: &mut Colony) -> ActionResult {
+    let shafts: Vec<TileCoord> = colony
+        .mine_shafts()
+        .into_iter()
+        .filter(|&tile| colony.is_tile_discovered(tile))
+        .collect();
+    if shafts.is_empty() {
+        return fail("QueueDeepDig needs a built MineShaft".into());
+    }
+    let tier = colony.tools.effective();
+    let depths: &[u8] = match tier {
+        0 => return fail("QueueDeepDig needs WoodPick (Tier 1+)".into()),
+        1 => &[1, 2],
+        2 => &[3, 4],
+        3 => &[5, 6],
+        _ => &[6, 5, 4, 3, 2, 1],
+    };
+    for shaft in shafts {
+        for &depth in depths {
+            let before = colony.dig_orders.len();
+            let added = colony.add_dig_zone(shaft, 1, depth);
+            let mineable = colony.dig_orders[before..].iter().any(|order| {
+                crate::sim::tools::ToolInventory::can_mine_at_depth(
+                    tier,
+                    colony.world.underground_block(order.tile, order.depth),
+                    order.depth,
+                )
+            });
+            if mineable {
+                return ok(
+                    format!("Queued {added} deep dig order(s) at depth {depth}"),
+                    Some(shaft),
+                    FeedKind::Build,
+                );
+            }
+            colony.dig_orders.truncate(before);
+        }
+    }
+    fail("No mineable deep dig orders around a MineShaft".into())
+}
+
+pub fn best_core_tunnel_pair(colony: &Colony) -> Option<(TileCoord, TileCoord)> {
+    let shafts: Vec<TileCoord> = colony
+        .mine_shafts()
+        .into_iter()
+        .filter(|&tile| colony.is_tile_discovered(tile))
+        .collect();
+    let mut best = None;
+    for (index, &a) in shafts.iter().enumerate() {
+        for &b in &shafts[index + 1..] {
+            if colony.can_queue_core_tunnel(a, b).is_err() {
+                continue;
+            }
+            let same = colony.same_component(a, b);
+            let distance = crate::sim::pathfinding::heuristic(a, b);
+            let better = best.is_none_or(|(old_a, old_b): (TileCoord, TileCoord)| {
+                let old_same = colony.same_component(old_a, old_b);
+                (!same && old_same)
+                    || (same == old_same
+                        && distance > crate::sim::pathfinding::heuristic(old_a, old_b))
+            });
+            if better {
+                best = Some((a, b));
+            }
+        }
+    }
+    best
+}
+
+fn queue_core_tunnel_action(colony: &mut Colony) -> ActionResult {
+    let Some((a, b)) = best_core_tunnel_pair(colony) else {
+        return fail("QueueCoreTunnel needs two valid built MineShafts".into());
+    };
+    match colony.queue_core_tunnel(a, b) {
+        Ok(_) => ok(
+            format!(
+                "Core Express bore started: {} <-> {}",
+                a.face.name(),
+                b.face.name()
+            ),
+            Some(a),
+            FeedKind::Tech,
+        ),
+        Err(label) => fail(label),
+    }
+}
+
 fn place_building(colony: &mut Colony, kind: Building) -> ActionResult {
     // Tech gate + cost first (never search for a pad when unaffordable).
     if let Some(g) = kind.tech_gate()
@@ -811,7 +904,29 @@ fn place_building(colony: &mut Colony, kind: Building) -> ActionResult {
         // M21: the Launchpad site goes near the CAPITAL (rings 2..=12,
         // flat dry tile); every other building keeps the standard pad
         // search.
-        let tile = if kind == Building::Launchpad {
+        let tile = if kind == Building::MineShaft {
+            let has_shaft_near = |colony: &Colony, hub: TileCoord| {
+                colony.buildings.iter().any(|building| {
+                    building.kind == Building::MineShaft
+                        && colony.is_tile_discovered(building.tile)
+                        && crate::sim::pathfinding::heuristic(building.tile, hub) <= 12
+                }) || colony.blueprints.iter().any(|blueprint| {
+                    colony.is_tile_discovered(blueprint.tile)
+                        && matches!(blueprint.kind, BlueprintKind::Build { kind: Building::MineShaft })
+                        && crate::sim::pathfinding::heuristic(blueprint.tile, hub) <= 12
+                })
+            };
+            let hub = std::iter::once(colony.core_tile)
+                .chain(colony.city_hubs())
+                .find(|&hub| colony.is_tile_discovered(hub) && !has_shaft_near(colony, hub));
+            match hub
+                .and_then(|hub| find_pad_from(colony, hub, 2..=10))
+                .or_else(|| find_pad(colony, kind))
+            {
+                Some(t) => t,
+                None => return fail(format!("No valid pad for {}", kind.name())),
+            }
+        } else if kind == Building::Launchpad {
             match find_pad_from(colony, colony.core_tile, 2..=12) {
                 Some(t) => t,
                 None => return fail(format!("No clear land near capital for {}", kind.name())),
@@ -2674,6 +2789,37 @@ mod tests {
 
     fn boot() -> Colony {
         Colony::new(11)
+    }
+
+    #[test]
+    fn phase5_deep_dig_and_core_tunnel_actions_execute() {
+        let mut c = boot();
+        c.discovered.fill(255);
+        c.dig_orders.clear();
+        c.tools.unlock_tier(crate::sim::tools::TIER4);
+        c.tools.crafted = crate::sim::tools::TIER4;
+        c.tech.researched.push(crate::sim::tech::Tech::DeepCoreBoring);
+        c.stockpile.add(Resource::IronIngot, 20);
+        c.stockpile.add(Resource::AetherCell, 4);
+        let shaft_a = crate::voxel::step_tile(c.core_tile, 2, 0);
+        let shaft_b = TileCoord::new(crate::voxel::Face::NegY, 30, 30);
+        for shaft in [shaft_a, shaft_b] {
+            c.buildings.push(crate::sim::buildings::Placed {
+                kind: Building::MineShaft,
+                tile: shaft,
+            });
+        }
+        c.world.underground.overrides.insert(
+            (shaft_a, 6),
+            crate::voxel::UndergroundCell::Solid(crate::voxel::block::Block::Uranium),
+        );
+
+        let dig = apply_action(&mut c, &GameAction::QueueDeepDig);
+        assert!(dig.executed, "{}", dig.label);
+        assert!(c.dig_orders.iter().any(|order| order.depth == 6));
+        let tunnel = apply_action(&mut c, &GameAction::QueueCoreTunnel);
+        assert!(tunnel.executed, "{}", tunnel.label);
+        assert_eq!(c.core_tunnels.len(), 1);
     }
 
     #[test]

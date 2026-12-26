@@ -358,7 +358,20 @@ pub(super) fn globe_minimap_card(
                     } else {
                         Color32::from_rgb(165, 215, 185)
                     };
+                    let shafts = colony.mine_shafts().len();
+                    let deep_bots = colony.bots.iter().filter(|b| b.depth >= 1).count();
+                    let core_done = colony.core_tunnels.iter().filter(|ct| ct.complete).count();
+                    let core_total = colony.core_tunnels.len();
                     ui.label(RichText::new(badge).color(badge_col).size(10.0));
+                    if shafts > 0 || deep_bots > 0 || core_total > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "Shafts:{shafts} Deep:{deep_bots} Core:{core_done}/{core_total}"
+                            ))
+                            .color(Color32::from_rgb(90, 220, 255))
+                            .size(9.5),
+                        );
+                    }
                     ui.with_layout(egui::Layout::right_to_left(Align::RIGHT), |ui| {
                         let lbl = if st.minimap_open { "[-]" } else { "[+]" };
                         if ui.small_button(lbl).clicked() {
@@ -479,6 +492,35 @@ pub(super) fn globe_minimap_card(
                         fill,
                         Stroke::new(1.0, Color32::from_rgb(10, 14, 22)),
                     ));
+                }
+
+                // Phase 5: discovered MineShafts and their underground chords.
+                for ct in &colony.core_tunnels {
+                    if !colony.is_tile_discovered(ct.shaft_a)
+                        || !colony.is_tile_discovered(ct.shaft_b)
+                    {
+                        continue;
+                    }
+                    let col = if ct.complete {
+                        Color32::from_rgb(50, 235, 255)
+                    } else {
+                        Color32::from_rgb(255, 175, 65)
+                    };
+                    painter.line_segment(
+                        [to_pos(tile_normal(ct.shaft_a)), to_pos(tile_normal(ct.shaft_b))],
+                        Stroke::new(1.5, col),
+                    );
+                }
+                for shaft in colony
+                    .mine_shafts()
+                    .into_iter()
+                    .filter(|&t| colony.is_tile_discovered(t))
+                {
+                    painter.rect_filled(
+                        egui::Rect::from_center_size(to_pos(tile_normal(shaft)), Vec2::splat(4.0)),
+                        0.0,
+                        Color32::from_rgb(245, 185, 60),
+                    );
                 }
 
                 // M19 Pass B: the Rally Banner — bright magenta-gold diamond
@@ -647,6 +689,13 @@ pub(super) fn globe_minimap_card(
                         };
                         painter.circle_filled(p, 3.6, Color32::from_rgb(8, 12, 18));
                         painter.circle_filled(p, 2.5, col);
+                        if b.depth >= 1 {
+                            painter.circle_stroke(
+                                p,
+                                5.6,
+                                Stroke::new(1.2, Color32::from_rgb(50, 235, 255)),
+                            );
+                        }
                         if stopped {
                             painter.circle_stroke(p, 4.8, Stroke::new(1.1, Color32::from_rgb(255, 110, 65)));
                         }
@@ -881,13 +930,14 @@ pub(super) fn globe_minimap_card(
                         .chars()
                         .map(|c| if c.is_ascii() { c } else { '?' })
                         .collect();
-                    Some((
-                        p,
-                        format!(
-                            "Bot #{} {} | Gen {} | {}%",
-                            b.id, species, b.generation, eng_pct
-                        ),
-                    ))
+                    let mut label = format!(
+                        "Bot #{} {} | Gen {} | {}%",
+                        b.id, species, b.generation, eng_pct
+                    );
+                    if b.depth >= 1 {
+                        label.push_str(&format!(" D{}", b.depth));
+                    }
+                    Some((p, label))
                 } else {
                     None
                 };

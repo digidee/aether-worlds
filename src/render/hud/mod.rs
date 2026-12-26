@@ -50,6 +50,8 @@ pub enum Tool {
     Demolish,
     /// M20: point-to-point smart highway planner (pin start, click goal).
     Highway,
+    DigDeep,
+    CoreBore,
     Build(Building),
 }
 
@@ -62,6 +64,8 @@ impl Tool {
             Tool::Tunnel => "Tunnel",
             Tool::Demolish => "Demolish",
             Tool::Highway => "Highway",
+            Tool::DigDeep => "DigDeep",
+            Tool::CoreBore => "CoreBore",
             Tool::Build(k) => k.name(),
         }
     }
@@ -74,6 +78,8 @@ impl Tool {
             Tool::Tunnel => "4",
             Tool::Demolish => "5",
             Tool::Highway => "6",
+            Tool::DigDeep => "7",
+            Tool::CoreBore => "8",
             Tool::Build(_) => "B",
         }
     }
@@ -90,6 +96,12 @@ impl Tool {
             Tool::Demolish => "Demolish [5]: Remove a building or cancel a blueprint (full cost refund)",
             Tool::Highway => {
                 "Highway [6]: Click start -> click destination to auto-plan roads/bridges/cuts (3.0x speed, 0.45x drain!)"
+            }
+            Tool::DigDeep => {
+                "DigDeep [7]: Click/drag to queue underground excavation at selected Depth (1-6)"
+            }
+            Tool::CoreBore => {
+                "CoreBore [8]: Click MineShaft A -> click MineShaft B to bore a Planetary Core Express Tunnel (needs Deep Core Boring + AetherBore)"
             }
             Tool::Build(_) => "",
         }
@@ -127,7 +139,7 @@ const RATE_RESOURCES: [Resource; 8] = [
 /// Buildable structures shown in the dock (M16 P2 progression order +
 /// M15 CityHub + M15 P3 Charger + M21 Age V Launchpad; surface-only, no
 /// MineLift).
-pub const BUILD_ROW: [Building; 15] = [
+pub const BUILD_ROW: [Building; 16] = [
     Building::WoodStorage,
     Building::Sawmill,
     Building::Workshop,
@@ -142,6 +154,7 @@ pub const BUILD_ROW: [Building; 15] = [
     Building::CityHub,
     Building::Road,
     Building::Ramp,
+    Building::MineShaft,
     Building::Launchpad,
 ];
 
@@ -540,6 +553,8 @@ pub struct HudState {
     // ---- M20 manual highway planner + modular autonomy ----
     /// Pinned highway start tile (Tool::Highway; None = awaiting first click).
     pub highway_start: Option<TileCoord>,
+    pub dig_depth: u8,
+    pub core_bore_start: Option<TileCoord>,
     /// #1: live highway hover-preview tiles `(tile, kind)` mirrored from the
     /// app each frame so the HUD can show the predicted ROAD-BURN reduction
     /// (off-road drain x -> paved 0.45x) while the Highway tool is active.
@@ -1750,21 +1765,26 @@ pub fn draw(
                 Tool::Tunnel,
                 Tool::Demolish,
                 Tool::Highway,
+                Tool::DigDeep,
+                Tool::CoreBore,
             ] {
                 let resp = toggle_btn(ui, st.tool == tool, &format!("{} [{}]", tool.label(), tool.hotkey()));
                 if resp.clicked() {
                     st.tool = tool;
                     st.build_reason = None;
-                    // M20: leaving the Highway tool clears any pinned start.
+                    // Leaving a pinned planner tool clears its start tile.
                     if tool != Tool::Highway {
                         st.highway_start = None;
+                    }
+                    if tool != Tool::CoreBore {
+                        st.core_bore_start = None;
                     }
                 }
                 resp.on_hover_text(tool.on_hover_text());
             }
             // M17 P2: context-aware brush controls — Brush only appears for
             // the tools that actually use them (clean Inspect/Build).
-            if matches!(st.tool, Tool::Cut | Tool::Fill | Tool::Demolish) {
+            if matches!(st.tool, Tool::Cut | Tool::Fill | Tool::Demolish | Tool::DigDeep) {
                 sep(ui);
                 ui.label("Brush:");
                 for b in [Brush::B1, Brush::B3] {
@@ -1772,6 +1792,21 @@ pub fn draw(
                         st.brush = b;
                     }
                 }
+            }
+            if st.tool == Tool::DigDeep {
+                ui.label("Depth:");
+                for d in 1..=crate::voxel::MAX_UNDERGROUND_DEPTH {
+                    if toggle_btn(ui, st.dig_depth == d, &format!("D{d}")).clicked() {
+                        st.dig_depth = d;
+                    }
+                }
+            }
+            if st.tool == Tool::CoreBore {
+                ui.label(if st.core_bore_start.is_some() {
+                    "Click 2nd MineShaft (Esc/RMB cancel)"
+                } else {
+                    "Click 1st MineShaft"
+                });
             }
             sep(ui);
             ui.label("Build:");
@@ -1802,6 +1837,7 @@ pub fn draw(
                     st.tool = Tool::Build(kind);
                     st.build_reason = None;
                     st.highway_start = None;
+                    st.core_bore_start = None;
                 }
                 // M16 P2: rich hover tooltip (Name | Category + cost + effect).
                 let cost_txt = kind
@@ -1842,7 +1878,7 @@ pub fn draw(
             }
             sep(ui);
             ui.label("Recruit:");
-            for kind in [BotKind::Miner, BotKind::Hauler, BotKind::Researcher] {
+            for kind in [BotKind::Miner, BotKind::Hauler, BotKind::Researcher, BotKind::DeepMiner] {
                 let block_reason = crate::sim::actions::recruit_block_reason(colony, kind);
                 let blocked = block_reason.is_some();
                 let resp = ui.add_enabled(
@@ -3226,6 +3262,23 @@ fn bot_inspector(
                         .color(Color32::from_rgb(170, 185, 205))
                         .size(11.0),
                     );
+                    if bot.depth >= 1 {
+                        ui.label(
+                            RichText::new(format!(
+                                "Underground Depth: D{} (Weather-Proof)",
+                                bot.depth
+                            ))
+                            .color(Color32::from_rgb(120, 235, 255))
+                            .size(11.0),
+                        );
+                    }
+                    if let Some((dm, amt)) = bot.carrying_deep {
+                        ui.label(
+                            RichText::new(format!("Deep Cargo: {} x{amt}", dm.name()))
+                                .color(Color32::from_rgb(255, 190, 90))
+                                .size(11.0),
+                        );
+                    }
                     // M15: SPECIES badge with the bot's strain color dot.
                     let strain = crate::sim::bot::BotGenome::strain_rgb(g.strain_hue);
                     let strain32 = Color32::from_rgb(
@@ -3857,6 +3910,47 @@ fn building_inspector(
                                 .color(Color32::from_rgb(210, 220, 235))
                                 .size(11.0),
                             );
+                            if colony.is_tile_discovered(sel) {
+                                ui.separator();
+                                ui.label(
+                                    RichText::new("Underground Strata")
+                                        .color(Color32::from_rgb(120, 235, 255))
+                                        .strong()
+                                        .size(10.0),
+                                );
+                                if colony
+                                    .buildings
+                                    .iter()
+                                    .any(|b| b.kind == Building::MineShaft && b.tile == sel)
+                                {
+                                    ui.label(
+                                        RichText::new("MineShaft: Built")
+                                            .color(Color32::from_rgb(245, 185, 60))
+                                            .size(10.0),
+                                    );
+                                }
+                                for depth in 1..=crate::voxel::MAX_UNDERGROUND_DEPTH {
+                                    let ordered = colony
+                                        .dig_orders
+                                        .iter()
+                                        .any(|o| o.tile == sel && o.depth == depth);
+                                    let line = match colony.world.underground_cell(sel, depth) {
+                                        crate::voxel::UndergroundCell::Excavated { lantern: true } => {
+                                            format!("D{depth}: Excavated [Lantern]")
+                                        }
+                                        crate::voxel::UndergroundCell::Excavated {
+                                            lantern: false,
+                                        } => format!("D{depth}: Excavated"),
+                                        crate::voxel::UndergroundCell::Solid(block) => format!(
+                                            "D{depth}: {} (T{}){}",
+                                            block.name(),
+                                            block.min_tool_tier_at_depth(depth),
+                                            if ordered { " [DIG]" } else { "" }
+                                        ),
+                                    };
+                                    ui.label(RichText::new(line).size(10.0));
+                                }
+                            }
                             if let Some(node) = colony.world.node_at(sel) {
                                 ui.label(
                                     RichText::new(format!(
@@ -4814,6 +4908,8 @@ impl Default for HudState {
             active_toast: None,
             dilemma_choice_request: None,
             highway_start: None,
+            dig_depth: 1,
+            core_bore_start: None,
             highway_preview: Vec::new(),
             auto_build: true,
             auto_roads: true,

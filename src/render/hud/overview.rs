@@ -687,6 +687,36 @@ pub(super) fn overview_resources_tab(ui: &mut egui::Ui, colony: &Colony) {
         });
     }
     ui.separator();
+    // ---- M23: deep excavation and planetary core express status ----
+    let deep_minerals = crate::sim::economy::DeepMineral::ALL
+        .into_iter()
+        .map(|m| format!("{}: {}", m.name(), colony.stockpile.get_deep(m)))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let core_express_complete = colony.core_tunnels.iter().filter(|t| t.complete).count();
+    ui.label(
+        RichText::new("DEEP MINERALS & CORE EXPRESS")
+            .strong()
+            .color(OV_CYAN)
+            .size(11.0),
+    );
+    ui.label(
+        RichText::new(deep_minerals)
+            .color(OV_TEXT)
+            .size(10.5),
+    );
+    ui.label(
+        RichText::new(format!(
+            "MineShafts: {} | Dig Orders: {} | Core Express Tunnels: {}/{} complete",
+            count_b(Building::MineShaft),
+            colony.dig_orders.len(),
+            core_express_complete,
+            colony.core_tunnels.len()
+        ))
+        .color(OV_TEXT)
+        .size(10.5),
+    );
+    ui.separator();
     // ---- terrain speed & energy drain reference (why roads & bridges matter) ----
     ui.label(
         RichText::new(
@@ -957,7 +987,7 @@ pub(super) fn overview_bots_evo_tab(ui: &mut egui::Ui, colony: &Colony, st: &mut
             .color(Color32::from_rgb(190, 205, 225)),
     );
     let cap = colony.bot_cap();
-    for kind in [BotKind::Miner, BotKind::Hauler, BotKind::Researcher] {
+    for kind in [BotKind::Miner, BotKind::Hauler, BotKind::Researcher, BotKind::DeepMiner] {
         let live = colony.bots.iter().filter(|b| b.kind == kind).count();
         let cost = crate::sim::actions::recruit_cost(kind);
         let cost_txt = cost
