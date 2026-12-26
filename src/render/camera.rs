@@ -126,11 +126,9 @@ impl OrbitCamera {
     /// Look target: surface focus point, gliding onto the planet centre
     /// (always `Vec3::ZERO`) as altitude crosses FOCUS_BLEND_LO..HI.
     pub fn look_target(&self) -> Vec3 {
-        let base = self
-            .surface_point()
-            .lerp(Vec3::ZERO, focus_blend(self.dist));
-        let sys_w = smoothstepf(220.0, 320.0, self.dist);
-        base.lerp(self.system_offset, sys_w)
+        self.surface_point()
+            .lerp(Vec3::ZERO, focus_blend(self.dist))
+            + self.system_offset
     }
 
     /// Eye position: orbit around the local up at `dist`.

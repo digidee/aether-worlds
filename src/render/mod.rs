@@ -812,7 +812,8 @@ impl Renderer {
 
         let mut unified_bodies = Vec::new();
         let mut unified_orbit_vertices = Vec::new();
-        if !transit && cam.dist >= 90.0
+        if !transit
+            && (cam.dist >= 90.0 || cam.system_offset.length_squared() > 1.0)
             && let Some(system) = unified_system
         {
             let scale = system.unified_scale();
@@ -1053,7 +1054,8 @@ impl Renderer {
                 VoyageAct::Ascent => {}
             }
         }
-        if !transit && cam.dist >= 90.0
+        if !transit
+            && (cam.dist >= 90.0 || cam.system_offset.length_squared() > 1.0)
             && let Some(system) = unified_system
         {
             let scale = system.unified_scale();

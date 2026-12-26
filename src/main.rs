@@ -969,17 +969,31 @@ impl App {
             }
         }
         if std::mem::take(&mut self.hud.exit_galaxy_request) {
+            self.galaxy_cam.selected_planet = Some(self.galaxy.viewed_planet_idx);
             self.cam.zoom_preset(render::camera::PRESET_SURFACE);
             self.cam.system_offset_target = Some(Vec3::ZERO);
         }
-        if let Some(idx) = std::mem::take(&mut self.hud.zoom_to_planet_request) {
-            self.switch_viewed_planet(idx);
+        if let Some(idx) = std::mem::take(&mut self.hud.zoom_to_planet_request)
+            && idx < self.galaxy.planets.len()
+        {
+            if self.galaxy.planets[idx].surveyed {
+                self.switch_viewed_planet(idx);
+            } else {
+                self.galaxy_cam.selected_planet = Some(idx);
+                self.cam.system_offset_target = Some(
+                    self.galaxy
+                        .unified_planet_pos(idx, render::scene_time(&self.colony)),
+                );
+            }
             self.cam.zoom_preset(render::camera::PRESET_SURFACE);
         }
-        if std::mem::take(&mut self.hud.return_home_colony_request)
-            && let Some((home_idx, _)) = self.stashed_home_colony.as_ref()
-        {
-            self.switch_viewed_planet(*home_idx);
+        if std::mem::take(&mut self.hud.return_home_colony_request) {
+            if let Some((home_idx, _)) = self.stashed_home_colony.as_ref() {
+                self.switch_viewed_planet(*home_idx);
+            } else {
+                self.galaxy_cam.selected_planet = Some(self.galaxy.viewed_planet_idx);
+                self.cam.system_offset_target = Some(Vec3::ZERO);
+            }
             self.cam.zoom_preset(render::camera::PRESET_SURFACE);
         }
         if let Some(idx) = std::mem::take(&mut self.hud.select_galaxy_planet_request)
@@ -993,6 +1007,7 @@ impl App {
             && self.cam.dist < 420.0
             && let Some(idx) = self.galaxy_cam.selected_planet
             && idx != self.galaxy.viewed_planet_idx
+            && self.galaxy.planets[idx].surveyed
         {
             self.switch_viewed_planet(idx);
         }
@@ -1389,11 +1404,26 @@ impl App {
         self.galaxy_mode =
             self.voyage.is_none() && self.cam.dist >= render::camera::GALAXY_ALTITUDE;
         if self.voyage.is_none()
-            && self.cam.dist >= 320.0
             && let Some(idx) = self.galaxy_cam.selected_planet
         {
-            self.cam.system_offset_target =
-                Some(self.galaxy.unified_planet_pos(idx, render::scene_time(&self.colony)));
+            self.cam.system_offset_target = Some(if idx == self.galaxy.viewed_planet_idx {
+                Vec3::ZERO
+            } else {
+                self.galaxy
+                    .unified_planet_pos(idx, render::scene_time(&self.colony))
+            });
+        }
+        if self.stashed_home_colony.is_none() {
+            if !self.galaxy_mode
+                && let Some(idx) = self.galaxy_cam.selected_planet
+                && idx != self.galaxy.viewed_planet_idx
+                && let Some(p) = self.galaxy.planets.get(idx)
+            {
+                self.hud.inspecting_planet =
+                    Some((p.name.clone(), p.theme, p.owner, p.surveyed));
+            } else {
+                self.hud.inspecting_planet = None;
+            }
         }
         if let Some(sp) = std::mem::take(&mut self.hud.favor_species_request) {
             self.colony.toggle_favor_species(&sp);
@@ -1912,7 +1942,9 @@ impl ApplicationHandler for App {
                             self.hud.overview_open = !self.hud.overview_open;
                         }
                         PhysicalKey::Code(KeyCode::KeyH) => {
-                            if self.stashed_home_colony.is_some() {
+                            if self.stashed_home_colony.is_some()
+                                || self.hud.inspecting_planet.is_some()
+                            {
                                 self.hud.return_home_colony_request = true;
                             } else {
                                 self.hud.home_request = true;
@@ -2067,7 +2099,9 @@ impl ApplicationHandler for App {
                         {
                             if self.galaxy_mode {
                                 self.pick_galaxy_planet();
-                            } else if self.stashed_home_colony.is_some() {
+                            } else if self.stashed_home_colony.is_some()
+                                || self.hud.inspecting_planet.is_some()
+                            {
                                 // Inspection worlds are read-only.
                             } else if let Some(power) = self.hud.active_god_power {
                                 if let Some(hit) = self.pick() {
@@ -2165,6 +2199,7 @@ impl ApplicationHandler for App {
                         && self.cam.dist < 420.0
                         && let Some(idx) = self.galaxy_cam.selected_planet
                         && idx != self.galaxy.viewed_planet_idx
+                        && self.galaxy.planets[idx].surveyed
                     {
                         self.switch_viewed_planet(idx);
                     }
