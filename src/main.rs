@@ -668,6 +668,10 @@ impl App {
         voyage.elapsed += dt;
 
         if voyage.act() == render::voyage::VoyageAct::Entry && !voyage.swapped_colony {
+            let _ = sim::save::save_dynasty_planet(
+                &self.colony,
+                self.galaxy.current_planet_idx(),
+            );
             self.deploy_to_new_planet_now(voyage.next_seed, voyage.to_theme);
             if let Some(dest_idx) = voyage.dest_planet_idx {
                 self.galaxy.mark_colonized_and_switch(dest_idx);
@@ -723,6 +727,10 @@ impl App {
             return;
         };
         if !voyage.swapped_colony {
+            let _ = sim::save::save_dynasty_planet(
+                &self.colony,
+                self.galaxy.current_planet_idx(),
+            );
             self.deploy_to_new_planet_now(voyage.next_seed, voyage.to_theme);
             if let Some(dest_idx) = voyage.dest_planet_idx {
                 self.galaxy.mark_colonized_and_switch(dest_idx);
@@ -790,6 +798,65 @@ impl App {
                     .planet_pos(idx, render::scene_time(&self.colony)),
             );
             self.galaxy_cam.dist = self.galaxy_cam.dist.min(145.0);
+        }
+        if std::mem::take(&mut self.hud.build_dyson_node_request) {
+            match self.colony.build_dyson_node() {
+                Ok(count) => {
+                    self.audio.trigger(audio::Sfx::RocketLaunch);
+                    self.note_action(
+                        &ActionResult {
+                            executed: true,
+                            label: format!(
+                                "Launched Dyson Collector #{count}/{} (+{}% Speed)",
+                                Colony::DYSON_MAX_NODES,
+                                count * 5
+                            ),
+                            tile: Some(self.colony.core_tile),
+                            feed: Some(FeedKind::Build),
+                        },
+                        "[Manual]",
+                    );
+                }
+                Err(reason) => {
+                    self.hud.build_reason = Some(reason);
+                }
+            }
+        }
+        if let Some(target_idx) = std::mem::take(&mut self.hud.travel_to_galaxy_planet_request)
+            && target_idx != self.galaxy.current_planet_idx()
+            && self
+                .galaxy
+                .planets
+                .get(target_idx)
+                .is_some_and(|planet| planet.colonized)
+        {
+            let target = self.galaxy.planets[target_idx].clone();
+            let _ = sim::save::save_dynasty_planet(
+                &self.colony,
+                self.galaxy.current_planet_idx(),
+            );
+            let mut loaded = sim::save::load_dynasty_planet(target_idx)
+                .unwrap_or_else(|_| Colony::new_themed(target.seed, target.theme));
+            loaded.sync_dynasty_from(&self.colony);
+            self.colony = loaded;
+            self.galaxy.mark_colonized_and_switch(target_idx);
+            self.galaxy_mode = false;
+            self.hud.selected_bot = None;
+            self.hud.selected_tile = None;
+            self.hud.insights_cache = render::hud::InsightsCache::default();
+            self.beacons.clear();
+            self.rebuild_renderer();
+            self.cam.glide_to_dir(tile_normal(self.colony.core_tile));
+            self.cam.zoom_preset(render::camera::PRESET_SURFACE);
+            self.note_action(
+                &ActionResult {
+                    executed: true,
+                    label: format!("Arrived at {} ({})", target.name, target.theme.name()),
+                    tile: Some(self.colony.core_tile),
+                    feed: Some(FeedKind::Build),
+                },
+                "[Manual]",
+            );
         }
         if let Some(dest_idx) = std::mem::take(&mut self.hud.colonize_galaxy_planet_request)
             && let Some(dest) = self.galaxy.planets.get(dest_idx).cloned()
@@ -1345,7 +1412,7 @@ impl App {
             &mut self.hud,
             self.cam.dist,
             self.cam.focus_dir,
-            Some((&self.galaxy, self.galaxy_cam.selected_planet)),
+            Some((&self.galaxy, &self.galaxy_cam)),
         );
         let out = renderer.egui_ctx.end_pass();
         for (id, deltas) in &out.textures_delta.set {
@@ -1807,6 +1874,41 @@ impl ApplicationHandler for App {
             while self.sim_tick_acc >= 1.0 && budget.elapsed() < Duration::from_millis(16) {
                 self.sim_tick_acc -= 1.0;
                 self.colony.tick();
+                if self.colony.tick_count > 0
+                    && self
+                        .colony
+                        .tick_count
+                        .is_multiple_of(Colony::FREIGHTER_DELIVERY_TICKS)
+                {
+                    let offworld: Vec<PlanetTheme> = self
+                        .galaxy
+                        .planets
+                        .iter()
+                        .filter(|planet| planet.colonized && !planet.is_current)
+                        .map(|planet| planet.theme)
+                        .collect();
+                    if !offworld.is_empty() {
+                        for theme in offworld.iter().copied() {
+                            self.colony
+                                .stockpile
+                                .add(Colony::biome_export_resource(theme), 2);
+                            self.colony.tech.add_science(8);
+                        }
+                        self.note_action(
+                            &ActionResult {
+                                executed: true,
+                                label: format!(
+                                    "Freighter delivery from {} off-world colony(s) (+{} Sci)",
+                                    offworld.len(),
+                                    offworld.len() * 8
+                                ),
+                                tile: Some(self.colony.core_tile),
+                                feed: Some(FeedKind::Tech),
+                            },
+                            "[Manual]",
+                        );
+                    }
+                }
                 ran += 1;
                 // Spectator modes: check EVERY tick inside the loop so 4x..100x
                 // speeds NEVER skip past multiples of 8!
@@ -2087,9 +2189,18 @@ fn render_test() {
     );
     let time = render::scene_time(&colony);
     let current_theme = colony.world.theme;
+    let empire_biomes = colony.conquered_biomes.clone();
     let mut save_galaxy_frame = |name: &'static str,
+                                galaxy_sys: &render::galaxy::GalaxySystem,
                                 galaxy_cam: &render::galaxy::GalaxyCamera,
-                                voyage: Option<&render::voyage::VoyageState>| {
+                                voyage: Option<&render::voyage::VoyageState>,
+                                dyson_nodes: u32,
+                            | {
+        colony.dyson_nodes = dyson_nodes;
+        if dyson_nodes > 0 {
+            colony.starship_stage = 4;
+            colony.starship_launched = true;
+        }
         let view = color.create_view(&wgpu::TextureViewDescriptor::default());
         renderer.render(
             &mut colony,
@@ -2100,7 +2211,7 @@ fn render_test() {
             &view,
             size,
             voyage,
-            Some((&galaxy_sys, galaxy_cam)),
+            Some((galaxy_sys, galaxy_cam)),
             None,
         );
         renderer.readback_copy(&color, &staging, size);
@@ -2156,7 +2267,7 @@ fn render_test() {
         selected_planet: Some(1),
         ..Default::default()
     };
-    save_galaxy_frame("galaxy_view", &galaxy_cam, None);
+    save_galaxy_frame("galaxy_view", &galaxy_sys, &galaxy_cam, None, 0);
 
     let dest = &galaxy_sys.planets[1];
     let mut transit_voyage = render::voyage::VoyageState::new_in_galaxy(
@@ -2179,10 +2290,32 @@ fn render_test() {
         dist: 210.0,
         ..Default::default()
     };
-    save_galaxy_frame("voyage_transit", &transit_cam, Some(&transit_voyage));
+    save_galaxy_frame(
+        "voyage_transit",
+        &galaxy_sys,
+        &transit_cam,
+        Some(&transit_voyage),
+        0,
+    );
+
+    let mut empire_sys = render::galaxy::GalaxySystem::generate(
+        SEED,
+        current_theme,
+        &empire_biomes,
+    );
+    empire_sys.mark_colonized_and_switch(1);
+    empire_sys.mark_colonized_and_switch(2);
+    let empire_cam = render::galaxy::GalaxyCamera {
+        yaw: 0.72,
+        pitch: 0.62,
+        dist: 380.0,
+        selected_planet: Some(3),
+        ..Default::default()
+    };
+    save_galaxy_frame("galaxy_empire", &empire_sys, &empire_cam, None, 14);
 
     println!("[render-test] OK: {saved} PNGs in ./screenshots/");
-    assert_eq!(saved, 8);
+    assert_eq!(saved, 9);
 }
 
 // ------------------------------------------------------------------ playtest

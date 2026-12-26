@@ -431,11 +431,32 @@ impl Renderer {
 
         let mut orbit_vertices = system.build_orbit_lines(time, cam.selected_planet);
         orbit_vertices.truncate(32 * 384);
+        let preview_dest = if voyage.is_none()
+            && (colony.can_launch_starship() || colony.starship_launched)
+        {
+            cam.selected_planet.filter(|&i| {
+                i != system.current_planet_idx() && !system.planets[i].colonized
+            })
+        } else {
+            None
+        };
+        orbit_vertices.extend(
+            system.build_trade_and_preview_lines(time, preview_dest, colony.dyson_nodes),
+        );
         self.queue.write_buffer(
             &self.pipes.orbit_global_buf,
             0,
             cast_slice(&[pipelines::OrbitGlobal { view_proj }]),
         );
+        let orbit_bytes = orbit_vertices.len() * std::mem::size_of::<galaxy::OrbitVertex>();
+        if orbit_bytes > self.orbit_vbuf.size() as usize {
+            self.orbit_vbuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("orbit-lines"),
+                size: (orbit_bytes * 2) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
         self.queue
             .write_buffer(&self.orbit_vbuf, 0, cast_slice(&orbit_vertices));
 
@@ -458,10 +479,16 @@ impl Renderer {
             }]),
         );
 
-        let (trail_instances, ship_instances) = voyage
+        let (mut trail_instances, mut ship_instances) = voyage
             .filter(|v| v.act() == VoyageAct::Transit)
             .map(entities::build_transit_instances)
             .unwrap_or_default();
+        let (empire_cubes, empire_models) =
+            entities::build_galaxy_empire_instances(system, time, colony.dyson_nodes);
+        trail_instances.extend(empire_cubes);
+        trail_instances.truncate(entities::MAX_ENTITIES);
+        ship_instances.extend(empire_models);
+        ship_instances.truncate(models::MAX_MODEL_INSTANCES);
         if !trail_instances.is_empty() {
             self.queue
                 .write_buffer(&self.inst_buf, 0, cast_slice(&trail_instances));

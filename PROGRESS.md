@@ -816,3 +816,15 @@ GPU/runtime modes were not run while the local LLM service was active.
   - Click any planet (or select from the System Planets roster) to focus it and inspect a floating **Planet Survey Card** (biome, modifier summary, ocean %, Iron/Crystal richness, hazards, Dynasty Relic name/bonus + unlock status).
   - When Starship Stage 4 is ready (or from the Victory modal), click `[Choose Destination in Galaxy]` and `[Launch & Colonize]` on any candidate world to fly the Starship across the real 3D star system and land on that exact planet, updating colonized status across the Dynasty.
 - **Gates**: `cargo clippy --all-targets -- -D warnings` 0 warnings; `cargo test --release` **303 passed, 0 failed, 1 ignored**; `cargo build --release` clean; `--render-test` **8/8 PNGs PASS** including visually verified `screenshots/galaxy_view.png` (mean 0.136, std 0.115) and `screenshots/voyage_transit.png` (mean 0.239, std 0.228). Pushed to `origin/main`.
+
+
+## Milestone 26 — Multi-Planet Dynasty Logistics, Orbital Dyson Ring, World Switching & 3D Galaxy Labels — DONE
+
+- **Aether Dyson Ring & Multi-Planet Dynasty Sim** (`src/sim/mod.rs`, `src/sim/save.rs`, `src/sim/score.rs`):
+  - Added dynasty-wide `dyson_nodes` (`0..=24`, cost `6 IronIngot + 4 AetherCell`, `+5%` global charging speed per node up to `2.20×`, `+150` Civ Score per node), persisted with backward-compatible `#[serde(default)]` in `ColonySnapshot` and carried across deployments & world switches (`Colony::sync_dynasty_from`).
+  - Added per-planet Dynasty snapshots (`save_dynasty_planet` / `load_dynasty_planet` under `dynasty/planet_<id>.json`), biome export mappings (`Colony::biome_export_resource`), and periodic off-world freighter supply deliveries (`+2` biome export + `+8` Science per colonized off-world planet every 180 ticks).
+- **3D Dyson Collectors, Live Freighters, Trade/Preview Lanes & Floating Labels** (`src/render/galaxy.rs`, `src/render/entities.rs`, `src/render/mod.rs`, `src/render/hud.rs`, `src/main.rs`):
+  - Rendered built Dyson collectors as glowing 3D golden-cyan orbital collector modules (`build_galaxy_empire_instances`) orbiting the central star on a tilted golden/blueprint ring, live 3D interplanetary Freighters (`StarshipS4` + HDR ion exhaust trails) flying along cyan-teal dashed 3D Bezier trade lanes between colonized worlds, and a bright gold dashed Launch Trajectory Preview Arc to the selected candidate planet.
+  - Added clickable floating 3D screen-space planet labels in Galaxy Mode (`GalaxyCamera::project_to_screen`), the **Aether Dyson Ring** builder card, biome export readouts, and `[Travel to World]` switching on colonized worlds (auto-saving the departing colony before switching or deploying).
+  - Also shipped 1x–10x minus/plus speed buttons (`4ce5f71`) and all-4-edge + all-4-corner HUD window resizing (`82e115e`).
+- **Gates**: `git diff --check` clean; `cargo clippy --all-targets -- -D warnings` 0 warnings; `cargo test --release` **309 passed, 0 failed, 1 ignored**; `cargo build --release` clean; `--render-test` **9/9 PNGs PASS** including visually verified `screenshots/galaxy_empire.png` (mean 0.152, std 0.131). Pushed to `origin/main`.

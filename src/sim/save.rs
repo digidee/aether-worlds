@@ -33,6 +33,24 @@ pub fn default_save_path() -> PathBuf {
     PathBuf::from("saves/colony_save.json")
 }
 
+pub fn dynasty_planet_save_path(planet_id: usize) -> PathBuf {
+    default_save_path()
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join("dynasty")
+        .join(format!("planet_{planet_id}.json"))
+}
+
+pub fn save_dynasty_planet(colony: &Colony, planet_id: usize) -> Result<PathBuf, String> {
+    let path = dynasty_planet_save_path(planet_id);
+    save_colony(colony, &path)?;
+    Ok(path)
+}
+
+pub fn load_dynasty_planet(planet_id: usize) -> Result<Colony, String> {
+    load_colony(&dynasty_planet_save_path(planet_id))
+}
+
 /// FULL live colony + planet state (see module docs). Terrain is stored
 /// EXACTLY (heights / overlay / nodes) — no regeneration drift.
 #[derive(Serialize, Deserialize)]
@@ -111,6 +129,8 @@ pub struct ColonySnapshot {
     pub conquered_biomes: Vec<PlanetTheme>,
     #[serde(default)]
     pub planet_history: Vec<PlanetRecord>,
+    #[serde(default)]
+    pub dyson_nodes: u32,
 }
 
 /// M22: legacy snapshots (pre-expedition) boot at Planet #1.
@@ -174,6 +194,7 @@ impl ColonySnapshot {
             dynasty: colony.dynasty.clone(),
             conquered_biomes: colony.conquered_biomes.clone(),
             planet_history: colony.planet_history.clone(),
+            dyson_nodes: colony.dyson_nodes,
         }
     }
 }
@@ -297,6 +318,7 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         dynasty: snap.dynasty,
         conquered_biomes: snap.conquered_biomes,
         planet_history: snap.planet_history,
+        dyson_nodes: snap.dyson_nodes,
     };
     // Version 1 stores heights and tunnel floors, not occupancy bits. Rebuild
     // the same deterministic 3D cavities without changing the save schema.
@@ -586,5 +608,36 @@ mod tests {
         loaded.tick();
         assert_eq!(loaded.current_quest().step, 2);
         assert_eq!(loaded.quest_step, 1);
+    }
+
+    #[test]
+    fn dyson_nodes_and_dynasty_planet_snapshots_roundtrip() {
+        let mut colony = Colony::new(42);
+        colony.dyson_nodes = 13;
+        let path = temp_path("dyson_roundtrip");
+        save_colony(&colony, &path).expect("save dyson nodes");
+        let loaded = load_colony(&path).expect("load dyson nodes");
+        let _ = std::fs::remove_file(path);
+        assert_eq!(loaded.dyson_nodes, 13);
+
+        let planet_id = std::process::id() as usize;
+        let path = save_dynasty_planet(&colony, planet_id).expect("save dynasty planet");
+        assert_eq!(path, dynasty_planet_save_path(planet_id));
+        let loaded = load_dynasty_planet(planet_id).expect("load dynasty planet");
+        let _ = std::fs::remove_file(path);
+        assert_eq!(loaded.dyson_nodes, 13);
+
+        let mut legacy_json = serde_json::to_value(ColonySnapshot::capture(&colony))
+            .expect("snapshot JSON");
+        legacy_json
+            .as_object_mut()
+            .expect("snapshot object")
+            .remove("dyson_nodes");
+        let legacy_path = temp_path("dyson_legacy");
+        std::fs::write(&legacy_path, serde_json::to_vec(&legacy_json).expect("legacy JSON"))
+            .expect("write legacy snapshot");
+        let legacy = load_colony(&legacy_path).expect("load legacy snapshot");
+        let _ = std::fs::remove_file(legacy_path);
+        assert_eq!(legacy.dyson_nodes, 0);
     }
 }

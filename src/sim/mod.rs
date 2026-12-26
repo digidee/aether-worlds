@@ -586,6 +586,8 @@ pub struct Colony {
     pub conquered_biomes: Vec<PlanetTheme>,
     /// Departed planets, oldest launch first.
     pub planet_history: Vec<PlanetRecord>,
+    /// Built collectors in the dynasty-wide orbital Dyson ring.
+    pub dyson_nodes: u32,
     /// Cached O(1) connected-component ID per tile (`0` = unreachable, `1..=K`
     /// = flat-connected continent/highway component), recomputed only when
     /// `(sculpt_epoch, road_count, tunnel_count, city_count)` changes so bots
@@ -595,10 +597,65 @@ pub struct Colony {
     reachable_sig: (u64, usize, usize, usize),
 }
 
+#[allow(dead_code)]
 impl Colony {
+    pub const DYSON_MAX_NODES: u32 = 24;
+    pub const DYSON_NODE_COST: [(Resource, u32); 2] =
+        [(Resource::IronIngot, 6), (Resource::AetherCell, 4)];
+    pub const FREIGHTER_DELIVERY_TICKS: u64 = 180;
+
     /// Whether a departed biome has unlocked this dynasty relic.
     pub fn has_relic(&self, theme: PlanetTheme) -> bool {
         self.conquered_biomes.contains(&theme)
+    }
+
+    pub fn dyson_speed_bonus(&self) -> f32 {
+        1.0 + (self.dyson_nodes.min(Self::DYSON_MAX_NODES) as f32) * 0.05
+    }
+
+    pub fn can_build_dyson_node(&self) -> Result<(), String> {
+        if self.dyson_nodes >= Self::DYSON_MAX_NODES {
+            return Err("Aether Dyson Ring complete (24/24)".to_string());
+        }
+        if self.planet_index < 2
+            && self.conquered_biomes.is_empty()
+            && self.starship_stage < 4
+            && !self.starship_launched
+        {
+            return Err(
+                "Reach Starship Stage 4 or colonize 2nd world to unlock Dyson Ring".to_string(),
+            );
+        }
+        if let Some(missing) = actions::resource_shortfall(self, &Self::DYSON_NODE_COST) {
+            return Err(missing);
+        }
+        Ok(())
+    }
+
+    pub fn build_dyson_node(&mut self) -> Result<u32, String> {
+        self.can_build_dyson_node()?;
+        for &(resource, amount) in &Self::DYSON_NODE_COST {
+            self.stockpile.remove(resource, amount);
+        }
+        self.dyson_nodes += 1;
+        Ok(self.dyson_nodes)
+    }
+
+    pub fn biome_export_resource(theme: PlanetTheme) -> Resource {
+        match theme {
+            PlanetTheme::Terran => Resource::Planks,
+            PlanetTheme::VolcanicIron => Resource::IronIngot,
+            PlanetTheme::Archipelago => Resource::StoneBrick,
+            PlanetTheme::FrozenAlpine | PlanetTheme::AetherDesert => Resource::AetherCell,
+        }
+    }
+
+    pub fn sync_dynasty_from(&mut self, other: &Colony) {
+        self.conquered_biomes = other.conquered_biomes.clone();
+        self.planet_history = other.planet_history.clone();
+        self.dynasty = other.dynasty.clone();
+        self.dyson_nodes = other.dyson_nodes;
+        self.planet_index = other.planet_index;
     }
 
     /// Apply colony-wide relics to a newly spawned bot. Each bot is adjusted
@@ -700,6 +757,7 @@ impl Colony {
             dynasty: DynastyRecord::default(),
             conquered_biomes: Vec::new(),
             planet_history: Vec::new(),
+            dyson_nodes: 0,
             reachable: Vec::new(),
             reachable_sig: (u64::MAX, usize::MAX, usize::MAX, usize::MAX),
         };
@@ -1249,6 +1307,7 @@ impl Colony {
         col.dynasty = self.dynasty.clone();
         col.conquered_biomes = conquered_biomes;
         col.planet_history = planet_history;
+        col.dyson_nodes = self.dyson_nodes;
         let has_cryo_cells = col.has_relic(PlanetTheme::FrozenAlpine);
         for bot in &mut col.bots {
             Self::apply_spawned_bot_relics(bot, has_cryo_cells);
@@ -1863,6 +1922,30 @@ impl Colony {
         // M15 P3: energy support (Charger recharge + hub trickle +
         // cooperative sharing) right after movement, before evolution.
         bot::energy_support_tick(self);
+        // M26: collectors accelerate ChargingStation output by the same
+        // dynasty-wide multiplier exposed to the HUD.
+        let dyson_charge = (30.0 + self.era.charger_bonus())
+            * (self.dyson_speed_bonus() - 1.0);
+        if dyson_charge > 0.0 {
+            let chargers: Vec<TileCoord> = self
+                .buildings
+                .iter()
+                .filter(|building| {
+                    building.kind == Building::ChargingStation
+                        && self.is_tile_discovered(building.tile)
+                })
+                .map(|building| building.tile)
+                .collect();
+            for bot in &mut self.bots {
+                if bot.energy < bot::CHARGER_CAP
+                    && chargers.iter().any(|&tile| {
+                        pathfinding::heuristic(bot.tile, tile) <= 5
+                    })
+                {
+                    bot.energy = (bot.energy + dyson_charge).min(bot::CHARGER_CAP);
+                }
+            }
+        }
         self.evolution_tick();
         self.ecology_tick();
         self.tick_count += 1;
@@ -4957,5 +5040,57 @@ mod tests {
         assert_eq!(legacy.dynasty, DynastyRecord::default());
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(legacy_path);
+    }
+
+    #[test]
+    fn dyson_nodes_enforce_gates_and_pay_resources() {
+        let mut colony = Colony::new(26);
+        assert_eq!(
+            colony.can_build_dyson_node().unwrap_err(),
+            "Reach Starship Stage 4 or colonize 2nd world to unlock Dyson Ring"
+        );
+        colony.starship_stage = 4;
+        assert!(colony.can_build_dyson_node().unwrap_err().contains("Missing:"));
+        colony.stockpile.add(Resource::IronIngot, 12);
+        colony.stockpile.add(Resource::AetherCell, 8);
+        assert_eq!(colony.build_dyson_node(), Ok(1));
+        assert_eq!(colony.stockpile.get(Resource::IronIngot), 6);
+        assert_eq!(colony.stockpile.get(Resource::AetherCell), 4);
+        colony.dyson_nodes = Colony::DYSON_MAX_NODES;
+        assert_eq!(
+            colony.can_build_dyson_node().unwrap_err(),
+            "Aether Dyson Ring complete (24/24)"
+        );
+    }
+
+    #[test]
+    fn dyson_bonus_and_dynasty_sync_are_global() {
+        let mut colony = Colony::new(26);
+        assert_eq!(colony.dyson_speed_bonus(), 1.0);
+        colony.dyson_nodes = 12;
+        assert!((colony.dyson_speed_bonus() - 1.6).abs() < 1e-6);
+        colony.dyson_nodes = 99;
+        assert!((colony.dyson_speed_bonus() - 2.2).abs() < 1e-6);
+
+        let mut current = Colony::new(27);
+        current.planet_index = 3;
+        current.dyson_nodes = 7;
+        current.conquered_biomes = vec![PlanetTheme::Terran];
+        current.dynasty.fastest_launch_day = Some(9);
+        current.planet_history.push(PlanetRecord {
+            planet_index: 1,
+            seed: 26,
+            theme: PlanetTheme::Terran,
+            launch_tick: 10,
+            champion_gen: 3,
+            bots_at_launch: 4,
+        });
+        colony.sync_dynasty_from(&current);
+        assert_eq!(colony.planet_index, 3);
+        assert_eq!(colony.dyson_nodes, 7);
+        assert_eq!(colony.conquered_biomes, current.conquered_biomes);
+        assert_eq!(colony.planet_history, current.planet_history);
+        assert_eq!(colony.dynasty, current.dynasty);
+        assert_eq!(current.deploy_to_new_planet(28, PlanetTheme::Archipelago).dyson_nodes, 7);
     }
 }

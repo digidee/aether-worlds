@@ -28,6 +28,17 @@ pub struct GalaxyPlanet {
     pub is_current: bool,
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct FreighterShip {
+    pub from_idx: usize,
+    pub to_idx: usize,
+    pub pos: Vec3,
+    pub forward: Vec3,
+    pub color: [f32; 3],
+    pub resource_name: &'static str,
+}
+
 #[derive(Clone, Debug)]
 pub struct GalaxySystem {
     pub star_name: String,
@@ -94,6 +105,7 @@ fn candidate(base_seed: u64, id: usize, theme: PlanetTheme, radius: f32) -> Gala
     }
 }
 
+#[allow(dead_code)]
 impl GalaxySystem {
     pub fn generate(
         base_seed: u64,
@@ -261,6 +273,154 @@ impl GalaxySystem {
         }
         vertices
     }
+
+    pub fn freighter_ships(&self, time: f32) -> Vec<FreighterShip> {
+        let current_idx = self.current_planet_idx();
+        self.planets
+            .iter()
+            .enumerate()
+            .filter(|(_, planet)| planet.colonized && !planet.is_current)
+            .map(|(idx, planet)| {
+                let phase = (time * 0.055 + idx as f32 * 0.618).rem_euclid(2.0);
+                let (t, direction) = if phase <= 1.0 {
+                    (phase, 1.0)
+                } else {
+                    (2.0 - phase, -1.0)
+                };
+                let (pos, tangent) = flight_arc(
+                    self.planet_pos(idx, time),
+                    self.planet_pos(current_idx, time),
+                    t,
+                );
+                let resource = crate::sim::Colony::biome_export_resource(planet.theme);
+                let color = match resource {
+                    crate::sim::economy::Resource::Planks => [0.55, 1.0, 0.65],
+                    crate::sim::economy::Resource::IronIngot => [1.0, 0.48, 0.24],
+                    crate::sim::economy::Resource::StoneBrick => [0.55, 0.72, 1.0],
+                    crate::sim::economy::Resource::AetherCell => [0.75, 0.45, 1.0],
+                    _ => [0.4, 0.95, 1.0],
+                };
+                FreighterShip {
+                    from_idx: idx,
+                    to_idx: current_idx,
+                    pos,
+                    forward: tangent * direction,
+                    color,
+                    resource_name: resource.name(),
+                }
+            })
+            .collect()
+    }
+
+    pub fn build_trade_and_preview_lines(
+        &self,
+        time: f32,
+        preview_dest: Option<usize>,
+        dyson_nodes: u32,
+    ) -> Vec<OrbitVertex> {
+        let mut vertices = Vec::new();
+        let current_idx = self.current_planet_idx();
+        for (idx, planet) in self.planets.iter().enumerate() {
+            if !planet.colonized || idx == current_idx {
+                continue;
+            }
+            push_dashed_arc(
+                &mut vertices,
+                self.planet_pos(idx, time),
+                self.planet_pos(current_idx, time),
+                [0.20, 0.95, 0.92, 0.88],
+            );
+        }
+        if let Some(dest_idx) = preview_dest
+            && dest_idx != current_idx
+            && dest_idx < self.planets.len()
+        {
+            push_dashed_arc(
+                &mut vertices,
+                self.planet_pos(current_idx, time),
+                self.planet_pos(dest_idx, time),
+                [1.0, 0.78, 0.20, 1.0],
+            );
+        }
+        if dyson_nodes > 0 {
+            let built = dyson_nodes.min(crate::sim::Colony::DYSON_MAX_NODES);
+            for slot in 0..crate::sim::Colony::DYSON_MAX_NODES {
+                let start = dyson_ring_point(self, slot as f32 / 24.0, time).0;
+                let end = dyson_ring_point(self, (slot + 1) as f32 / 24.0, time).0;
+                let color = if slot < built {
+                    [1.0, 0.76, 0.24, 0.95]
+                } else {
+                    [0.20, 0.65, 0.80, 0.16]
+                };
+                vertices.push(OrbitVertex {
+                    pos: start.to_array(),
+                    color,
+                });
+                vertices.push(OrbitVertex {
+                    pos: end.to_array(),
+                    color,
+                });
+            }
+        }
+        vertices
+    }
+
+    pub fn dyson_node_transforms(
+        &self,
+        time: f32,
+        dyson_nodes: u32,
+    ) -> Vec<(Vec3, Vec3)> {
+        (0..dyson_nodes.min(crate::sim::Colony::DYSON_MAX_NODES))
+            .map(|node| dyson_ring_point(self, node as f32 / 24.0, time))
+            .collect()
+    }
+}
+
+fn flight_arc(start: Vec3, end: Vec3, t: f32) -> (Vec3, Vec3) {
+    let t = t.clamp(0.0, 1.0);
+    let control = (start + end) * 0.5 + Vec3::Y * (12.0 + start.distance(end) * 0.22);
+    let u = 1.0 - t;
+    let pos = start * (u * u) + control * (2.0 * u * t) + end * (t * t);
+    let tangent = ((control - start) * (2.0 * u) + (end - control) * (2.0 * t))
+        .normalize_or(Vec3::Z);
+    (pos, tangent)
+}
+
+fn dyson_ring_point(system: &GalaxySystem, fraction: f32, time: f32) -> (Vec3, Vec3) {
+    let angle = fraction * std::f32::consts::TAU + time * 0.08;
+    let (sin_a, cos_a) = angle.sin_cos();
+    let (sin_i, cos_i) = 0.32f32.sin_cos();
+    let radius = system.star_radius * 1.65;
+    let pos = Vec3::new(
+        radius * cos_a,
+        radius * sin_a * sin_i,
+        radius * sin_a * cos_i,
+    );
+    let tangent = Vec3::new(-sin_a, cos_a * sin_i, cos_a * cos_i).normalize();
+    (pos, tangent)
+}
+
+fn push_dashed_arc(
+    vertices: &mut Vec<OrbitVertex>,
+    start: Vec3,
+    end: Vec3,
+    color: [f32; 4],
+) {
+    let mut previous = start;
+    for segment in 1..=ORBIT_SEGMENTS {
+        let next = flight_arc(start, end, segment as f32 / ORBIT_SEGMENTS as f32).0;
+        if segment % 2 == 1 {
+            vertices.push(OrbitVertex {
+                pos: previous.to_array(),
+                color,
+            });
+            vertices.push(OrbitVertex {
+                pos: next.to_array(),
+                color,
+            });
+        }
+        previous = next;
+    }
 }
 
 fn push_orbit<F>(vertices: &mut Vec<OrbitVertex>, mut point: F, color: [f32; 4])
@@ -313,6 +473,7 @@ impl Default for GalaxyCamera {
     }
 }
 
+#[allow(dead_code)]
 impl GalaxyCamera {
     pub fn eye(&self) -> Vec3 {
         let horizontal = self.dist * self.pitch.cos();
@@ -334,6 +495,25 @@ impl GalaxyCamera {
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
         self.proj(aspect) * self.view()
+    }
+
+    pub fn project_to_screen(
+        &self,
+        world_pos: Vec3,
+        viewport: [f32; 2],
+    ) -> Option<[f32; 2]> {
+        let clip = self.view_proj(viewport[0] / viewport[1]) * world_pos.extend(1.0);
+        if clip.w <= 0.0 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if !(0.0..=1.0).contains(&ndc.z) {
+            return None;
+        }
+        Some([
+            (ndc.x + 1.0) * 0.5 * viewport[0],
+            (1.0 - ndc.y) * 0.5 * viewport[1],
+        ])
     }
 
     pub fn ray(&self, ndc: [f32; 2], aspect: f32) -> (Vec3, Vec3) {
@@ -488,5 +668,38 @@ mod tests {
         camera.focus_target = Some(Vec3::new(10.0, 0.0, 0.0));
         camera.update(0.05);
         assert!(camera.focus.x > 0.0 && camera.focus.x < 10.0);
+    }
+
+    #[test]
+    fn freighters_trade_lanes_and_dyson_geometry() {
+        let mut system = system();
+        assert!(system.freighter_ships(0.0).is_empty());
+        assert!(system.build_trade_and_preview_lines(0.0, None, 0).is_empty());
+        system.mark_colonized_and_switch(2);
+        system.mark_colonized_and_switch(3);
+        let ships = system.freighter_ships(4.0);
+        assert_eq!(ships.len(), 2);
+        assert!(ships.iter().all(|ship| ship.forward.length() > 0.99));
+        assert!(!system.build_trade_and_preview_lines(4.0, Some(4), 0).is_empty());
+        let dyson_lines = system.build_trade_and_preview_lines(4.0, None, 12);
+        assert!(dyson_lines.iter().any(|vertex| vertex.color[3] < 0.5));
+
+        let nodes = system.dyson_node_transforms(4.0, 30);
+        assert_eq!(nodes.len(), 24);
+        for (position, tangent) in nodes {
+            assert!((position.length() - system.star_radius * 1.65).abs() < 0.001);
+            assert!((tangent.length() - 1.0).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn camera_projection_rejects_points_behind_view() {
+        let camera = GalaxyCamera::default();
+        let viewport = [1600.0, 900.0];
+        let center = camera.project_to_screen(camera.focus, viewport).unwrap();
+        assert!((center[0] - 800.0).abs() < 0.001);
+        assert!((center[1] - 450.0).abs() < 0.001);
+        let behind = camera.eye() + (camera.eye() - camera.focus).normalize() * 10.0;
+        assert_eq!(camera.project_to_screen(behind, viewport), None);
     }
 }

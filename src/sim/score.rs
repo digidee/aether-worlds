@@ -132,8 +132,8 @@ impl CivScore {
         let technology =
             colony.tech.researched.len() as u64 * 250 + colony.tech.progress as u64 * 2;
         let (space_program, rocket_readiness_pct) = space_credit(colony);
-        let total =
-            structures + resources + population + technology + space_program;
+        let dyson_score = colony.dyson_nodes as u64 * 150;
+        let total = structures + resources + population + technology + space_program + dyson_score;
         Self {
             structures,
             resources,

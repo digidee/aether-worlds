@@ -3107,6 +3107,85 @@ pub fn build_transit_instances(
     (out, models)
 }
 
+/// M26 Pass B: built Dyson collectors and live interplanetary freighters.
+/// All instances use the deep-space entity shading path.
+pub fn build_galaxy_empire_instances(
+    system: &super::galaxy::GalaxySystem,
+    time: f32,
+    dyson_nodes: u32,
+) -> (
+    Vec<EInst>,
+    Vec<(super::models::ModelId, EInst)>,
+) {
+    use super::models::ModelId;
+
+    let mut out = Vec::new();
+    let mut models = Vec::new();
+    for (pos, tangent) in system.dyson_node_transforms(time, dyson_nodes) {
+        let radial = pos.normalize_or(Vec3::X);
+        let fwd = tangent.normalize_or(Vec3::Z);
+        let up = fwd.cross(radial).normalize_or(Vec3::Y);
+        let frame = Mat4::from_translation(pos) * Mat4::from_mat3(Mat3::from_cols(radial, up, fwd));
+
+        out.push(voyage_cube(
+            frame * Mat4::from_scale(Vec3::new(1.5, 1.5, 2.4)),
+            [0.92, 0.76, 0.32],
+            [0.55, 0.36, 0.08],
+        ));
+        for side in [-1.0, 1.0] {
+            let wing = frame
+                * Mat4::from_translation(Vec3::new(0.0, side * 2.8, 0.0))
+                * Mat4::from_rotation_z(side * 0.16)
+                * Mat4::from_scale(Vec3::new(0.35, 3.8, 1.8));
+            out.push(voyage_cube(
+                wing,
+                [0.18, 0.82, 1.0],
+                [0.18, 0.65, 1.10],
+            ));
+        }
+        out.push(voyage_cube(
+            frame
+                * Mat4::from_translation(Vec3::new(-1.1, 0.0, 0.0))
+                * Mat4::from_scale(Vec3::splat(0.9)),
+            [1.0, 0.92, 0.65],
+            [1.55, 1.05, 0.28],
+        ));
+    }
+
+    for ship in system.freighter_ships(time) {
+        let color = ship.color;
+        let tint = [
+            0.85 + color[0] * 0.15,
+            0.85 + color[1] * 0.15,
+            0.85 + color[2] * 0.15,
+        ];
+        let emissive = [color[0] * 0.45, color[1] * 0.45, color[2] * 0.45];
+        let rotation = Quat::from_rotation_arc(Vec3::Y, ship.forward);
+        models.push(voyage_model(
+            ModelId::StarshipS4,
+            Mat4::from_translation(ship.pos)
+                * Mat4::from_mat3(Mat3::from_quat(rotation))
+                * Mat4::from_scale(Vec3::splat(2.35)),
+            tint,
+            emissive,
+        ));
+        for (i, dist) in [3.4, 6.2, 9.0, 11.8].into_iter().enumerate() {
+            let scale = 0.85 - i as f32 * 0.16;
+            let glow = 2.4 - i as f32 * 0.42;
+            out.push(voyage_cube(
+                Mat4::from_translation(ship.pos - ship.forward * dist)
+                    * Mat4::from_mat3(Mat3::from_quat(rotation))
+                    * Mat4::from_scale(Vec3::splat(scale)),
+                color,
+                [color[0] * glow, color[1] * glow, color[2] * glow],
+            ));
+        }
+    }
+    out.truncate(MAX_ENTITIES);
+    models.truncate(super::models::MAX_MODEL_INSTANCES);
+    (out, models)
+}
+
 /// Build the descending Starship and its retro-thruster flare for Entry.
 pub fn build_entry_instances(
     colony: &Colony,

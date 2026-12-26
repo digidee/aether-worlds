@@ -666,6 +666,8 @@ pub struct HudState {
     pub exit_galaxy_request: bool,
     pub select_galaxy_planet_request: Option<usize>,
     pub colonize_galaxy_planet_request: Option<usize>,
+    pub travel_to_galaxy_planet_request: Option<usize>,
+    pub build_dyson_node_request: bool,
     /// Track last viewport size so floating HUD windows auto-reflow to screen
     /// edges and fit the new height whenever the OS window is resized.
     pub last_hud_size: egui::Vec2,
@@ -1018,8 +1020,9 @@ fn galaxy_hud(
     colony: &Colony,
     st: &mut HudState,
     system: &crate::render::galaxy::GalaxySystem,
-    selected_idx: Option<usize>,
+    cam: &crate::render::galaxy::GalaxyCamera,
 ) {
+    let selected_idx = cam.selected_planet;
     ctx.root_ui(|ui| {
         bar_row(ui, |ui| {
             if toggle_btn(ui, true, "[Galaxy]")
@@ -1084,6 +1087,107 @@ fn galaxy_hud(
             });
         });
 
+    let time = crate::render::scene_time(colony);
+    let vp = ctx.content_rect().size();
+    for (idx, planet) in system.planets.iter().enumerate() {
+        let anchor_3d = system.planet_pos(idx, time)
+            + glam::Vec3::new(0.0, planet.planet_radius * 1.45 + 3.0, 0.0);
+        let Some([sx, sy]) = cam.project_to_screen(anchor_3d, [vp.x, vp.y]) else {
+            continue;
+        };
+        if sx < 16.0 || sx > vp.x - 16.0 || sy < 86.0 || sy > vp.y - 16.0 {
+            continue;
+        }
+        let border = if selected_idx == Some(idx) {
+            Color32::from_rgb(255, 196, 64)
+        } else if planet.is_current {
+            Color32::from_rgb(60, 220, 235)
+        } else if planet.colonized {
+            Color32::from_rgb(65, 220, 135)
+        } else {
+            Color32::from_rgb(105, 120, 145)
+        };
+        egui::Area::new(egui::Id::unique(("galaxy_label", idx)))
+            .fixed_pos(egui::pos2(sx - 44.0, sy - 14.0))
+            .order(egui::Order::Middle)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                egui::Frame::default()
+                    .fill(Color32::from_rgba_unmultiplied(7, 12, 22, 215))
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(5.0)
+                    .inner_margin(3.0)
+                    .show(ui, |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!(
+                                        "{}  {}",
+                                        planet.name,
+                                        planet.theme.short_tag()
+                                    ))
+                                    .color(Color32::from_rgb(225, 235, 245))
+                                    .size(10.0),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                            )
+                            .clicked()
+                        {
+                            st.select_galaxy_planet_request = Some(idx);
+                        }
+                    });
+            });
+    }
+
+    let dyson_build = colony.can_build_dyson_node();
+    egui::Area::new(egui::Id::unique("galaxy_dyson_card"))
+        .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(8.0, -14.0))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            panel().show(ui, |ui| {
+                ui.set_width(230.0);
+                ui.label(
+                    RichText::new(format!(
+                        "AETHER DYSON RING: {}/{} (+{}% Speed)",
+                        colony.dyson_nodes,
+                        Colony::DYSON_MAX_NODES,
+                        colony.dyson_nodes.min(Colony::DYSON_MAX_NODES) * 5
+                    ))
+                    .strong()
+                    .color(OV_AMBER),
+                );
+                ui.add(
+                    egui::ProgressBar::new(
+                        colony.dyson_nodes as f32 / Colony::DYSON_MAX_NODES as f32,
+                    )
+                    .desired_width(230.0)
+                    .fill(OV_AMBER),
+                );
+                if colony.dyson_nodes >= Colony::DYSON_MAX_NODES {
+                    ui.label(
+                        RichText::new("DYSON RING COMPLETE -- MAX SOLAR HARVEST")
+                            .color(OV_AMBER),
+                    );
+                } else {
+                    ui.label("Cost: 6 IronIngot + 4 AetherCell");
+                    if ui
+                        .add_enabled(
+                            dyson_build.is_ok(),
+                            egui::Button::new("[Launch Dyson Collector]"),
+                        )
+                        .clicked()
+                    {
+                        st.build_dyson_node_request = true;
+                    }
+                    if let Err(reason) = dyson_build {
+                        ui.label(RichText::new(reason).color(OV_AMBER));
+                    }
+                }
+            });
+        });
+
     let Some(idx) = selected_idx else { return };
     let Some(planet) = system.planets.get(idx).cloned() else { return };
     let status = if planet.is_current {
@@ -1120,6 +1224,12 @@ fn galaxy_hud(
                     planet.iron_richness, planet.crystal_richness
                 ));
                 ui.label(format!("Hazards: {}", planet.hazards));
+                let export = Colony::biome_export_resource(planet.theme).name();
+                ui.label(if planet.colonized {
+                    format!("Export: {export} (+2 / freighter)")
+                } else {
+                    format!("Potential Export: {export}")
+                });
                 let (relic, bonus) = dynasty_relic_desc(planet.theme);
                 let unlocked = colony.has_relic(planet.theme);
                 ui.label(
@@ -1134,6 +1244,23 @@ fn galaxy_hud(
                 if planet.is_current {
                     if ui.button("[Return to Surface]").clicked() {
                         st.exit_galaxy_request = true;
+                    }
+                } else if planet.colonized {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("[Travel to World]")
+                                    .strong()
+                                    .color(Color32::from_rgb(8, 24, 30)),
+                            )
+                            .fill(OV_CYAN),
+                        )
+                        .on_hover_text(
+                            "Save current colony and jump back to this colonized world",
+                        )
+                        .clicked()
+                    {
+                        st.travel_to_galaxy_planet_request = Some(idx);
                     }
                 } else if ready {
                     let response = ui.add(
@@ -1169,7 +1296,10 @@ pub fn draw(
     st: &mut HudState,
     cam_dist: f32,
     cam_focus_dir: glam::Vec3,
-    galaxy: Option<(&crate::render::galaxy::GalaxySystem, Option<usize>)>,
+    galaxy: Option<(
+        &crate::render::galaxy::GalaxySystem,
+        &crate::render::galaxy::GalaxyCamera,
+    )>,
 ) {
     let viewport_size = ctx.content_rect().size();
     st.hud_reflow_frame = st.last_hud_size != egui::Vec2::ZERO
@@ -1179,10 +1309,9 @@ pub fn draw(
         st.window_rects.clear();
         st.resize_pos_dirty.clear();
     }
-    if st.galaxy_mode
-        && let Some((system, selected_idx)) = galaxy
+    if st.galaxy_mode && let Some((system, cam)) = galaxy
     {
-        galaxy_hud(ctx, colony, st, system, selected_idx);
+        galaxy_hud(ctx, colony, st, system, cam);
         return;
     }
     ctx.root_ui(|ui| {
@@ -6079,6 +6208,8 @@ impl Default for HudState {
             exit_galaxy_request: false,
             select_galaxy_planet_request: None,
             colonize_galaxy_planet_request: None,
+            travel_to_galaxy_planet_request: None,
+            build_dyson_node_request: false,
             last_hud_size: egui::Vec2::ZERO,
             hud_reflow_frame: false,
             window_rects: std::collections::HashMap::new(),
