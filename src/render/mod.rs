@@ -167,6 +167,8 @@ pub struct Renderer {
     pub highway_preview: Vec<(TileCoord, BlueprintKind)>,
     /// M32: 3D logistics flow and charger coverage overlay.
     pub logistics_overlay: bool,
+    /// M62: selected galaxy planet target-lock reticle in both galaxy views.
+    pub galaxy_selected_planet: Option<usize>,
     /// M49: strain pinned in the Evolution Lab, highlighted on bots and map.
     pub pinned_strain: Option<String>,
 }
@@ -378,6 +380,7 @@ impl Renderer {
             highway_anchor: None,
             highway_preview: Vec::new(),
             logistics_overlay: false,
+            galaxy_selected_planet: None,
             pinned_strain: None,
         };
         // Dark theme: bright text on dark panels stays readable over any scene.
@@ -567,6 +570,11 @@ impl Renderer {
         let (empire_cubes, empire_models) =
             entities::build_galaxy_empire_instances(system, time, colony.dyson_nodes);
         trail_instances.extend(empire_cubes);
+        trail_instances.extend(entities::build_galaxy_selection_reticle(
+            system,
+            cam.selected_planet,
+            time,
+        ));
         trail_instances.truncate(entities::MAX_ENTITIES);
         ship_instances.extend(empire_models);
         ship_instances.truncate(models::MAX_MODEL_INSTANCES);
@@ -1084,6 +1092,18 @@ impl Renderer {
                 instance.model = unified * instance.model;
                 instance
             }));
+            insts.extend(
+                entities::build_galaxy_selection_reticle(
+                    system,
+                    self.galaxy_selected_planet,
+                    time,
+                )
+                .into_iter()
+                .map(|mut instance| {
+                    instance.model = unified * instance.model;
+                    instance
+                }),
+            );
             model_list.extend(empire_models.into_iter().map(|(id, mut instance)| {
                 instance.model = unified * instance.model;
                 (id, instance)

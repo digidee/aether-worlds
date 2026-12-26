@@ -14,7 +14,10 @@
 mod galaxy;
 mod landmarks;
 
-pub use galaxy::{build_entry_instances, build_galaxy_empire_instances, build_transit_instances};
+pub use galaxy::{
+    build_entry_instances, build_galaxy_empire_instances, build_galaxy_selection_reticle,
+    build_transit_instances,
+};
 use landmarks::push_landmark_instances;
 
 use bytemuck::{Pod, Zeroable};

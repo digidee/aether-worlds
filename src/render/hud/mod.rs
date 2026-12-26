@@ -1022,6 +1022,64 @@ fn all_edge_resize_handles<R>(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TopBarAlertAction {
+    Vault,
+    Starship,
+    WarpGate,
+    DysonNode,
+}
+
+#[derive(Clone, Copy)]
+struct TopBarAlert {
+    label: &'static str,
+    tooltip: &'static str,
+    fill: Color32,
+    text: Color32,
+    action: TopBarAlertAction,
+}
+
+fn top_bar_alert(colony: &Colony) -> Option<TopBarAlert> {
+    if colony.active_dilemma.is_some() {
+        Some(TopBarAlert {
+            label: "[! Vault Ready]",
+            tooltip: "An Ancient Vault dilemma awaits your decision",
+            fill: Color32::from_rgb(70, 34, 90),
+            text: Color32::from_rgb(255, 220, 110),
+            action: TopBarAlertAction::Vault,
+        })
+    } else if colony.can_launch_starship() && !colony.starship_launched {
+        Some(TopBarAlert {
+            label: "[! Starship Ready]",
+            tooltip: "Colony Starship Stage 4 complete - click to launch!",
+            fill: Color32::from_rgb(95, 62, 18),
+            text: Color32::from_rgb(255, 225, 115),
+            action: TopBarAlertAction::Starship,
+        })
+    } else if colony.dyson_nodes >= Colony::DYSON_MAX_NODES
+        && !colony.warp_gate_built
+        && colony.can_build_warp_gate().is_ok()
+    {
+        Some(TopBarAlert {
+            label: "[! Warp Gate Ready]",
+            tooltip: "Aether Warp Gate ready to construct in Galaxy View",
+            fill: Color32::from_rgb(56, 26, 92),
+            text: Color32::from_rgb(215, 175, 255),
+            action: TopBarAlertAction::WarpGate,
+        })
+    } else if colony.can_build_dyson_node().is_ok() {
+        Some(TopBarAlert {
+            label: "[+ Dyson Node Ready]",
+            tooltip: "Resources available to expand the Dyson Sphere in Galaxy View",
+            fill: Color32::from_rgb(22, 68, 80),
+            text: Color32::from_rgb(255, 220, 110),
+            action: TopBarAlertAction::DysonNode,
+        })
+    } else {
+        None
+    }
+}
+
 fn panel() -> egui::Frame {
     egui::Frame::default()
         .fill(Color32::from_rgba_unmultiplied(12, 16, 24, 214))
@@ -1372,6 +1430,22 @@ pub fn draw(
             .clicked()
         {
             st.toggle_galaxy_request = true;
+        }
+        if let Some(alert) = top_bar_alert(colony) {
+            let button = ui.add(
+                egui::Button::new(RichText::new(alert.label).color(alert.text).strong())
+                    .fill(alert.fill)
+                    .stroke(Stroke::new(1.0, alert.text)),
+            );
+            if button.on_hover_text(alert.tooltip).clicked() {
+                match alert.action {
+                    TopBarAlertAction::Vault => {}
+                    TopBarAlertAction::Starship => st.victory_modal_open = true,
+                    TopBarAlertAction::WarpGate | TopBarAlertAction::DysonNode => {
+                        st.toggle_galaxy_request = true;
+                    }
+                }
+            }
         }
     });
 
@@ -4739,6 +4813,36 @@ impl Default for HudState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn top_bar_alert_priority_and_ascii_labels() {
+        let mut colony = Colony::new(11);
+        colony.starship_stage = 4;
+        colony.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::Launchpad,
+            tile: TileCoord::new(crate::voxel::Face::PosY, 30, 30),
+        });
+        colony.stockpile.add(Resource::IronIngot, 6);
+        colony.stockpile.add(Resource::AetherCell, 4);
+        colony.active_dilemma = Some(crate::sim::GodDilemma {
+            title: "ANCIENT VAULT AWAKENED".to_string(),
+            prompt: "Test vault".to_string(),
+            choices: ["Sci", "Energy", "Mutate"],
+        });
+
+        let vault = top_bar_alert(&colony).expect("vault alert");
+        assert_eq!(vault.label, "[! Vault Ready]");
+        colony.active_dilemma = None;
+        let starship = top_bar_alert(&colony).expect("starship alert");
+        assert_eq!(starship.label, "[! Starship Ready]");
+        colony.starship_launched = true;
+        let dyson = top_bar_alert(&colony).expect("Dyson alert");
+        assert_eq!(dyson.label, "[+ Dyson Node Ready]");
+        for alert in [vault, starship, dyson] {
+            assert!(alert.label.is_ascii());
+            assert!(alert.tooltip.is_ascii());
+        }
+    }
 
     #[test]
     fn resource_rate_tracker_and_progressive_dock_default() {

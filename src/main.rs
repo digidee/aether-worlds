@@ -2169,6 +2169,7 @@ impl App {
         } else {
             None
         };
+        renderer.galaxy_selected_planet = self.galaxy_cam.selected_planet;
         renderer.render(
             &mut self.colony,
             &self.cam,

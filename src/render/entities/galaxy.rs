@@ -354,6 +354,59 @@ pub fn build_galaxy_empire_instances(
     (out, models)
 }
 
+/// M62: eight rotating equatorial brackets and four polar lock pips.
+pub fn build_galaxy_selection_reticle(
+    system: &galaxy::GalaxySystem,
+    selected_planet: Option<usize>,
+    time: f32,
+) -> Vec<EInst> {
+    let Some(idx) = selected_planet else {
+        return Vec::new();
+    };
+    let Some(planet) = system.planets.get(idx) else {
+        return Vec::new();
+    };
+    let center = system.planet_pos(idx, time);
+    let radius = planet.planet_radius * 1.52;
+    let pulse = 1.35 + 0.35 * (time * 3.5).sin();
+    let mut out = Vec::with_capacity(12);
+    for k in 0..8 {
+        let angle = k as f32 * std::f32::consts::TAU / 8.0 + time * 0.45;
+        let (sin_a, cos_a) = angle.sin_cos();
+        let pos = center + Vec3::new(radius * cos_a, 0.0, radius * sin_a);
+        let color = if k % 2 == 0 {
+            [0.25, 0.94, 1.0]
+        } else {
+            [1.0, 0.82, 0.30]
+        };
+        out.push(voyage_cube(
+            Mat4::from_translation(pos)
+                * Mat4::from_rotation_y(-angle)
+                * Mat4::from_scale(Vec3::new(0.45, 0.45, planet.planet_radius * 0.52)),
+            color,
+            [color[0] * pulse, color[1] * pulse, color[2] * pulse],
+        ));
+    }
+    for k in 0..4 {
+        let angle = k as f32 * std::f32::consts::FRAC_PI_2 + time * 0.45;
+        let offset = Mat3::from_rotation_x(0.55)
+            * Vec3::new(radius * angle.cos(), radius * angle.sin(), 0.0);
+        let pos = if k < 2 {
+            center + Vec3::Y * radius * if k == 0 { 1.0 } else { -1.0 }
+        } else {
+            center + offset
+        };
+        out.push(voyage_cube(
+            Mat4::from_translation(pos)
+                * Mat4::from_rotation_y(angle)
+                * Mat4::from_scale(Vec3::splat(0.38)),
+            [0.65, 0.90, 1.0],
+            [0.55 * pulse, 0.75 * pulse, 1.0 * pulse],
+        ));
+    }
+    out
+}
+
 /// Build the descending Starship and its retro-thruster flare for Entry.
 pub fn build_entry_instances(
     colony: &Colony,
@@ -410,6 +463,28 @@ pub fn build_entry_instances(
 mod tests {
     use super::*;
     use crate::voxel::PlanetTheme;
+
+    #[test]
+    fn galaxy_selection_reticle_is_finite_and_centered_on_target() {
+        let system = galaxy::GalaxySystem::generate(
+            42,
+            PlanetTheme::Terran,
+            &[PlanetTheme::Terran],
+        );
+        assert!(build_galaxy_selection_reticle(&system, None, 3.0).is_empty());
+        assert!(build_galaxy_selection_reticle(&system, Some(999), 3.0).is_empty());
+
+        let center = system.planet_pos(1, 3.0);
+        let instances = build_galaxy_selection_reticle(&system, Some(1), 3.0);
+        assert!(instances.len() >= 8);
+        for instance in instances {
+            assert!(instance.model.to_cols_array().into_iter().all(|v| v.is_finite()));
+            assert!(instance.color.into_iter().all(|v| v.is_finite()));
+            assert!(instance.emissive.into_iter().all(|v| v.is_finite()));
+            let offset = (instance.model.w_axis.truncate() - center).length();
+            assert!((offset - system.planets[1].planet_radius * 1.52).abs() < 0.001);
+        }
+    }
 
     #[test]
     fn galaxy_belt_moonlets_and_trade_relays_are_finite() {
