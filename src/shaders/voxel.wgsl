@@ -94,6 +94,28 @@ fn vnoise2(p : vec2<f32>) -> f32 {
 
 // M9 Bug 5: daytime sky horizon colour (matches background.wgsl `hor`) —
 // the distance-haze target so terrain dissolves into the horizon.
+// These mirror voxel::PLANET_R and voxel::LAYER_H exactly.
+const BASE_R : f32 = 64.0;
+const STEP_R : f32 = 0.85;
+
+// Two smooth noise octaves projected from the spherical direction. The
+// drift is shared by terrain and entities so cloud shadows line up.
+fn cloud_shadow_factor(wpos : vec3<f32>, time : f32, sun_elev : f32) -> f32 {
+    if (sun_elev <= 0.05) {
+        return 1.0;
+    }
+    let up = normalize(wpos);
+    let p = vec2<f32>(
+        dot(up, vec3<f32>(0.83, 0.55, 0.12)),
+        dot(up, vec3<f32>(-0.27, 0.41, 0.87))
+    ) * 3.0 + vec2<f32>(time * 0.012, time * 0.008);
+    let n0 = vnoise2(p);
+    let n1 = vnoise2(p * 2.07 + vec2<f32>(17.3, 9.2));
+    let n = n0 * 0.65 + n1 * 0.35;
+    let cloud_clear = smoothstep(0.22, 0.78, n);
+    return mix(0.84, 1.0, cloud_clear);
+}
+
 const HAZE_DAY : vec3<f32> = vec3<f32>(0.30, 0.50, 0.82);
 
 fn shadow_factor(uv : vec2<f32>, depth : f32) -> f32 {
@@ -120,8 +142,8 @@ fn shadow_factor(uv : vec2<f32>, depth : f32) -> f32 {
 
 // Inverse of the equiangular cube-sphere mapping in voxel/mod.rs. The
 // returned coordinates select one of six 64-pixel atlas strips.
-fn sample_fog_vis(wpos: vec3<f32>) -> f32 {
-    let d = normalize(wpos);
+fn fog_atlas_coord(dir : vec3<f32>) -> vec2<i32> {
+    let d = normalize(dir);
     let ad = abs(d);
     var face = 0.0;
     var major = d.y;
@@ -170,7 +192,71 @@ fn sample_fog_vis(wpos: vec3<f32>) -> f32 {
     let face_i = i32(face);
     let tile_u = clamp(i32(floor(au)), 0, 63);
     let tile_v = clamp(i32(floor(av)), 0, 63);
-    return textureLoad(fog_atlas, vec2<i32>(face_i * 64 + tile_u, tile_v), 0).r;
+    return vec2<i32>(face_i * 64 + tile_u, tile_v);
+}
+
+fn sample_fog_vis(wpos : vec3<f32>) -> f32 {
+    let coord = fog_atlas_coord(wpos);
+    return textureLoad(fog_atlas, coord, 0).r;
+}
+
+// The green channel stores the exact integer voxel height. Unknown tiles
+// return the base radius so hidden terrain cannot cast shadows or reflect.
+fn sample_terrain_r(dir : vec3<f32>) -> f32 {
+    let coord = fog_atlas_coord(dir);
+    let texel = textureLoad(fog_atlas, coord, 0);
+    if (texel.r < 128.0 / 255.0) {
+        return BASE_R;
+    }
+    let h = texel.g * 255.0;
+    return BASE_R + h * STEP_R;
+}
+
+// Fourteen short radial samples along the sun give distant voxel cliffs a
+// soft shadow even when they are outside the orthographic shadow frustum.
+fn ray_march_voxel_shadow(wpos : vec3<f32>, n : vec3<f32>, sun : vec3<f32>) -> f32 {
+    let up = normalize(wpos);
+    let ndl = dot(n, sun);
+    let sun_elev = dot(up, sun);
+    if (ndl <= 0.01 || sun_elev <= -0.05) {
+        return 1.0;
+    }
+    let origin = wpos + n * 0.25;
+    var res = 1.0;
+    for (var si = 0; si < 14; si = si + 1) {
+        let t = 0.7 + (13.3 / 13.0) * f32(si);
+        let p = origin + sun * t;
+        let terrain_r = sample_terrain_r(normalize(p));
+        res = min(res, clamp((length(p) - terrain_r) * 2.2 / t + 0.5, 0.0, 1.0));
+        if (res <= 0.0) {
+            break;
+        }
+    }
+    return res;
+}
+
+// Six tangent directions at two distances provide a cheap horizon-AO/GI
+// approximation on the spherical voxel surface.
+fn voxel_sky_ao(wpos : vec3<f32>, up : vec3<f32>) -> f32 {
+    let radial = length(wpos);
+    var tangent = cross(up, vec3<f32>(0.0, 1.0, 0.0));
+    if (length(tangent) < 0.01) {
+        tangent = cross(up, vec3<f32>(1.0, 0.0, 0.0));
+    }
+    tangent = normalize(tangent);
+    let bitangent = normalize(cross(up, tangent));
+    var horizon = 0.0;
+    for (var di = 0; di < 2; di = di + 1) {
+        let dist = mix(2.0, 5.0, f32(di));
+        for (var ai = 0; ai < 6; ai = ai + 1) {
+            let angle = f32(ai) * 6.283185307179586 / 6.0;
+            let tangent_dir = tangent * cos(angle) + bitangent * sin(angle);
+            let p = wpos + tangent_dir * dist;
+            let rise = sample_terrain_r(normalize(p)) - radial;
+            horizon = max(horizon, smoothstep(0.15, 2.8, rise));
+        }
+    }
+    return mix(0.68, 1.0, 1.0 - horizon);
 }
 
 fn apply_mist(col: vec3<f32>, wpos: vec3<f32>, vis: f32, local_night: f32, twilight: f32) -> vec3<f32> {
@@ -249,12 +335,21 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     sun_col = mix(sun_col, vec3<f32>(1.0, 0.72, 0.42) * g.era_tint.rgb, golden_hour * 0.82);
     sun_col = sun_col + vec3<f32>(1.0, 0.48, 0.22) * twilight * 0.12;
 
+    // Horizon occlusion belongs to the ambient/GI term, not the direct sun.
+    if g.params.w < 0.5 {
+        amb = amb * voxel_sky_ao(i.wpos, up);
+    }
+
     let haze_day = mix(HAZE_DAY, vec3<f32>(0.48, 0.40, 0.32), golden_hour * 0.45);
 
     var col : vec3<f32> = albedo * (amb + sun_col * ndl * sun_i);
     if g.params.w < 0.5 {
         let uv = vec2<f32>(i.lp.x / i.lp.w * 0.5 + 0.5, 0.5 - i.lp.y / i.lp.w * 0.5);
-        col = col * shadow_factor(uv, i.lp.z / i.lp.w * 0.5 + 0.5);
+        let shadow_map_factor = shadow_factor(uv, i.lp.z / i.lp.w * 0.5 + 0.5);
+        let voxel_ray_shadow = ray_march_voxel_shadow(i.wpos, n, sun);
+        let shadow = min(shadow_map_factor, mix(0.32, 1.0, voxel_ray_shadow));
+        col = col * shadow;
+        col = col * cloud_shadow_factor(i.wpos, t, sun_elev);
 
         // A restrained Blinn-Phong glint on upward-facing bright, icy and
         // mineral surfaces. Dark grass/dirt stays matte; the small highlight
@@ -320,15 +415,34 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
         let turq = vec3<f32>(0.09, 0.55, 0.64);
         var wcol : vec3<f32> = mix(deep, turq, smoothstep(0.22, 0.86, dn)) * (0.52 + 0.62 * ndl2);
         wcol = wcol + albedo * 0.30; // keep the kind's fluid tint (lava/ice)
+        // March the perturbed reflection ray through the same height atlas.
+        // A hit darkens the Fresnel sky colour toward a subtle cliff teal.
+        let refl = reflect(-v, n2);
+        let refl_origin = i.wpos + n2 * 0.08;
+        var cliff_hit = 0.0;
+        for (var ri = 0; ri < 10; ri = ri + 1) {
+            let rt = 1.0 + (11.0 / 9.0) * f32(ri);
+            let rp = refl_origin + refl * rt;
+            if (sample_terrain_r(normalize(rp)) > length(rp)) {
+                cliff_hit = 1.0;
+                break;
+            }
+        }
         // Fresnel sky reflection and a Blinn-Phong sun sparkle.
         let fres = pow(1.0 - max(dot(n2, v), 0.0), 4.0);
-        wcol = wcol + vec3<f32>(0.30, 0.52, 0.72) * fres * (0.42 + 0.18 * (1.0 - local_night));
+        let reflection_color = mix(
+            vec3<f32>(0.30, 0.52, 0.72),
+            vec3<f32>(0.025, 0.12, 0.14),
+            cliff_hit * 0.72
+        );
+        wcol = wcol + reflection_color * fres * (0.42 + 0.18 * (1.0 - local_night));
         let h = normalize(sun + v);
         let spec = pow(max(dot(n2, h), 0.0), 48.0);
         wcol = wcol + sun_col * spec * (1.0 - local_night) * 0.85;
         // Soft coastal foam (slow, low-frequency — no stripes).
         let foam_n = 0.6 + 0.4 * sin(t * 2.2 + i.wpos.x * 0.5 + i.wpos.z * 0.4);
         wcol = mix(wcol, vec3<f32>(0.92, 0.97, 1.0) * (0.5 + 0.5 * ndl2), i.aux * foam_n * 0.8);
+        wcol = wcol * cloud_shadow_factor(i.wpos, t, sun_elev);
         // M9 Bug 5: gentle distance haze matched to the sky horizon.
         let hz = smoothstep(90.0, 520.0, length(g.cam_pos.xyz - i.wpos)) * mix(0.5, 0.18, local_night);
         wcol = mix(wcol, mix(haze_day, vec3<f32>(0.045, 0.06, 0.10), local_night), hz);

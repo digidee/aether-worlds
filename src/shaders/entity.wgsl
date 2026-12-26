@@ -35,6 +35,10 @@ struct EInst {
 @group(0) @binding(2) var fog_atlas : texture_2d<f32>;
 @group(0) @binding(3) var fog_sampler : sampler;
 
+// Matches voxel::PLANET_R and voxel::LAYER_H in the Rust world.
+const BASE_R : f32 = 64.0;
+const STEP_R : f32 = 0.85;
+
 struct VSIn {
     @location(0) pos      : vec3<f32>,
     @location(1) color    : vec3<f32>,
@@ -74,8 +78,43 @@ fn vs_main(@builtin(instance_index) ii : u32, i : VSIn) -> VSOut {
     return o;
 }
 
-fn sample_fog_vis(wpos: vec3<f32>) -> f32 {
-    let d = normalize(wpos);
+fn hash13(p : vec3<f32>) -> f32 {
+    let q = vec3<f32>(dot(p, vec3<f32>(127.1, 311.7, 74.7)),
+                      dot(p, vec3<f32>(269.5, 183.3, 246.1)),
+                      dot(p, vec3<f32>(113.5, 271.9, 124.6)));
+    return fract(sin(q.x * 12.9898 + q.y * 78.233 + q.z * 37.719) * 43758.5453);
+}
+
+fn vnoise2(p : vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let u = f * f * (3.0 - 2.0 * f);
+    let n00 = hash13(vec3<f32>(i, 0.0));
+    let n10 = hash13(vec3<f32>(i + vec2<f32>(1.0, 0.0), 0.0));
+    let n01 = hash13(vec3<f32>(i + vec2<f32>(0.0, 1.0), 0.0));
+    let n11 = hash13(vec3<f32>(i + vec2<f32>(1.0, 1.0), 0.0));
+    return mix(mix(n00, n10, u.x), mix(n01, n11, u.x), u.y);
+}
+
+// Keep the entity cloud pattern identical to the voxel cloud pattern.
+fn cloud_shadow_factor(wpos : vec3<f32>, time : f32, sun_elev : f32) -> f32 {
+    if (sun_elev <= 0.05) {
+        return 1.0;
+    }
+    let up = normalize(wpos);
+    let p = vec2<f32>(
+        dot(up, vec3<f32>(0.83, 0.55, 0.12)),
+        dot(up, vec3<f32>(-0.27, 0.41, 0.87))
+    ) * 3.0 + vec2<f32>(time * 0.012, time * 0.008);
+    let n0 = vnoise2(p);
+    let n1 = vnoise2(p * 2.07 + vec2<f32>(17.3, 9.2));
+    let n = n0 * 0.65 + n1 * 0.35;
+    let cloud_clear = smoothstep(0.22, 0.78, n);
+    return mix(0.84, 1.0, cloud_clear);
+}
+
+fn fog_atlas_coord(dir : vec3<f32>) -> vec2<i32> {
+    let d = normalize(dir);
     let ad = abs(d);
     var face = 0.0;
     var major = d.y;
@@ -119,12 +158,25 @@ fn sample_fog_vis(wpos: vec3<f32>) -> f32 {
     let pi = 3.14159265358979323846;
     let au = (atan(dot(d, u_axis) * inv) / (pi * 0.25) + 1.0) * 32.0;
     let av = (atan(dot(d, v_axis) * inv) / (pi * 0.25) + 1.0) * 32.0;
-    // Use the same discrete atlas lookup as terrain, so interpolation cannot
-    // reveal an unknown entity next to a surveyed tile.
     let face_i = i32(face);
     let tile_u = clamp(i32(floor(au)), 0, 63);
     let tile_v = clamp(i32(floor(av)), 0, 63);
-    return textureLoad(fog_atlas, vec2<i32>(face_i * 64 + tile_u, tile_v), 0).r;
+    return vec2<i32>(face_i * 64 + tile_u, tile_v);
+}
+
+fn sample_fog_vis(wpos : vec3<f32>) -> f32 {
+    let coord = fog_atlas_coord(wpos);
+    return textureLoad(fog_atlas, coord, 0).r;
+}
+
+fn sample_terrain_r(dir : vec3<f32>) -> f32 {
+    let coord = fog_atlas_coord(dir);
+    let texel = textureLoad(fog_atlas, coord, 0);
+    if (texel.r < 128.0 / 255.0) {
+        return BASE_R;
+    }
+    let h = texel.g * 255.0;
+    return BASE_R + h * STEP_R;
 }
 
 fn apply_mist(col: vec3<f32>, wpos: vec3<f32>, vis: f32, local_night: f32, twilight: f32) -> vec3<f32> {
@@ -174,6 +226,14 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     sun_col = mix(sun_col, vec3<f32>(1.0, 0.72, 0.42) * g.era_tint.rgb, golden_hour * 0.82);
     sun_col = sun_col + vec3<f32>(1.0, 0.48, 0.22) * twilight * 0.12;
     var col = i.color * (amb + sun_col * ndl * sun_i);
+
+    // Ground every asset at its base, then let the same drifting cloud
+    // field pass over buildings, bots, trees, and terrain.
+    let terrain_r = sample_terrain_r(up);
+    let above = max(length(i.wpos) - terrain_r, 0.0);
+    let contact = mix(0.68, 1.0, smoothstep(0.0, 0.75, above));
+    let cloud_shadow = cloud_shadow_factor(i.wpos, g.params.z, sun_elev);
+    col = col * contact * cloud_shadow;
 
     // Sun-tinted Fresnel rim: warm on the lit edge, a restrained cool fill
     // on the shadow edge. The 0.16..0.22 range is deliberately below the

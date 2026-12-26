@@ -126,6 +126,7 @@ pub struct Renderer {
     fog_sampler: wgpu::Sampler,
     fog_uploaded: bool,
     fog_last_enabled: Option<bool>,
+    last_height_epoch: u64,
     chunk_cache: ChunkCache,
     entity_vbuf: wgpu::Buffer,
     entity_ibuf: wgpu::Buffer,
@@ -192,7 +193,8 @@ impl Renderer {
         });
         let shadow_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        // Six 64x64 cube-face strips in one 384x64 R8 atlas (24 KiB).
+        // Six 64x64 cube-face strips in one 384x64 RG8 atlas (48 KiB).
+        // .r is fog visibility; .g is the exact voxel surface height.
         let fog_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("fog-of-war-atlas"),
             dimension: wgpu::TextureDimension::D2,
@@ -203,7 +205,7 @@ impl Renderer {
             },
             mip_level_count: 1,
             sample_count: 1,
-            format: wgpu::TextureFormat::R8Unorm,
+            format: wgpu::TextureFormat::Rg8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -284,6 +286,7 @@ impl Renderer {
             fog_sampler,
             fog_uploaded: false,
             fog_last_enabled: None,
+            last_height_epoch: 0,
             chunk_cache,
             entity_vbuf,
             entity_ibuf,
@@ -423,27 +426,33 @@ impl Renderer {
         self.queue
             .write_buffer(&self.pipes.water_uniform_buf, 0, cast_slice(&[water_uniforms]));
 
-        // Upload only when discovery changes or the mist toggle changes. The
-        // atlas is a 384x64 row-major image: x = face * 64 + u, y = v.
-        // Unknown tiles stay at zero even when mist is disabled: the toggle
-        // changes presentation of surveyed tiles, never their knowledge.
-        if !self.fog_uploaded || colony.fog_dirty || self.fog_last_enabled != Some(fog_enabled) {
-            let mut atlas = vec![0u8; 384 * 64];
+        // Upload when discovery, the mist toggle, or terrain height changes.
+        // The atlas is a 384x64 row-major RG8 image: x = face * 64 + u, y = v.
+        // Unknown tiles keep their fog value at zero; their heights are packed
+        // but shader lookups are gated by .r so they cannot affect lighting.
+        if !self.fog_uploaded
+            || colony.fog_dirty
+            || self.fog_last_enabled != Some(fog_enabled)
+            || self.last_height_epoch != colony.sculpt_epoch
+        {
+            let mut atlas = vec![0u8; 384 * 64 * 2];
             if colony.discovered.len() == 6 * crate::voxel::FACE_TILES {
                 let face_n = crate::voxel::FACE_N as usize;
                 for face in 0..6usize {
                     for u in 0..face_n {
                         for v in 0..face_n {
                             let src = (face * face_n + u) * face_n + v;
-                            let dst = v * 384 + face * face_n + u;
+                            let texel = v * 384 + face * face_n + u;
+                            let byte = texel * 2;
                             let discovered = colony.discovered[src];
-                            atlas[dst] = if discovered >= 128 && !fog_enabled {
+                            atlas[byte] = if discovered >= 128 && !fog_enabled {
                                 255
                             } else if discovered >= 128 {
                                 discovered
                             } else {
                                 0
                             };
+                            atlas[byte + 1] = colony.world.heights[src];
                         }
                     }
                 }
@@ -458,7 +467,7 @@ impl Renderer {
                 &atlas,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(384),
+                    bytes_per_row: Some(384 * 2),
                     rows_per_image: Some(64),
                 },
                 wgpu::Extent3d {
@@ -470,6 +479,7 @@ impl Renderer {
             colony.fog_dirty = false;
             self.fog_uploaded = true;
             self.fog_last_enabled = Some(fog_enabled);
+            self.last_height_epoch = colony.sculpt_epoch;
         }
 
         // ---- Entities (upright on the 360° sphere: Blender .glb + FX cubes) ----
