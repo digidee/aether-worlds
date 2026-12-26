@@ -539,8 +539,10 @@ pub struct HudState {
     pub hud_reflow_frame: bool,
     /// User-resized window rects (all 4 edges / corners) keyed by window id.
     pub window_rects: std::collections::HashMap<egui::Id, egui::Rect>,
-    /// Windows whose min corner moved from a Top/Left edge drag; their
-    /// `current_pos(r.min)` is applied on the next frame without blocking
+    /// Live rendered rects of floating HUD windows for strict non-overlap.
+    pub live_window_rects: std::collections::HashMap<egui::Id, egui::Rect>,
+    /// Windows whose min corner moved from a Top/Left edge drag or overlap push;
+    /// their `current_pos(r.min)` is applied on the next frame without blocking
     /// normal title-bar dragging.
     pub resize_pos_dirty: std::collections::HashSet<egui::Id>,
 }
@@ -573,21 +575,24 @@ impl RightHudLayout {
         let col1_outer = col1_w + 18.0;
         let col1_x = (hud_rect.right() - col1_outer - gap).max(hud_rect.left() + gap);
 
-        let col2_w = 196.0;
+        // Left column: CITIES on top, BOT ROSTER directly below it.
+        let col2_w = 240.0;
         let col2_x = hud_rect.left() + gap;
 
-        let globe_h = 156.0_f32.min((avail_h * 0.28).max(140.0));
+        let globe_h = (avail_h * 0.30).clamp(176.0, 260.0);
         let globe_y = bottom_y - globe_h;
 
-        let remaining_h = (globe_y - gap - top_y).max(200.0);
-        let civ_outer_h = (remaining_h * 0.50).clamp(155.0, 560.0);
-        let civ_total_h = (civ_outer_h - 44.0).max(110.0);
-        let civ_scroll_max_h = (civ_outer_h - 136.0).max(52.0);
+        // Right column: CIV SCORE above GLOBE MAP with clean non-overlapping gap.
+        let civ_outer_h = (globe_y - gap - top_y).clamp(160.0, 620.0);
+        let civ_total_h = (civ_outer_h - 54.0).max(110.0);
+        let civ_scroll_max_h = (civ_outer_h - 144.0).max(52.0);
 
-        let roster_y = top_y + civ_outer_h + gap;
-        let roster_outer_h = (globe_y - gap - roster_y).max(110.0);
-        let roster_total_h = (roster_outer_h - 56.0).max(56.0);
-        let roster_scroll_max_h = (roster_outer_h - 148.0).max(28.0);
+        // Left column: BOT ROSTER below CITIES (reserving ~210px for CITIES).
+        let cities_reserved_h = (avail_h * 0.30).clamp(170.0, 212.0);
+        let roster_y = top_y + cities_reserved_h + gap;
+        let roster_outer_h = (bottom_y - roster_y).clamp(140.0, 560.0);
+        let roster_total_h = (roster_outer_h - 54.0).max(96.0);
+        let roster_scroll_max_h = (roster_outer_h - 140.0).max(40.0);
 
         Self {
             top_y,
@@ -661,16 +666,117 @@ fn apply_edge_drag(
     out
 }
 
+fn hud_safe_bounds(viewport: egui::Rect) -> egui::Rect {
+    egui::Rect::from_min_max(
+        egui::pos2(viewport.left() + 6.0, viewport.top() + 72.0),
+        egui::pos2(
+            (viewport.right() - 6.0).max(viewport.left() + 240.0),
+            (viewport.bottom() - 66.0).max(viewport.top() + 260.0),
+        ),
+    )
+}
+
+/// Prevent `rect` from overlapping any other live HUD window (with a 6px gap).
+/// When resizing via `Some(edge)`, clamps only the dragged edge(s) cleanly;
+/// when moving/reflowing (`None`), pushes along the smallest separating axis.
+fn resolve_no_overlap(
+    mut rect: egui::Rect,
+    id: egui::Id,
+    edge: Option<ResizeEdge>,
+    live: &std::collections::HashMap<egui::Id, egui::Rect>,
+    min_size: egui::Vec2,
+    bounds: egui::Rect,
+) -> egui::Rect {
+    let gap = 6.0;
+    for _ in 0..3 {
+        let mut changed = false;
+        for (&other_id, &other) in live {
+            if other_id == id {
+                continue;
+            }
+            let blocked = other.expand(gap);
+            if !rect.intersects(blocked) {
+                continue;
+            }
+            changed = true;
+            if let Some(e) = edge {
+                let drag_left = matches!(
+                    e,
+                    ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft
+                );
+                let drag_right = matches!(
+                    e,
+                    ResizeEdge::Right | ResizeEdge::TopRight | ResizeEdge::BottomRight
+                );
+                let drag_top = matches!(
+                    e,
+                    ResizeEdge::Top | ResizeEdge::TopLeft | ResizeEdge::TopRight
+                );
+                let drag_bottom = matches!(
+                    e,
+                    ResizeEdge::Bottom | ResizeEdge::BottomLeft | ResizeEdge::BottomRight
+                );
+                if drag_left && rect.min.x < blocked.max.x && rect.max.x > blocked.max.x {
+                    rect.min.x = blocked.max.x.min(rect.max.x - min_size.x);
+                } else if drag_right && rect.max.x > blocked.min.x && rect.min.x < blocked.min.x {
+                    rect.max.x = blocked.min.x.max(rect.min.x + min_size.x);
+                } else if drag_top && rect.min.y < blocked.max.y && rect.max.y > blocked.max.y {
+                    rect.min.y = blocked.max.y.min(rect.max.y - min_size.y);
+                } else if drag_bottom && rect.max.y > blocked.min.y && rect.min.y < blocked.min.y {
+                    rect.max.y = blocked.min.y.max(rect.min.y + min_size.y);
+                }
+            } else {
+                let push_left = rect.max.x - blocked.min.x;
+                let push_right = blocked.max.x - rect.min.x;
+                let push_up = rect.max.y - blocked.min.y;
+                let push_down = blocked.max.y - rect.min.y;
+                let min_push = push_left.min(push_right).min(push_up).min(push_down);
+                let size = rect.size();
+                if (min_push - push_up).abs() < 1e-3 && rect.min.y - push_up >= bounds.min.y {
+                    rect.min.y -= push_up;
+                    rect.max.y = rect.min.y + size.y;
+                } else if (min_push - push_down).abs() < 1e-3
+                    && rect.max.y + push_down <= bounds.max.y
+                {
+                    rect.min.y += push_down;
+                    rect.max.y = rect.min.y + size.y;
+                } else if (min_push - push_left).abs() < 1e-3
+                    && rect.min.x - push_left >= bounds.min.x
+                {
+                    rect.min.x -= push_left;
+                    rect.max.x = rect.min.x + size.x;
+                } else if rect.max.x + push_right <= bounds.max.x {
+                    rect.min.x += push_right;
+                    rect.max.x = rect.min.x + size.x;
+                } else if rect.min.y - push_up >= bounds.min.y {
+                    rect.min.y -= push_up;
+                    rect.max.y = rect.min.y + size.y;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let w = rect.width().clamp(min_size.x, bounds.width().max(min_size.x));
+    let h = rect.height().clamp(min_size.y, bounds.height().max(min_size.y));
+    let x = rect.min.x.clamp(bounds.min.x, (bounds.max.x - w).max(bounds.min.x));
+    let y = rect.min.y.clamp(bounds.min.y, (bounds.max.y - h).max(bounds.min.y));
+    egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
+}
+
 fn apply_custom_window_rect<'a>(
     mut win: egui::Window<'a>,
     id: egui::Id,
     st: &mut HudState,
     default_fixed_size: Option<egui::Vec2>,
 ) -> egui::Window<'a> {
-    if !st.hud_reflow_frame
-        && let Some(&r) = st.window_rects.get(&id)
-    {
-        win = win.fixed_size(r.size());
+    if let Some(&r) = st.window_rects.get(&id) {
+        // `st.window_rects` stores OUTER window rects (`ir.response.rect`);
+        // `egui::Window::fixed_size` sizes the INNER content area (subtracting
+        // frame margins + title bar so outer size matches `r` with zero growth).
+        let inner = egui::vec2((r.width() - 16.0).max(160.0), (r.height() - 44.0).max(60.0));
+        win = win.fixed_size(inner);
         if st.resize_pos_dirty.remove(&id) {
             win = win.current_pos(r.min);
         }
@@ -694,8 +800,9 @@ fn all_edge_resize_handles<R>(
         return;
     }
     let rect = ir.response.rect;
-    let bounds = ctx.content_rect();
+    let bounds = hud_safe_bounds(ctx.content_rect());
     let mut any_dragging = false;
+    st.live_window_rects.insert(id, rect);
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Tooltip,
         id.with("resize_highlight"),
@@ -787,8 +894,12 @@ fn all_edge_resize_handles<R>(
         if hresp.dragged() {
             any_dragging = true;
             let base_rect = st.window_rects.get(&id).copied().unwrap_or(rect);
-            let new_rect = apply_edge_drag(base_rect, edge, hresp.drag_delta(), min_size, max_size, bounds);
+            let dragged =
+                apply_edge_drag(base_rect, edge, hresp.drag_delta(), min_size, max_size, bounds);
+            let new_rect =
+                resolve_no_overlap(dragged, id, Some(edge), &st.live_window_rects, min_size, bounds);
             st.window_rects.insert(id, new_rect);
+            st.live_window_rects.insert(id, new_rect);
             if matches!(
                 edge,
                 ResizeEdge::Left
@@ -859,13 +970,23 @@ fn all_edge_resize_handles<R>(
             }
         }
     }
-    if !any_dragging
-        && let Some(saved) = st.window_rects.get_mut(&id)
-        && (saved.min - rect.min).length_sq() > 0.5
-    {
-        let size = saved.size();
-        saved.min = rect.min;
-        saved.max = rect.min + size;
+    if !any_dragging {
+        // Resolve overlap after title-bar dragging or OS window resize so HUD
+        // windows can never sit on top of one another.
+        let resolved =
+            resolve_no_overlap(rect, id, None, &st.live_window_rects, min_size, bounds);
+        let moved_to_avoid = (resolved.min - rect.min).length_sq() > 1.0;
+        if moved_to_avoid {
+            st.window_rects.insert(id, resolved);
+            st.live_window_rects.insert(id, resolved);
+            st.resize_pos_dirty.insert(id);
+        } else if let Some(saved) = st.window_rects.get_mut(&id)
+            && (saved.min - rect.min).length_sq() > 0.5
+        {
+            let size = saved.size();
+            saved.min = rect.min;
+            saved.max = rect.min + size;
+        }
     }
 }
 
@@ -950,13 +1071,41 @@ pub fn draw(
     )>,
 ) {
     st.update_resource_rates(colony);
-    let viewport_size = ctx.content_rect().size();
-    st.hud_reflow_frame = st.last_hud_size != egui::Vec2::ZERO
-        && (viewport_size - st.last_hud_size).length_sq() > 1.0;
+    let viewport_rect = ctx.content_rect();
+    let viewport_size = viewport_rect.size();
+    let old_size = st.last_hud_size;
+    st.hud_reflow_frame =
+        old_size != egui::Vec2::ZERO && (viewport_size - old_size).length_sq() > 1.0;
     st.last_hud_size = viewport_size;
     if st.hud_reflow_frame {
-        st.window_rects.clear();
-        st.resize_pos_dirty.clear();
+        // Preserve every custom-resized/positioned HUD window across OS window
+        // resizes: keep right-side windows anchored to the right edge and
+        // bottom-side windows anchored to the bottom edge, clamped to fit.
+        let safe = hud_safe_bounds(viewport_rect);
+        let keys: Vec<egui::Id> = st.window_rects.keys().copied().collect();
+        for id in keys {
+            if let Some(r) = st.window_rects.get_mut(&id) {
+                let w = r.width().clamp(180.0, safe.width().max(180.0));
+                let h = r.height().clamp(90.0, safe.height().max(90.0));
+                let new_x = if r.center().x > old_size.x * 0.5 {
+                    let right_margin = (old_size.x - r.max.x).max(6.0);
+                    viewport_size.x - right_margin - w
+                } else {
+                    r.min.x
+                };
+                let new_y = if r.center().y > old_size.y * 0.5 {
+                    let bottom_margin = (old_size.y - r.max.y).max(66.0);
+                    viewport_size.y - bottom_margin - h
+                } else {
+                    r.min.y
+                };
+                let cx = new_x.clamp(safe.min.x, (safe.max.x - w).max(safe.min.x));
+                let cy = new_y.clamp(safe.min.y, (safe.max.y - h).max(safe.min.y));
+                *r = egui::Rect::from_min_size(egui::pos2(cx, cy), egui::vec2(w, h));
+                st.resize_pos_dirty.insert(id);
+            }
+        }
+        st.live_window_rects = st.window_rects.clone();
     }
     if st.galaxy_mode && let Some((system, cam)) = galaxy
     {
@@ -1683,7 +1832,7 @@ pub fn draw(
         st,
         Some(egui::vec2(layout.col1_w, layout.civ_total_h)),
     );
-    if st.hud_reflow_frame {
+    if st.hud_reflow_frame && !st.window_rects.contains_key(&civ_id) {
         civ_win = civ_win.current_pos(egui::pos2(layout.col1_x, layout.top_y));
     }
     let civ_resp = civ_win.show(ctx, |ui| {
@@ -2089,11 +2238,12 @@ pub fn draw(
         .order(egui::Order::Foreground)
         .fade_in(false);
     cities_win = apply_custom_window_rect(cities_win, cities_id, st, None);
-    if st.hud_reflow_frame {
+    if st.hud_reflow_frame && !st.window_rects.contains_key(&cities_id) {
         cities_win = cities_win.current_pos(egui::pos2(layout.col2_x, layout.top_y));
     }
     let cities_resp = cities_win.show(ctx, |ui| {
             if !st.window_rects.contains_key(&cities_id) {
+                ui.set_min_width(layout.col2_w);
                 ui.set_max_width(layout.col2_w);
             }
             egui::ScrollArea::vertical()
@@ -2102,7 +2252,7 @@ pub fn draw(
                 .max_height(if st.window_rects.contains_key(&cities_id) {
                     f32::INFINITY
                 } else {
-                    180.0
+                    136.0
                 })
                 .show(ui, |ui| {
                 let cities = colony.cities();
@@ -3529,8 +3679,8 @@ fn bot_roster_card(
         .movable(true)
         .collapsible(true)
         .frame(panel())
-        .default_pos(egui::pos2(layout.col1_x, layout.roster_y))
-        .default_width(layout.col1_w)
+        .default_pos(egui::pos2(layout.col2_x, layout.roster_y))
+        .default_width(layout.col2_w)
         .min_size(egui::vec2(220.0, 140.0))
         .order(egui::Order::Foreground)
         .fade_in(false);
@@ -3538,15 +3688,15 @@ fn bot_roster_card(
         roster_win,
         roster_id,
         st,
-        Some(egui::vec2(layout.col1_w, layout.roster_total_h)),
+        Some(egui::vec2(layout.col2_w, layout.roster_total_h)),
     );
-    if st.hud_reflow_frame {
-        roster_win = roster_win.current_pos(egui::pos2(layout.col1_x, layout.roster_y));
+    if st.hud_reflow_frame && !st.window_rects.contains_key(&roster_id) {
+        roster_win = roster_win.current_pos(egui::pos2(layout.col2_x, layout.roster_y));
     }
     let roster_resp = roster_win.show(ctx, |ui| {
             if !st.window_rects.contains_key(&roster_id) {
-                ui.set_min_width(layout.col1_w);
-                ui.set_max_width(layout.col1_w);
+                ui.set_min_width(layout.col2_w);
+                ui.set_max_width(layout.col2_w);
             }
             ui.horizontal(|ui| {
                     ui.label(
@@ -5769,6 +5919,7 @@ impl Default for HudState {
             last_hud_size: egui::Vec2::ZERO,
             hud_reflow_frame: false,
             window_rects: std::collections::HashMap::new(),
+            live_window_rects: std::collections::HashMap::new(),
             resize_pos_dirty: std::collections::HashSet::new(),
         }
     }
@@ -6255,7 +6406,7 @@ mod tests {
                     .collect()
             });
             for &(name, rect) in &rects {
-                if name == "cities_card_float" {
+                if matches!(name, "cities_card_float" | "bot_roster_card") {
                     assert!(
                         rect.right() < w * 0.5 && (rect.left() - 8.0).abs() <= 4.0,
                         "[{w}x{h}] HUD window {name} should align 8px from left edge: {rect:?}"
@@ -6335,7 +6486,7 @@ mod tests {
                 .collect()
         });
         for &(name, rect) in &rects {
-            if name == "cities_card_float" {
+            if matches!(name, "cities_card_float" | "bot_roster_card") {
                 assert!(
                     rect.left() < 32.0,
                     "after resize, {name} should stay anchored to left edge: {rect:?}"
@@ -6357,6 +6508,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn custom_resized_hud_windows_persist_across_os_resize_without_overlap() {
+        let ctx = egui::Context::default();
+        let colony = Colony::new(11);
+        let mut st = HudState::default();
+        let globe_id = egui::Id::unique("globe_minimap_card");
+        let custom_globe = egui::Rect::from_min_size(egui::pos2(1450.0, 740.0), egui::vec2(460.0, 260.0));
+        st.window_rects.insert(globe_id, custom_globe);
+        st.resize_pos_dirty.insert(globe_id);
+        let make_input = |w: f32, h: f32| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            ctx.begin_pass(make_input(1920.0, 1080.0));
+            draw(&ctx, &colony, &mut st, 10.0, glam::Vec3::Y, &crate::render::camera::OrbitCamera::default(), None);
+            let _ = ctx.end_pass();
+        }
+        for _ in 0..3 {
+            ctx.begin_pass(make_input(1440.0, 900.0));
+            draw(&ctx, &colony, &mut st, 10.0, glam::Vec3::Y, &crate::render::camera::OrbitCamera::default(), None);
+            let _ = ctx.end_pass();
+        }
+        let persisted = st.window_rects.get(&globe_id).copied().expect("globe rect persists");
+        assert!((persisted.width() - 460.0).abs() <= 2.0, "width preserved: {persisted:?}");
+        assert!((persisted.height() - 260.0).abs() <= 2.0, "height preserved: {persisted:?}");
+        assert!(persisted.max.x <= 1440.0 && persisted.max.y <= 900.0);
     }
 
     #[test]

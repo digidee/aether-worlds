@@ -228,15 +228,20 @@ pub(super) fn globe_minimap_card(
     } else {
         let mut w = win
             .default_pos(egui::pos2(layout.col1_x, layout.globe_y))
-            .default_size(egui::vec2(layout.col1_w, layout.globe_h));
+            .default_size(egui::vec2(layout.col1_w, (layout.globe_h - 44.0).max(110.0)));
         if !custom_globe {
             w = w
                 .min_width(layout.col1_w)
                 .max_width(layout.col1_w)
-                .max_height(layout.globe_h);
+                .max_height((layout.globe_h - 44.0).max(110.0));
         }
-        w = apply_custom_window_rect(w, globe_id, st, None);
-        if st.hud_reflow_frame {
+        w = apply_custom_window_rect(
+            w,
+            globe_id,
+            st,
+            Some(egui::vec2(layout.col1_w, (layout.globe_h - 44.0).max(110.0))),
+        );
+        if st.hud_reflow_frame && !st.window_rects.contains_key(&globe_id) {
             w = w.current_pos(egui::pos2(layout.col1_x, layout.globe_y));
         }
         w
@@ -312,14 +317,14 @@ pub(super) fn globe_minimap_card(
                     let mw = (screen_rect.width() * 0.82).clamp(240.0, 1200.0);
                     (mw, (screen_rect.height() * 0.62).clamp(140.0, mw * 0.65))
                 } else if let Some(cr) = custom_rect {
-                    // Use the custom resized window rect directly so there is
-                    // zero 1-frame lag when dragging any edge or corner.
+                    // Use the custom resized outer window rect directly so there
+                    // is zero 1-frame lag when dragging any edge or corner.
                     let mw = (cr.width() - 20.0).max(160.0);
-                    let mh = (cr.height() - 102.0).max(68.0);
+                    let mh = (cr.height() - 108.0).max(60.0);
                     (mw, mh)
                 } else {
                     let mw = (ui.available_width() - 2.0).max(160.0);
-                    let mh = (layout.globe_h - 102.0).max(72.0);
+                    let mh = (layout.globe_h - 114.0).max(60.0);
                     (mw, mh)
                 };
                 let (rect, resp) =
