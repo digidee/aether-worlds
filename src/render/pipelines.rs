@@ -33,6 +33,10 @@ pub struct ScenePipelines {
     pub fog_shell: wgpu::RenderPipeline,
     pub fog_shell_bg: wgpu::BindGroup,
     pub fog_shell_uniform_buf: wgpu::Buffer,
+    /// Solid inner planet crust sphere (PLANET_R - 0.10) drawn before terrain so
+    /// the planet is always a dense solid sphere with zero see-through holes.
+    pub planet_backing_bg: wgpu::BindGroup,
+    pub planet_backing_uniform_buf: wgpu::Buffer,
     /// uniform@0 + discovery atlas@1 + sampler@2 for the shadow pass.
     pub shadow_bg: wgpu::BindGroup,
     // ---- Phase 1: real 3D galaxy bodies and orbital lines ----
@@ -589,6 +593,26 @@ pub fn create(
             },
         ],
     });
+    let planet_backing_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("planet-backing-uniforms"),
+        size: std::mem::size_of::<crate::render::HaloUniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let planet_backing_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("planet-backing-bg"),
+        layout: &fog_shell_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: planet_backing_uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(fog_view),
+            },
+        ],
+    });
 
     // Phase 1: one uniform + one read-only storage binding for all bodies.
     let galaxy_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -770,6 +794,8 @@ pub fn create(
         fog_shell,
         fog_shell_bg,
         fog_shell_uniform_buf,
+        planet_backing_bg,
+        planet_backing_uniform_buf,
         shadow_bg,
         galaxy_planet,
         galaxy_bg,

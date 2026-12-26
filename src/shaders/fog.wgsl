@@ -138,10 +138,9 @@ fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
     let diffuse = max(ndl_raw, 0.0) * (1.0 - night * 0.85);
     let fresnel = pow(1.0 - max(dot(nrm, view_dir), 0.0), 3.0);
 
-    // Solid opaque inner crust sphere under discovered tiles: never discard to
-    // starry space so translucent water or grazing cliff edges can never make
-    // the planet look hollow (Cutaway skips fog_shell in render/mod.rs).
-    if vis >= 0.5 {
+    // Solid opaque inner planet crust sphere (params.x < 0): never discards,
+    // sealing the entire planet interior against starry space or far-side bleed.
+    if g.params.x < 0.0 {
         var crust = vec3<f32>(0.05, 0.07, 0.11);
         if theme >= 2.5 && theme < 3.5 {
             crust = vec3<f32>(0.14, 0.06, 0.04);
@@ -149,6 +148,11 @@ fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
             crust = vec3<f32>(0.11, 0.08, 0.05);
         }
         return vec4<f32>(crust * (0.35 + 0.65 * day_lit), 1.0);
+    }
+    // Sea-level fog-of-war shroud (params.x >= 0): covers unexplored tiles
+    // flush with the ocean surface; discovered tiles discard cleanly.
+    if vis >= 0.5 {
+        discard;
     }
 
     // Swirling planetary cloud/mist bands over the unexplored surface.

@@ -1377,32 +1377,55 @@ impl Renderer {
                 rp.draw_indexed(0..self.globe_icount, 0, 0..1);
             }
 
-            // Opaque fog & solid inner planet backing: sits just inside PLANET_R
-            // (below all voxel terrain and ocean seabeds) when cutaway is Off so
-            // grazing cliff edges and translucent water can never reveal starry
-            // space or far-side geometry through the planet, while still keeping
-            // unexplored regions shrouded in swirling biome mist.
+            // 1. Solid inner planet backing sphere (PLANET_R - 0.10): seals the
+            //    planet interior so stars or far-side geometry can never show
+            //    through oblique cliff edges or translucent oceans (skipped in
+            //    Cutaway modes so X-Ray/Mantle views open into the Planet Core).
             if !transit && !cutaway_mode.is_active() {
-                let fog_r = if viewed_uncharted {
-                    PLANET_R + (crate::voxel::SEA_LEVEL as f32 + 1.0) * crate::voxel::LAYER_H
-                } else {
-                    PLANET_R - 0.10
-                };
                 let fog_theme = if viewed_uncharted { -1.0 } else { theme_id };
-                let fu = HaloUniforms {
+                let bu = HaloUniforms {
                     view_proj: cam.view_proj(aspect),
-                    center: [0.0, 0.0, 0.0, fog_r],
+                    center: [0.0, 0.0, 0.0, PLANET_R - 0.10],
                     sun_dir: [sun.x, sun.y, sun.z, 1.0],
-                    params: [1.0, night, time, fog_theme],
+                    params: [-1.0, night, time, fog_theme],
                     cam_pos: [eye.x, eye.y, eye.z, 1.0],
                 };
-                self.queue
-                    .write_buffer(&self.pipes.fog_shell_uniform_buf, 0, cast_slice(&[fu]));
+                self.queue.write_buffer(
+                    &self.pipes.planet_backing_uniform_buf,
+                    0,
+                    cast_slice(&[bu]),
+                );
                 rp.set_pipeline(&self.pipes.fog_shell);
-                rp.set_bind_group(0, &self.pipes.fog_shell_bg, &[]);
+                rp.set_bind_group(0, &self.pipes.planet_backing_bg, &[]);
                 rp.set_vertex_buffer(0, self.globe_vbuf.slice(..));
                 rp.set_index_buffer(self.globe_ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 rp.draw_indexed(0..self.globe_icount, 0, 0..1);
+
+                // 2. Sea-level fog-of-war shroud flush with ocean surface (rw)
+                //    so discovered continents emerge smoothly from the planet
+                //    sphere without a floating slab step or beach clipping.
+                if colony
+                    .discovered
+                    .iter()
+                    .any(|d| *d < crate::sim::DISCOVERED_KNOWN_THRESHOLD)
+                {
+                    let fog_r = PLANET_R
+                        + (crate::voxel::SEA_LEVEL as f32 - 0.12) * crate::voxel::LAYER_H;
+                    let fu = HaloUniforms {
+                        view_proj: cam.view_proj(aspect),
+                        center: [0.0, 0.0, 0.0, fog_r],
+                        sun_dir: [sun.x, sun.y, sun.z, 1.0],
+                        params: [1.0, night, time, fog_theme],
+                        cam_pos: [eye.x, eye.y, eye.z, 1.0],
+                    };
+                    self.queue.write_buffer(
+                        &self.pipes.fog_shell_uniform_buf,
+                        0,
+                        cast_slice(&[fu]),
+                    );
+                    rp.set_bind_group(0, &self.pipes.fog_shell_bg, &[]);
+                    rp.draw_indexed(0..self.globe_icount, 0, 0..1);
+                }
             }
 
             // ---- Planet: opaque greedy-meshed voxel cube-sphere ----
