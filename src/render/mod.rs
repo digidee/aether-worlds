@@ -411,7 +411,17 @@ impl Renderer {
                 params: [
                     theme,
                     (planet.seed % 10_000) as f32 * 0.01,
-                    planet.colonized as u8 as f32,
+                    if planet.colonized
+                        || (system.rivals_enabled
+                            && matches!(
+                                planet.owner,
+                                galaxy::Faction::Solaris | galaxy::Faction::Vesper
+                            ))
+                    {
+                        1.0
+                    } else {
+                        0.0
+                    },
                     (cam.selected_planet == Some(idx)) as u8 as f32,
                 ],
                 tint,

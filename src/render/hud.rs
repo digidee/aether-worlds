@@ -680,6 +680,9 @@ pub struct HudState {
     pub colonize_galaxy_planet_request: Option<usize>,
     pub travel_to_galaxy_planet_request: Option<usize>,
     pub build_dyson_node_request: bool,
+    pub toggle_rivals_request: bool,
+    pub sign_pact_request: Option<crate::render::galaxy::Faction>,
+    pub annex_planet_request: Option<usize>,
     /// Track last viewport size so floating HUD windows auto-reflow to screen
     /// edges and fit the new height whenever the OS window is resized.
     pub last_hud_size: egui::Vec2,
@@ -1025,6 +1028,15 @@ fn theme_color(theme: PlanetTheme) -> Color32 {
     }
 }
 
+fn faction_color(faction: crate::render::galaxy::Faction) -> Color32 {
+    let color = faction.color();
+    Color32::from_rgb(
+        (color[0] * 255.0) as u8,
+        (color[1] * 255.0) as u8,
+        (color[2] * 255.0) as u8,
+    )
+}
+
 /// Phase 2: compact galaxy-only HUD. Surface cards and dock are intentionally
 /// replaced so the real 3D star system remains visible.
 fn galaxy_hud(
@@ -1044,6 +1056,19 @@ fn galaxy_hud(
                 st.toggle_galaxy_request = true;
             }
             ui.label(RichText::new(format!("{} System", system.star_name)).color(OV_CYAN));
+            if toggle_btn(
+                ui,
+                system.rivals_enabled,
+                if system.rivals_enabled {
+                    "[Rivals: ON]"
+                } else {
+                    "[Rivals: OFF]"
+                },
+            )
+            .clicked()
+            {
+                st.toggle_rivals_request = true;
+            }
         });
     });
 
@@ -1074,6 +1099,12 @@ fn galaxy_hud(
                 ui.set_width(230.0);
                 ui.label(RichText::new("System Planets").strong().color(OV_CYAN));
                 for (idx, planet) in system.planets.iter().enumerate() {
+                    let rival = system.rivals_enabled
+                        && matches!(
+                            planet.owner,
+                            crate::render::galaxy::Faction::Solaris
+                                | crate::render::galaxy::Faction::Vesper
+                        );
                     let marker = if planet.is_current {
                         "[CURRENT]"
                     } else if planet.colonized {
@@ -1081,16 +1112,30 @@ fn galaxy_hud(
                     } else {
                         "[CANDIDATE]"
                     };
+                    let faction_tag = if rival {
+                        format!("[{}]", planet.owner.short_tag())
+                    } else {
+                        String::new()
+                    };
                     let selected = selected_idx == Some(idx);
                     let row = format!(
-                        "{} {} {} {}",
+                        "{} {} {} {} {}",
                         planet.name,
                         planet.theme.short_tag(),
                         marker,
+                        faction_tag,
                         if selected { ">" } else { "" }
                     );
                     if ui
-                        .button(RichText::new(row).color(theme_color(planet.theme)).size(10.5))
+                        .button(
+                            RichText::new(row)
+                                .color(if rival {
+                                    faction_color(planet.owner)
+                                } else {
+                                    theme_color(planet.theme)
+                                })
+                                .size(10.5),
+                        )
                         .clicked()
                     {
                         st.select_galaxy_planet_request = Some(idx);
@@ -1110,10 +1155,17 @@ fn galaxy_hud(
         if sx < 16.0 || sx > vp.x - 16.0 || sy < 86.0 || sy > vp.y - 16.0 {
             continue;
         }
+        let rival = system.rivals_enabled
+            && matches!(
+                planet.owner,
+                crate::render::galaxy::Faction::Solaris | crate::render::galaxy::Faction::Vesper
+            );
         let border = if selected_idx == Some(idx) {
             Color32::from_rgb(255, 196, 64)
         } else if planet.is_current {
             Color32::from_rgb(60, 220, 235)
+        } else if rival {
+            faction_color(planet.owner)
         } else if planet.colonized {
             Color32::from_rgb(65, 220, 135)
         } else {
@@ -1134,9 +1186,14 @@ fn galaxy_hud(
                             .add(
                                 egui::Button::new(
                                     RichText::new(format!(
-                                        "{}  {}",
+                                        "{}  {} {}",
                                         planet.name,
-                                        planet.theme.short_tag()
+                                        planet.theme.short_tag(),
+                                        if rival {
+                                            format!("[{}]", planet.owner.short_tag())
+                                        } else {
+                                            String::new()
+                                        }
                                     ))
                                     .color(Color32::from_rgb(225, 235, 245))
                                     .size(10.0),
@@ -1170,6 +1227,23 @@ fn galaxy_hud(
                     .strong()
                     .color(OV_AMBER),
                 );
+                if system.rivals_enabled {
+                    ui.label(RichText::new(format!(
+                        "Race -- You {} | Sol {} | Vsp {}",
+                        colony.dyson_nodes, system.solaris_dyson, system.vesper_dyson
+                    ))
+                    .color(OV_AMBER));
+                    let mut pacts = Vec::new();
+                    if system.solaris_pact {
+                        pacts.push("Solaris");
+                    }
+                    if system.vesper_pact {
+                        pacts.push("Vesper");
+                    }
+                    if !pacts.is_empty() {
+                        ui.label(format!("Pacts: {}", pacts.join(", ")));
+                    }
+                }
                 ui.add(
                     egui::ProgressBar::new(
                         colony.dyson_nodes as f32 / Colony::DYSON_MAX_NODES as f32,
@@ -1236,6 +1310,43 @@ fn galaxy_hud(
                     planet.iron_richness, planet.crystal_richness
                 ));
                 ui.label(format!("Hazards: {}", planet.hazards));
+                if system.rivals_enabled
+                    && matches!(
+                        planet.owner,
+                        crate::render::galaxy::Faction::Solaris
+                            | crate::render::galaxy::Faction::Vesper
+                    )
+                {
+                    ui.label(
+                        RichText::new(format!("Faction: {}", planet.owner.name()))
+                            .color(faction_color(planet.owner)),
+                    );
+                    if !system.has_pact(planet.owner) {
+                        if ui
+                            .add_enabled(
+                                colony.stockpile.has(Resource::IronIngot, 4),
+                                egui::Button::new("[Sign Trade Pact (4 IronIngot)]"),
+                            )
+                            .clicked()
+                        {
+                            st.sign_pact_request = Some(planet.owner);
+                        }
+                    } else {
+                        ui.label("Trade Pact ACTIVE (+6 Sci / cycle)");
+                    }
+                    if ui
+                        .add_enabled(
+                            (colony.starship_stage >= 4
+                                || colony.starship_launched
+                                || colony.planet_index >= 2)
+                                && colony.stockpile.has(Resource::AetherCell, 6),
+                            egui::Button::new("[Diplomatic Annex (6 AetherCell)]"),
+                        )
+                        .clicked()
+                    {
+                        st.annex_planet_request = Some(idx);
+                    }
+                }
                 let export = Colony::biome_export_resource(planet.theme).name();
                 ui.label(if planet.colonized {
                     format!("Export: {export} (+2 / freighter)")
@@ -6362,6 +6473,9 @@ impl Default for HudState {
             colonize_galaxy_planet_request: None,
             travel_to_galaxy_planet_request: None,
             build_dyson_node_request: false,
+            toggle_rivals_request: false,
+            sign_pact_request: None,
+            annex_planet_request: None,
             last_hud_size: egui::Vec2::ZERO,
             hud_reflow_frame: false,
             window_rects: std::collections::HashMap::new(),

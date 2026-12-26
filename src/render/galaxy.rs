@@ -8,6 +8,43 @@ use crate::voxel::PlanetTheme;
 const ORBIT_SEGMENTS: usize = 96;
 const PICK_ASSIST: f32 = 1.45;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Faction {
+    Player,
+    Neutral,
+    Solaris,
+    Vesper,
+}
+
+impl Faction {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Player => "Your Dynasty",
+            Self::Neutral => "Unclaimed",
+            Self::Solaris => "Solaris Concord",
+            Self::Vesper => "Vesper Syndicate",
+        }
+    }
+
+    pub fn short_tag(self) -> &'static str {
+        match self {
+            Self::Player => "YOU",
+            Self::Neutral => "FREE",
+            Self::Solaris => "SOL",
+            Self::Vesper => "VSP",
+        }
+    }
+
+    pub fn color(self) -> [f32; 3] {
+        match self {
+            Self::Player => [0.25, 0.90, 1.0],
+            Self::Neutral => [0.55, 0.65, 0.78],
+            Self::Solaris => [1.0, 0.68, 0.18],
+            Self::Vesper => [0.78, 0.35, 1.0],
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GalaxyPlanet {
     #[allow(dead_code)]
@@ -26,6 +63,7 @@ pub struct GalaxyPlanet {
     pub hazards: String,
     pub colonized: bool,
     pub is_current: bool,
+    pub owner: Faction,
 }
 
 #[allow(dead_code)]
@@ -44,6 +82,11 @@ pub struct GalaxySystem {
     pub star_name: String,
     pub star_radius: f32,
     pub planets: Vec<GalaxyPlanet>,
+    pub rivals_enabled: bool,
+    pub solaris_dyson: u32,
+    pub vesper_dyson: u32,
+    pub solaris_pact: bool,
+    pub vesper_pact: bool,
 }
 
 struct Rng(u64);
@@ -102,6 +145,7 @@ fn candidate(base_seed: u64, id: usize, theme: PlanetTheme, radius: f32) -> Gala
         hazards: hazards.to_string(),
         colonized: false,
         is_current: false,
+        owner: Faction::Neutral,
     }
 }
 
@@ -119,6 +163,7 @@ impl GalaxySystem {
         current.orbit_inclination = rng.range(-0.025, 0.025);
         current.colonized = true;
         current.is_current = true;
+        current.owner = Faction::Player;
 
         let mut themes: Vec<PlanetTheme> = PlanetTheme::ALL
             .into_iter()
@@ -148,12 +193,69 @@ impl GalaxySystem {
             .map(|(i, theme)| candidate(base_seed, i + 1, theme, radii[i] + rng.range(-3.0, 3.0)))
             .collect();
         let mut planets: Vec<GalaxyPlanet> = std::iter::once(current).chain(planets).collect();
+        planets[5].owner = Faction::Solaris;
+        planets[6].owner = Faction::Vesper;
         planets.shrink_to_fit();
         Self {
             star_name: "Aether Sun".to_string(),
             star_radius: 26.0,
             planets,
+            rivals_enabled: true,
+            solaris_dyson: 1,
+            vesper_dyson: 1,
+            solaris_pact: false,
+            vesper_pact: false,
         }
+    }
+
+    pub fn has_pact(&self, faction: Faction) -> bool {
+        match faction {
+            Faction::Solaris => self.solaris_pact,
+            Faction::Vesper => self.vesper_pact,
+            _ => false,
+        }
+    }
+
+    pub fn set_pact(&mut self, faction: Faction, active: bool) {
+        match faction {
+            Faction::Solaris => self.solaris_pact = active,
+            Faction::Vesper => self.vesper_pact = active,
+            _ => {}
+        }
+    }
+
+    pub fn rival_tick(&mut self, tick_count: u64) -> Option<String> {
+        if !self.rivals_enabled || tick_count == 0 || !tick_count.is_multiple_of(400) {
+            return None;
+        }
+        let solaris = (tick_count / 400) % 2 == 1;
+        let (faction, count) = if solaris {
+            (Faction::Solaris, &mut self.solaris_dyson)
+        } else {
+            (Faction::Vesper, &mut self.vesper_dyson)
+        };
+        if *count >= 24 {
+            return None;
+        }
+        *count += 1;
+        Some(format!(
+            "{} launched Dyson Collector #{}/24",
+            faction.name(),
+            *count
+        ))
+    }
+
+    pub fn annex_rival_planet(&mut self, idx: usize) -> Result<String, String> {
+        let planet = self
+            .planets
+            .get_mut(idx)
+            .ok_or_else(|| "Planet not found".to_string())?;
+        if !matches!(planet.owner, Faction::Solaris | Faction::Vesper) {
+            return Err("Planet is not rival-owned".to_string());
+        }
+        planet.owner = Faction::Player;
+        planet.colonized = true;
+        Ok(format!("Integrated {} into your Dynasty!", planet.name))
     }
 
     fn position(planet: &GalaxyPlanet, time: f32) -> Vec3 {
@@ -212,6 +314,7 @@ impl GalaxySystem {
         self.planets[old].colonized = true;
         self.planets[dest_idx].is_current = true;
         self.planets[dest_idx].colonized = true;
+        self.planets[dest_idx].owner = Faction::Player;
 
         let uncolonized = self
             .planets
@@ -238,7 +341,12 @@ impl GalaxySystem {
     pub fn build_orbit_lines(&self, time: f32, selected: Option<usize>) -> Vec<OrbitVertex> {
         let mut vertices = Vec::with_capacity((self.planets.len() + 2) * ORBIT_SEGMENTS * 2);
         for (idx, planet) in self.planets.iter().enumerate() {
-            let color = if selected == Some(idx) {
+            let color = if self.rivals_enabled
+                && matches!(planet.owner, Faction::Solaris | Faction::Vesper)
+            {
+                let faction = planet.owner.color();
+                [faction[0], faction[1], faction[2], 0.78]
+            } else if selected == Some(idx) {
                 [1.0, 0.76, 0.25, 0.95]
             } else if planet.colonized {
                 [0.24, 0.82, 1.0, 0.58]
@@ -258,7 +366,12 @@ impl GalaxySystem {
             }
             let planet = &self.planets[idx];
             let center = Self::position(planet, time);
-            let color = if selected == Some(idx) {
+            let color = if self.rivals_enabled
+                && matches!(planet.owner, Faction::Solaris | Faction::Vesper)
+            {
+                let faction = planet.owner.color();
+                [faction[0], faction[1], faction[2], 0.88]
+            } else if selected == Some(idx) {
                 [1.0, 0.86, 0.42, 1.0]
             } else {
                 [0.38, 0.95, 1.0, 0.72]
@@ -279,7 +392,11 @@ impl GalaxySystem {
         self.planets
             .iter()
             .enumerate()
-            .filter(|(_, planet)| planet.colonized && !planet.is_current)
+            .filter(|(_, planet)| {
+                (planet.colonized
+                    || (self.rivals_enabled && self.has_pact(planet.owner)))
+                    && !planet.is_current
+            })
             .map(|(idx, planet)| {
                 let phase = (time * 0.055 + idx as f32 * 0.618).rem_euclid(2.0);
                 let (t, direction) = if phase <= 1.0 {
@@ -293,12 +410,16 @@ impl GalaxySystem {
                     t,
                 );
                 let resource = crate::sim::Colony::biome_export_resource(planet.theme);
-                let color = match resource {
-                    crate::sim::economy::Resource::Planks => [0.55, 1.0, 0.65],
-                    crate::sim::economy::Resource::IronIngot => [1.0, 0.48, 0.24],
-                    crate::sim::economy::Resource::StoneBrick => [0.55, 0.72, 1.0],
-                    crate::sim::economy::Resource::AetherCell => [0.75, 0.45, 1.0],
-                    _ => [0.4, 0.95, 1.0],
+                let color = if self.rivals_enabled && self.has_pact(planet.owner) {
+                    planet.owner.color()
+                } else {
+                    match resource {
+                        crate::sim::economy::Resource::Planks => [0.55, 1.0, 0.65],
+                        crate::sim::economy::Resource::IronIngot => [1.0, 0.48, 0.24],
+                        crate::sim::economy::Resource::StoneBrick => [0.55, 0.72, 1.0],
+                        crate::sim::economy::Resource::AetherCell => [0.75, 0.45, 1.0],
+                        _ => [0.4, 0.95, 1.0],
+                    }
                 };
                 FreighterShip {
                     from_idx: idx,
@@ -321,14 +442,23 @@ impl GalaxySystem {
         let mut vertices = Vec::new();
         let current_idx = self.current_planet_idx();
         for (idx, planet) in self.planets.iter().enumerate() {
-            if !planet.colonized || idx == current_idx {
+            if (!planet.colonized
+                && !(self.rivals_enabled && self.has_pact(planet.owner)))
+                || idx == current_idx
+            {
                 continue;
             }
+            let lane_color = if self.rivals_enabled && self.has_pact(planet.owner) {
+                let faction = planet.owner.color();
+                [faction[0], faction[1], faction[2], 0.88]
+            } else {
+                [0.20, 0.95, 0.92, 0.88]
+            };
             push_dashed_arc(
                 &mut vertices,
                 self.planet_pos(idx, time),
                 self.planet_pos(current_idx, time),
-                [0.20, 0.95, 0.92, 0.88],
+                lane_color,
             );
         }
         if let Some(dest_idx) = preview_dest
@@ -690,6 +820,32 @@ mod tests {
             assert!((position.length() - system.star_radius * 1.65).abs() < 0.001);
             assert!((tangent.length() - 1.0).abs() < 0.001);
         }
+    }
+
+    #[test]
+    fn rival_factions_diplomacy_and_annexation() {
+        let mut system = system();
+        assert_eq!(system.planets[5].owner, Faction::Solaris);
+        assert_eq!(system.planets[6].owner, Faction::Vesper);
+
+        assert_eq!(system.rival_tick(400).as_deref(), Some(
+            "Solaris Concord launched Dyson Collector #2/24"
+        ));
+        assert_eq!(system.solaris_dyson, 2);
+        assert_eq!(system.vesper_dyson, 1);
+        system.rivals_enabled = false;
+        assert_eq!(system.rival_tick(800), None);
+        assert_eq!(system.vesper_dyson, 1);
+        system.rivals_enabled = true;
+
+        system.set_pact(Faction::Solaris, true);
+        let ships = system.freighter_ships(0.0);
+        assert_eq!(ships.len(), 1);
+        assert_eq!(ships[0].from_idx, 5);
+
+        assert!(system.annex_rival_planet(5).is_ok());
+        assert_eq!(system.planets[5].owner, Faction::Player);
+        assert!(system.planets[5].colonized);
     }
 
     #[test]

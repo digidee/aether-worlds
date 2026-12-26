@@ -841,6 +841,44 @@ impl App {
             );
             self.galaxy_cam.dist = self.galaxy_cam.dist.min(145.0);
         }
+        if std::mem::take(&mut self.hud.toggle_rivals_request) {
+            self.galaxy.rivals_enabled = !self.galaxy.rivals_enabled;
+        }
+        if let Some(faction) = std::mem::take(&mut self.hud.sign_pact_request)
+            && self.colony.stockpile.has(Resource::IronIngot, 4)
+        {
+            self.colony.stockpile.remove(Resource::IronIngot, 4);
+            self.galaxy.set_pact(faction, true);
+            self.audio.trigger(audio::Sfx::TechUnlock);
+            self.note_action(
+                &ActionResult {
+                    executed: true,
+                    label: format!("Trade Pact signed with {}", faction.name()),
+                    tile: Some(self.colony.core_tile),
+                    feed: Some(FeedKind::Tech),
+                },
+                "[DIPLO]",
+            );
+        }
+        if let Some(idx) = std::mem::take(&mut self.hud.annex_planet_request)
+            && self.colony.stockpile.has(Resource::AetherCell, 6)
+            && (self.colony.starship_stage >= 4
+                || self.colony.starship_launched
+                || self.colony.planet_index >= 2)
+            && let Ok(msg) = self.galaxy.annex_rival_planet(idx)
+        {
+            self.colony.stockpile.remove(Resource::AetherCell, 6);
+            self.audio.trigger(audio::Sfx::RocketLaunch);
+            self.note_action(
+                &ActionResult {
+                    executed: true,
+                    label: msg,
+                    tile: Some(self.colony.core_tile),
+                    feed: Some(FeedKind::Tech),
+                },
+                "[DIPLO]",
+            );
+        }
         if std::mem::take(&mut self.hud.build_dyson_node_request) {
             match self.colony.build_dyson_node() {
                 Ok(count) => {
@@ -1975,6 +2013,17 @@ impl ApplicationHandler for App {
             while self.sim_tick_acc >= 1.0 && budget.elapsed() < Duration::from_millis(16) {
                 self.sim_tick_acc -= 1.0;
                 self.colony.tick();
+                if let Some(msg) = self.galaxy.rival_tick(self.colony.tick_count) {
+                    self.note_action(
+                        &ActionResult {
+                            executed: true,
+                            label: msg,
+                            tile: Some(self.colony.core_tile),
+                            feed: Some(FeedKind::Tech),
+                        },
+                        "[GALAXY]",
+                    );
+                }
                 if self.colony.tick_count > 0
                     && self
                         .colony
@@ -2011,6 +2060,9 @@ impl ApplicationHandler for App {
                             "[Manual]",
                         );
                     }
+                    let rival_pacts = u32::from(self.galaxy.solaris_pact)
+                        + u32::from(self.galaxy.vesper_pact);
+                    self.colony.tech.add_science(6 * rival_pacts);
                 }
                 ran += 1;
                 // Spectator modes: check EVERY tick inside the loop so 4x..100x
