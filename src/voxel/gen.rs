@@ -8,9 +8,9 @@
 //! boulders, iron veins, aether crystal spires) — scatter across the
 //! continents with rich biome placement; a flat dry Grass landing plateau
 //! at `(Face::PosY, 32, 32)` (radius 4, height 7) is guaranteed with a
-//! generous starter ring (18 Wood / 14 Stone / 10 IronOre / 6 AetherCore)
-//! within 6–18 tiles so every colony boots from true scratch. Mined nodes
-//! NEVER regrow (permanent Minecraft-style removal).
+//! generous starter ring (18 Wood / 14 Stone / 10 IronOre) within 6–18 tiles
+//! so every colony boots from true scratch. Aether crystals begin beyond the
+//! starter frontier. Mined nodes NEVER regrow (permanent Minecraft-style removal).
 
 use noise::{Fbm, NoiseFn, Perlin};
 
@@ -26,6 +26,13 @@ pub const LANDING: TileCoord = TileCoord {
 };
 pub const LANDING_H: u8 = 7;
 pub const PLATEAU_R: i64 = 4;
+/// M34: Aether Core is absent from the PosY starter basin. Every other cube
+/// face is frontier terrain, regardless of its coordinate distance.
+pub const AETHER_FRONTIER_DIST: i32 = 18;
+
+fn in_aether_frontier(tile: TileCoord) -> bool {
+    tile.face != Face::PosY || tile.face_dist(LANDING) >= i64::from(AETHER_FRONTIER_DIST)
+}
 /// Node scatter ring around the plateau (starter resources).
 pub const NODE_RING_MIN: i64 = 6;
 pub const NODE_RING_MAX: i64 = 18;
@@ -196,6 +203,8 @@ pub fn generate_themed(world: &mut World, seed: u64, theme: PlanetTheme) {
     scatter_nodes(world, seed, theme, &forest, &iron_n, &aether_n);
     // ---- Guaranteed starter nodes within 6–18 tiles of the plateau ----
     guarantee_starter_nodes(world, seed);
+    // ---- M34: guaranteed global Aether supply beyond the starter basin ----
+    guarantee_frontier_aether(world, seed);
     // ---- M17: flat starter meadow ring (flat-only movement guarantee) ----
     guarantee_starter_meadow(world, seed);
     // ---- Constructive starter-solvability invariant after all nodes exist ----
@@ -446,6 +455,12 @@ fn scatter_nodes(
                     && [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)]
                         .iter()
                         .any(|&(a, b)| world.height(super::step_tile(t, a, b)) <= SEA_LEVEL);
+                let frontier = in_aether_frontier(t);
+                let iron_noise_min = if frontier {
+                    tune.iron_noise - 0.08
+                } else {
+                    tune.iron_noise
+                };
                 // Dense voxel forests on grassland (trees = bare-hands Wood).
                 if plateau_clear
                     && (6..=9).contains(&h)
@@ -467,15 +482,18 @@ fn scatter_nodes(
                 // Iron veins: rocky hills/highlands + noise patches.
                 if (h >= 10 && (tune.iron_lo..tune.iron_hi).contains(&(hsh % 100)))
                     || (h >= 7
-                        && iron_n.get([p[0] * 2.0, p[1] * 2.0, p[2] * 2.0]) > tune.iron_noise
+                        && iron_n.get([p[0] * 2.0, p[1] * 2.0, p[2] * 2.0]) > iron_noise_min
                         && hsh.is_multiple_of(3))
                 {
                     place_node(world, t, Block::IronOre);
                     continue;
                 }
-                // Rarer scenic aether crystal clusters (IronPick material).
-                if h >= 8
-                    && aether_n.get([p[0] * 1.5, p[1] * 1.5, p[2] * 1.5]) > tune.aether_min
+                // M34: crystals are frontier-only. Halving the threshold keeps
+                // AetherDesert's 2x advantage over every other planet class.
+                if frontier
+                    && h >= 8
+                    && aether_n.get([p[0] * 1.5, p[1] * 1.5, p[2] * 1.5])
+                        > tune.aether_min * 0.5
                     && hsh.is_multiple_of(3)
                 {
                     place_node(world, t, Block::AetherCore);
@@ -512,11 +530,12 @@ fn guarantee_starter_nodes(world: &mut World, seed: u64) {
     }
     // Deterministic candidate order.
     ring.sort_by_key(|&(t, _)| cell_hash(seed ^ 0x51D4, t.index() as u64, 0, 0));
-    let need: [(Block, usize); 4] = [
+    // ---- Guaranteed starter nodes within 6–18 tiles of the plateau ----
+    // M34: AetherCore is deliberately absent; only bootstrap resources remain.
+    let need: [(Block, usize); 3] = [
         (Block::Wood, 18),
         (Block::Stone, 14),
         (Block::IronOre, 10),
-        (Block::AetherCore, 6),
     ];
     let mut used: HashSet<TileCoord> = HashSet::new();
     let mut placed: HashMap<Block, usize> = HashMap::new();
@@ -556,6 +575,38 @@ fn guarantee_starter_nodes(world: &mut World, seed: u64) {
             have += 1;
         }
         placed.insert(kind, have);
+    }
+}
+
+/// M34: guarantee 24 dry frontier crystals, prioritising the near frontier
+/// band at Chebyshev distance 20..28 from the landing core.
+fn guarantee_frontier_aether(world: &mut World, seed: u64) {
+    let mut candidates = Vec::new();
+    for &face in &Face::ALL {
+        for u in 0..super::FACE_N {
+            for v in 0..super::FACE_N {
+                let tile = TileCoord::new(face, u, v);
+                if in_aether_frontier(tile) && world.node_at(tile).is_none() {
+                    candidates.push(tile);
+                }
+            }
+        }
+    }
+    candidates.sort_by_key(|&tile| {
+        let near_frontier = tile.face != Face::PosY
+            || (20..=28).contains(&tile.face_dist(LANDING));
+        (
+            !near_frontier,
+            cell_hash(seed ^ 0xA37E_2024, tile.index() as u64, 0, 0),
+            tile.index(),
+        )
+    });
+    for tile in candidates.into_iter().take(24) {
+        if world.is_water(tile) || matches!(world.surface_block(tile), Block::Water | Block::Lava) {
+            world.heights[tile.index()] = SEA_LEVEL;
+            world.overlay.insert(tile, Block::Sand);
+        }
+        place_node(world, tile, Block::AetherCore);
     }
 }
 
@@ -601,16 +652,15 @@ fn level_meadow_ring(world: &mut World, max_d: i64) -> Vec<TileCoord> {
 /// M17: flat starter meadow — because off-road movement is strictly flat
 /// (Δh == 0), a fresh planet must NEVER soft-lock at tick 0: level a
 /// contiguous meadow ring to `LANDING_H` and force 12 Wood / 8 Stone /
-/// 6 IronOre / 3 AetherCore starter nodes onto it (all adjacent to flat
-/// ground). Tiny continents extend the leveled ring until it can host the
-/// forced set.
+/// 6 IronOre starter nodes onto it (all adjacent to flat ground). AetherCore
+/// remains beyond the meadow frontier. Tiny continents extend the leveled
+/// ring until it can host the forced set.
 fn guarantee_starter_meadow(world: &mut World, _seed: u64) {
     use std::collections::HashSet;
-    let need: [(Block, usize); 4] = [
+    let need: [(Block, usize); 3] = [
         (Block::Wood, 12),
         (Block::Stone, 8),
         (Block::IronOre, 6),
-        (Block::AetherCore, 3),
     ];
     let want_total: usize = need.iter().map(|&(_, w)| w).sum();
     let mut meadow = level_meadow_ring(world, MEADOW_MAX);
@@ -901,7 +951,6 @@ mod tests {
             (Block::Wood, 18usize),
             (Block::Stone, 14),
             (Block::IronOre, 10),
-            (Block::AetherCore, 6),
         ];
         let census = w.node_census();
         for (kind, want) in need {
@@ -916,6 +965,25 @@ mod tests {
             );
             assert!(census.get(&kind).copied().unwrap_or(0) >= want);
         }
+        assert!(
+            census.get(&Block::AetherCore).copied().unwrap_or(0) >= 24,
+            "global AetherCore count must cover the explored globe"
+        );
+        let near_starter = w
+            .nodes
+            .iter()
+            .filter(|n| n.kind == Block::AetherCore && n.tile.face_dist(LANDING) < 16)
+            .count();
+        assert_eq!(near_starter, 0, "starter basin must not reveal AetherCore");
+        let near_frontier = w
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.kind == Block::AetherCore
+                    && (20..=28).contains(&n.tile.face_dist(LANDING))
+            })
+            .count();
+        assert!(near_frontier >= 6, "frontier AetherCore: {near_frontier}");
         // M12: NO decorative ore nodes scattered any more.
         assert_eq!(census.get(&Block::Coal).copied(), None);
         assert_eq!(census.get(&Block::CopperOre).copied(), None);
@@ -962,8 +1030,7 @@ mod tests {
                 ));
             }
         }
-        // 12+ Wood / 8+ Stone / 6+ IronOre / 3+ AetherCore adjacent to the
-        // flat LANDING_H ground.
+        // Wood / Stone / IronOre are stocked; AetherCore stays on the frontier.
         let flat_adjacent = |t: TileCoord| {
             w.height(t) == LANDING_H
                 || [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)]
@@ -979,7 +1046,7 @@ mod tests {
         assert!(near(Block::Wood) >= 12, "wood: {}", near(Block::Wood));
         assert!(near(Block::Stone) >= 8, "stone: {}", near(Block::Stone));
         assert!(near(Block::IronOre) >= 6, "iron: {}", near(Block::IronOre));
-        assert!(near(Block::AetherCore) >= 3, "aether: {}", near(Block::AetherCore));
+        assert_eq!(near(Block::AetherCore), 0);
     }
 
     #[test]

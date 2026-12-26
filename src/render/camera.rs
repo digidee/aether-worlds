@@ -22,10 +22,9 @@ pub const PITCH_MIN: f32 = 22f32.to_radians();
 pub const PITCH_MAX: f32 = 80f32.to_radians();
 /// Zoom clamps: close surface building .. full 360° planet in orbit.
 pub const DIST_MIN: f32 = 16.0;
-pub const DIST_MAX: f32 = 260.0;
-/// Far plane: bg star shell ~1450; 8000 covers every frame of the zoom
-/// chain (surface diorama .. full orbit).
-pub const FAR_PLANE: f32 = 8000.0;
+pub const DIST_MAX: f32 = 2400.0;
+/// Far plane: unified surface-to-star-system zoom.
+pub const FAR_PLANE: f32 = 18000.0;
 /// Camera look-target focus blend: surface point (RTS pan) -> planet centre
 /// (full 360° planetary orbit). Local ground glide below 140; orbital above
 /// 240 (fully blended by DIST_MAX = 260).
@@ -38,6 +37,8 @@ pub const SPACE_BLEND_HI: f32 = 140.0;
 /// 36 = close surface building, 160 = full 360° voxel sphere in orbit.
 pub const PRESET_SURFACE: f32 = 36.0;
 pub const PRESET_GLOBE: f32 = 160.0;
+pub const PRESET_GALAXY: f32 = 1350.0;
+pub const GALAXY_ALTITUDE: f32 = 340.0;
 
 /// Mean surface radius the camera glides over (plateau height ≈ 7).
 pub const GLIDE_R: f32 = PLANET_R + 7.0 * LAYER_H;
@@ -90,6 +91,9 @@ pub struct OrbitCamera {
     /// Animated focus target: smooth slerp of `focus_dir` toward this unit
     /// direction ("Fly To" beacon / Home / feed click). None = anchored.
     pub focus_target: Option<Vec3>,
+    /// Unified star-system focus offset in the voxel planet's world frame.
+    pub system_offset: Vec3,
+    pub system_offset_target: Option<Vec3>,
 }
 
 impl Default for OrbitCamera {
@@ -107,6 +111,8 @@ impl Default for OrbitCamera {
             dist: PRESET_SURFACE,
             zoom_target: None,
             focus_target: None,
+            system_offset: Vec3::ZERO,
+            system_offset_target: None,
         }
     }
 }
@@ -120,7 +126,11 @@ impl OrbitCamera {
     /// Look target: surface focus point, gliding onto the planet centre
     /// (always `Vec3::ZERO`) as altitude crosses FOCUS_BLEND_LO..HI.
     pub fn look_target(&self) -> Vec3 {
-        self.surface_point().lerp(Vec3::ZERO, focus_blend(self.dist))
+        let base = self
+            .surface_point()
+            .lerp(Vec3::ZERO, focus_blend(self.dist));
+        let sys_w = smoothstepf(280.0, 460.0, self.dist);
+        base.lerp(self.system_offset, sys_w)
     }
 
     /// Eye position: orbit around the local up at `dist`.
@@ -140,6 +150,25 @@ impl OrbitCamera {
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
         self.proj(aspect) * self.view()
+    }
+
+    pub fn project_to_screen(
+        &self,
+        world_pos: Vec3,
+        viewport: [f32; 2],
+    ) -> Option<[f32; 2]> {
+        let clip = self.view_proj(viewport[0] / viewport[1]) * world_pos.extend(1.0);
+        if clip.w <= 0.0 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if !(0.0..=1.0).contains(&ndc.z) {
+            return None;
+        }
+        Some([
+            (ndc.x + 1.0) * 0.5 * viewport[0],
+            (1.0 - ndc.y) * 0.5 * viewport[1],
+        ])
     }
 
     /// Sun direction TOWARD the sun (y > 0), normalized. Night flips
@@ -275,6 +304,11 @@ impl OrbitCamera {
     /// Per-frame animation: exponential lerp of zoom + focus-slerp targets.
     pub fn tick(&mut self, dt: f32) {
         let k = 1.0 - (-dt * 3.2).exp();
+        if let Some(target) = self.system_offset_target {
+            self.system_offset = self.system_offset.lerp(target, k);
+        } else if self.dist < 260.0 {
+            self.system_offset = self.system_offset.lerp(Vec3::ZERO, k);
+        }
         if let Some(t) = self.zoom_target {
             self.dist += (t - self.dist) * k;
             if (t - self.dist).abs() < 0.4 {
@@ -328,9 +362,11 @@ mod tests {
         assert!(c.dist >= DIST_MIN);
         c.zoom(-100_000.0);
         assert!(c.dist <= DIST_MAX);
-        assert_eq!(DIST_MAX, 260.0, "single-planet orbit zoom range");
+        assert_eq!(DIST_MAX, 2400.0, "continuous surface-to-galaxy zoom range");
         assert_eq!(PRESET_SURFACE, 36.0);
         assert_eq!(PRESET_GLOBE, 160.0);
+        assert_eq!(PRESET_GALAXY, 1350.0);
+        assert_eq!(GALAXY_ALTITUDE, 340.0);
     }
 
     #[test]

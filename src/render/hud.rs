@@ -678,6 +678,7 @@ pub struct HudState {
     pub galaxy_mode: bool,
     pub toggle_galaxy_request: bool,
     pub exit_galaxy_request: bool,
+    pub zoom_to_planet_request: Option<usize>,
     pub select_galaxy_planet_request: Option<usize>,
     pub colonize_galaxy_planet_request: Option<usize>,
     pub travel_to_galaxy_planet_request: Option<usize>,
@@ -1047,6 +1048,7 @@ fn galaxy_hud(
     st: &mut HudState,
     system: &crate::render::galaxy::GalaxySystem,
     cam: &crate::render::galaxy::GalaxyCamera,
+    orbit_cam: &crate::render::camera::OrbitCamera,
 ) {
     let selected_idx = cam.selected_planet;
     ctx.root_ui(|ui| {
@@ -1149,9 +1151,9 @@ fn galaxy_hud(
     let time = crate::render::scene_time(colony);
     let vp = ctx.content_rect().size();
     for (idx, planet) in system.planets.iter().enumerate() {
-        let anchor_3d = system.planet_pos(idx, time)
-            + glam::Vec3::new(0.0, planet.planet_radius * 1.45 + 3.0, 0.0);
-        let Some([sx, sy]) = cam.project_to_screen(anchor_3d, [vp.x, vp.y]) else {
+        let anchor_3d = system.unified_planet_pos(idx, time)
+            + glam::Vec3::Y * (planet.planet_radius * system.unified_scale() * 1.35);
+        let Some([sx, sy]) = orbit_cam.project_to_screen(anchor_3d, [vp.x, vp.y]) else {
             continue;
         };
         if sx < 16.0 || sx > vp.x - 16.0 || sy < 86.0 || sy > vp.y - 16.0 {
@@ -1366,28 +1368,29 @@ fn galaxy_hud(
                     .color(if unlocked { OV_GREEN } else { OV_AMBER }),
                 );
                 ui.separator();
-                if planet.is_current {
+                if idx == system.viewed_planet_idx {
                     if ui.button("[Return to Surface]").clicked() {
                         st.exit_galaxy_request = true;
                     }
-                } else if planet.colonized {
+                } else {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("[Travel to World]")
+                                RichText::new("[Zoom Down to Surface]")
                                     .strong()
                                     .color(Color32::from_rgb(8, 24, 30)),
                             )
                             .fill(OV_CYAN),
                         )
                         .on_hover_text(
-                            "Save current colony and jump back to this colonized world",
+                            "Descend seamlessly onto this planet's live 360-degree voxel surface",
                         )
                         .clicked()
                     {
-                        st.travel_to_galaxy_planet_request = Some(idx);
+                        st.zoom_to_planet_request = Some(idx);
                     }
-                } else if ready {
+                }
+                if !planet.is_current && !planet.colonized && ready {
                     let response = ui.add(
                         egui::Button::new(
                             RichText::new("[Launch & Colonize]")
@@ -1409,6 +1412,9 @@ fn galaxy_hud(
                         colony.starship_stage.min(4)
                     ));
                 }
+                if !planet.is_current && ui.button("[Zoom Down to Surface]").clicked() {
+                    st.zoom_to_planet_request = Some(idx);
+                }
             });
         });
 }
@@ -1421,6 +1427,7 @@ pub fn draw(
     st: &mut HudState,
     cam_dist: f32,
     cam_focus_dir: glam::Vec3,
+    orbit_cam: &crate::render::camera::OrbitCamera,
     galaxy: Option<(
         &crate::render::galaxy::GalaxySystem,
         &crate::render::galaxy::GalaxyCamera,
@@ -1436,7 +1443,7 @@ pub fn draw(
     }
     if st.galaxy_mode && let Some((system, cam)) = galaxy
     {
-        galaxy_hud(ctx, colony, st, system, cam);
+        galaxy_hud(ctx, colony, st, system, cam, orbit_cam);
         return;
     }
     ctx.root_ui(|ui| {
@@ -6544,6 +6551,7 @@ impl Default for HudState {
             galaxy_mode: false,
             toggle_galaxy_request: false,
             exit_galaxy_request: false,
+            zoom_to_planet_request: None,
             select_galaxy_planet_request: None,
             colonize_galaxy_planet_request: None,
             travel_to_galaxy_planet_request: None,
@@ -7005,7 +7013,7 @@ mod tests {
             };
             for _ in 0..4 {
                 ctx.begin_pass(input());
-                draw(&ctx, &colony, &mut st, 10.0, glam::Vec3::Y, None);
+                draw(&ctx, &colony, &mut st, 10.0, glam::Vec3::Y, &crate::render::camera::OrbitCamera::default(), None);
                 let _ = ctx.end_pass();
             }
             let names = [
@@ -7068,7 +7076,7 @@ mod tests {
         };
         for _ in 0..3 {
             ctx.begin_pass(make_input(1280.0, 720.0));
-            draw(&ctx, &colony, &mut st, 10.0, glam::Vec3::Y, None);
+            draw(&ctx, &colony, &mut st, 10.0, glam::Vec3::Y, &crate::render::camera::OrbitCamera::default(), None);
             let _ = ctx.end_pass();
         }
         let civ_h_720 = ctx
@@ -7077,7 +7085,7 @@ mod tests {
             .height();
         for _ in 0..3 {
             ctx.begin_pass(make_input(1920.0, 1080.0));
-            draw(&ctx, &colony, &mut st, 10.0, glam::Vec3::Y, None);
+            draw(&ctx, &colony, &mut st, 10.0, glam::Vec3::Y, &crate::render::camera::OrbitCamera::default(), None);
             let _ = ctx.end_pass();
         }
         let civ_h_1080 = ctx

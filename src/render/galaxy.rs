@@ -82,6 +82,7 @@ pub struct GalaxySystem {
     pub star_name: String,
     pub star_radius: f32,
     pub planets: Vec<GalaxyPlanet>,
+    pub viewed_planet_idx: usize,
     pub rivals_enabled: bool,
     pub solaris_dyson: u32,
     pub vesper_dyson: u32,
@@ -200,6 +201,7 @@ impl GalaxySystem {
             star_name: "Aether Sun".to_string(),
             star_radius: 26.0,
             planets,
+            viewed_planet_idx: 0,
             rivals_enabled: true,
             solaris_dyson: 1,
             vesper_dyson: 1,
@@ -280,6 +282,56 @@ impl GalaxySystem {
             .expect("galaxy system has a current planet")
     }
 
+    pub fn set_viewed_planet(&mut self, idx: usize) {
+        if idx < self.planets.len() {
+            self.viewed_planet_idx = idx;
+        }
+    }
+
+    pub fn unified_scale(&self) -> f32 {
+        (crate::voxel::PLANET_R + crate::voxel::SEA_LEVEL as f32 * crate::voxel::LAYER_H)
+            / self.planets[self.viewed_planet_idx].planet_radius.max(1.0)
+    }
+
+    pub fn unified_world_pos(&self, galaxy_pos: Vec3, time: f32) -> Vec3 {
+        (galaxy_pos - self.planet_pos(self.viewed_planet_idx, time)) * self.unified_scale()
+    }
+
+    pub fn unified_planet_pos(&self, idx: usize, time: f32) -> Vec3 {
+        self.unified_world_pos(self.planet_pos(idx, time), time)
+    }
+
+    pub fn unified_ray_pick(
+        &self,
+        ray_origin: Vec3,
+        ray_dir: Vec3,
+        time: f32,
+    ) -> Option<usize> {
+        let dir = ray_dir.normalize_or(Vec3::ZERO);
+        if dir == Vec3::ZERO {
+            return None;
+        }
+        let scale = self.unified_scale();
+        let mut closest: Option<(f32, usize)> = None;
+        for (idx, planet) in self.planets.iter().enumerate() {
+            let oc = ray_origin - self.unified_planet_pos(idx, time);
+            let b = oc.dot(dir);
+            let c = oc.length_squared() - (planet.planet_radius * scale * PICK_ASSIST).powi(2);
+            let discriminant = b * b - c;
+            if discriminant < 0.0 {
+                continue;
+            }
+            let t = -b - discriminant.sqrt();
+            if t <= 0.0 {
+                continue;
+            }
+            if closest.is_none_or(|(best, _)| t < best) {
+                closest = Some((t, idx));
+            }
+        }
+        closest.map(|(_, idx)| idx)
+    }
+
     pub fn ray_pick(&self, ray_origin: Vec3, ray_dir: Vec3, time: f32) -> Option<usize> {
         let dir = ray_dir.normalize_or(Vec3::ZERO);
         if dir == Vec3::ZERO {
@@ -315,6 +367,7 @@ impl GalaxySystem {
         self.planets[dest_idx].is_current = true;
         self.planets[dest_idx].colonized = true;
         self.planets[dest_idx].owner = Faction::Player;
+        self.viewed_planet_idx = self.current_planet_idx();
 
         let uncolonized = self
             .planets

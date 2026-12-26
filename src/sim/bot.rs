@@ -1402,7 +1402,6 @@ struct EngineeringCrewEntry {
     roam_range: f32,
     id: u32,
 }
-
 /// A compact workforce snapshot used while `Colony::tick` has temporarily
 /// taken `colony.bots` out of the colony.  The current bot is excluded by
 /// index, so duplicate ids in tests or externally driven ticks cannot hide
@@ -1410,6 +1409,7 @@ struct EngineeringCrewEntry {
 #[derive(Clone, Debug)]
 pub struct EngineeringCrew {
     entries: Vec<Option<EngineeringCrewEntry>>,
+    aether_scout_needed: bool,
 }
 
 impl EngineeringCrew {
@@ -1429,6 +1429,7 @@ impl EngineeringCrew {
                     })
                 })
                 .collect(),
+            aether_scout_needed: bots.len() >= 6,
         }
     }
 
@@ -1463,7 +1464,16 @@ impl EngineeringCrew {
         self.entries.iter().flatten().count()
     }
 
-    fn scout_cap(&self) -> usize {
+    fn scout_cap(&self, colony: &crate::sim::Colony) -> usize {
+        if self.workforce_len() < 10
+            && (self.aether_scout_needed
+                || colony.tech.researched.contains(&crate::sim::Tech::Metallurgy))
+            && !colony
+                .known_nodes()
+                .any(|node| node.kind == crate::voxel::block::Block::AetherCore)
+        {
+            return 2;
+        }
         match self.workforce_len() {
             0..=9 => 0,
             10..=23 => 2,
@@ -1488,7 +1498,7 @@ impl EngineeringCrew {
     /// Existing frontier assignments keep their slots; new assignments are
     /// ranked globally so low-roam bots processed early cannot take them all.
     fn should_scout(&self, current_idx: usize, colony: &crate::sim::Colony) -> bool {
-        let cap = self.scout_cap();
+        let cap = self.scout_cap(colony);
         if cap == 0 {
             return false;
         }

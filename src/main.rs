@@ -282,9 +282,14 @@ impl App {
     }
 
     fn toggle_galaxy_mode(&mut self) {
-        self.galaxy_mode = !self.galaxy_mode;
-        if self.galaxy_mode && self.galaxy_cam.focus_target.is_none() {
-            self.galaxy_cam.focus_target = Some(Vec3::ZERO);
+        let time = render::scene_time(&self.colony);
+        if self.cam.dist < render::camera::GALAXY_ALTITUDE {
+            self.cam.zoom_preset(render::camera::PRESET_GALAXY);
+            self.cam.system_offset_target =
+                Some(self.galaxy.unified_world_pos(Vec3::ZERO, time));
+        } else {
+            self.cam.zoom_preset(render::camera::PRESET_SURFACE);
+            self.cam.system_offset_target = Some(Vec3::ZERO);
         }
     }
 
@@ -295,16 +300,52 @@ impl App {
             1.0 - 2.0 * self.mouse_pos.y as f32 / self.size[1] as f32,
         ];
         let time = render::scene_time(&self.colony);
-        let (ro, rd) = self.galaxy_cam.ray(ndc, aspect);
-        let picked = self.galaxy.ray_pick(ro, rd, time);
+        let (ro, rd) = self.cam.ray(ndc, aspect);
+        let picked = self.galaxy.unified_ray_pick(ro, rd, time);
         self.galaxy_cam.selected_planet = picked;
-        self.galaxy_cam.focus_target = Some(match picked {
-            Some(idx) => self.galaxy.planet_pos(idx, time),
-            None => Vec3::ZERO,
+        self.cam.system_offset_target = Some(match picked {
+            Some(idx) => self.galaxy.unified_planet_pos(idx, time),
+            None => self.galaxy.unified_world_pos(Vec3::ZERO, time),
         });
-        if picked.is_some() {
-            self.galaxy_cam.dist = self.galaxy_cam.dist.min(145.0);
+    }
+
+    fn switch_viewed_planet(&mut self, target_idx: usize) {
+        if target_idx == self.galaxy.viewed_planet_idx
+            || target_idx >= self.galaxy.planets.len()
+        {
+            return;
         }
+        if self.galaxy.planets[self.galaxy.viewed_planet_idx].colonized {
+            let _ = sim::save::save_dynasty_planet(
+                &self.colony,
+                self.galaxy.viewed_planet_idx,
+            );
+        }
+        let target = self.galaxy.planets[target_idx].clone();
+        let mut loaded = if target.colonized {
+            sim::save::load_dynasty_planet(target_idx)
+                .unwrap_or_else(|_| Colony::new_themed(target.seed, target.theme))
+        } else {
+            Colony::new_themed(target.seed, target.theme)
+        };
+        loaded.sync_dynasty_from(&self.colony);
+        self.colony = loaded;
+        self.galaxy.set_viewed_planet(target_idx);
+        self.cam.system_offset = Vec3::ZERO;
+        self.cam.system_offset_target = None;
+        self.hud.selected_bot = None;
+        self.hud.selected_tile = None;
+        self.beacons.clear();
+        self.rebuild_renderer();
+        self.note_action(
+            &ActionResult {
+                executed: true,
+                label: format!("Descended to {} ({})", target.name, target.theme.name()),
+                tile: Some(self.colony.core_tile),
+                feed: Some(FeedKind::Build),
+            },
+            "[Manual]",
+        );
     }
 
     /// M11 brush ghost: glowing oriented footprint for the active tool.
@@ -828,18 +869,19 @@ impl App {
             self.toggle_galaxy_mode();
         }
         if std::mem::take(&mut self.hud.exit_galaxy_request) {
-            self.galaxy_mode = false;
-            self.cam.dist = 210.0;
+            self.cam.zoom_preset(render::camera::PRESET_SURFACE);
+            self.cam.system_offset_target = Some(Vec3::ZERO);
+        }
+        if let Some(idx) = std::mem::take(&mut self.hud.zoom_to_planet_request) {
+            self.switch_viewed_planet(idx);
+            self.cam.zoom_preset(render::camera::PRESET_SURFACE);
         }
         if let Some(idx) = std::mem::take(&mut self.hud.select_galaxy_planet_request)
             && idx < self.galaxy.planets.len()
         {
             self.galaxy_cam.selected_planet = Some(idx);
-            self.galaxy_cam.focus_target = Some(
-                self.galaxy
-                    .planet_pos(idx, render::scene_time(&self.colony)),
-            );
-            self.galaxy_cam.dist = self.galaxy_cam.dist.min(145.0);
+            self.cam.system_offset_target =
+                Some(self.galaxy.unified_planet_pos(idx, render::scene_time(&self.colony)));
         }
         if std::mem::take(&mut self.hud.toggle_rivals_request) {
             self.galaxy.rivals_enabled = !self.galaxy.rivals_enabled;
@@ -1210,14 +1252,13 @@ impl App {
             self.voyage = Some(voyage);
         }
         self.update_voyage(dt);
+        self.galaxy_mode =
+            self.voyage.is_none() && self.cam.dist >= render::camera::GALAXY_ALTITUDE;
         if self.galaxy_mode
             && let Some(idx) = self.galaxy_cam.selected_planet
         {
-            self.galaxy_cam.focus_target =
-                Some(self.galaxy.planet_pos(idx, render::scene_time(&self.colony)));
-        }
-        if self.galaxy_mode {
-            self.galaxy_cam.update(dt);
+            self.cam.system_offset_target =
+                Some(self.galaxy.unified_planet_pos(idx, render::scene_time(&self.colony)));
         }
         if let Some(sp) = std::mem::take(&mut self.hud.favor_species_request) {
             self.colony.toggle_favor_species(&sp);
@@ -1540,6 +1581,7 @@ impl App {
             &mut self.hud,
             self.cam.dist,
             self.cam.focus_dir,
+            &self.cam,
             Some((&self.galaxy, &self.galaxy_cam)),
         );
         let out = renderer.egui_ctx.end_pass();
@@ -1583,10 +1625,11 @@ impl App {
                     ..Default::default()
                 }
             });
-        let galaxy_view = if let Some(cam) = transit_cam.as_ref() {
-            Some((&self.galaxy, cam))
-        } else if self.galaxy_mode {
-            Some((&self.galaxy, &self.galaxy_cam))
+        let galaxy_view = transit_cam
+            .as_ref()
+            .map(|cam| (&self.galaxy, cam));
+        let unified_view = if galaxy_view.is_none() {
+            Some(&self.galaxy)
         } else {
             None
         };
@@ -1600,6 +1643,7 @@ impl App {
             fb,
             self.voyage.as_ref(),
             galaxy_view,
+            unified_view,
             Some((jobs, desc)),
         );
         gpu.queue.present(st);
@@ -1678,7 +1722,8 @@ impl ApplicationHandler for App {
                     } else if self.hud.save_slots_open {
                         self.hud.save_slots_open = false;
                     } else if self.galaxy_mode {
-                        self.galaxy_mode = false;
+                        self.cam.zoom_preset(render::camera::PRESET_SURFACE);
+                        self.cam.system_offset_target = Some(Vec3::ZERO);
                     } else if self.hud.cinema_mode {
                         self.hud.cinema_mode = false;
                     } else if self.hud.minimap_fullscreen {
@@ -1790,7 +1835,7 @@ impl ApplicationHandler for App {
                     .is_some_and(|r| r.egui_ctx.egui_wants_pointer_input());
                 if self.galaxy_mode && self.voyage.is_none() {
                     if !over_hud && self.right_down {
-                        self.galaxy_cam.orbit(dx as f32, dy as f32);
+                        self.cam.orbit(dx as f32, dy as f32);
                     }
                     if self.left_down && !self.left_started_over_hud && !over_hud {
                         let dpx = x - self.left_press_pos.x;
@@ -1799,7 +1844,7 @@ impl ApplicationHandler for App {
                             self.left_dragged = true;
                         }
                         if self.left_dragged {
-                            self.galaxy_cam.orbit(dx as f32, dy as f32);
+                            self.cam.orbit(dx as f32, dy as f32);
                         }
                     }
                 } else {
@@ -1949,25 +1994,13 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(_, y) => y * 40.0,
                 };
                 if self.voyage.is_none() {
-                    if !self.galaxy_mode {
-                        if dy < 0.0 && self.cam.dist >= render::camera::DIST_MAX - 1.5 {
-                            self.galaxy_mode = true;
-                            self.galaxy_cam.dist = 360.0;
-                            self.galaxy_cam.focus_target = Some(Vec3::ZERO);
-                        } else {
-                            self.cam.zoom(-dy);
-                        }
-                    } else {
-                        self.galaxy_cam.zoom((-dy * 0.002).exp());
-                        if dy > 0.0
-                            && self.galaxy_cam.dist <= 62.0
-                            && self.galaxy_cam.selected_planet.is_none_or(|idx| {
-                                idx == self.galaxy.current_planet_idx()
-                            })
-                        {
-                            self.galaxy_mode = false;
-                            self.cam.dist = 210.0;
-                        }
+                    self.cam.zoom(-dy);
+                    if dy > 0.0
+                        && self.cam.dist < 320.0
+                        && let Some(idx) = self.galaxy_cam.selected_planet
+                        && idx != self.galaxy.viewed_planet_idx
+                    {
+                        self.switch_viewed_planet(idx);
                     }
                 }
             }
@@ -2015,22 +2048,17 @@ impl ApplicationHandler for App {
             }
         }
         if fwd != 0.0 || rgt != 0.0 {
-            if self.galaxy_mode && self.voyage.is_none() {
-                self.galaxy_cam.yaw -= rgt * 1.6 * dt;
-                self.galaxy_cam.pitch =
-                    (self.galaxy_cam.pitch + fwd * 1.2 * dt).clamp(0.18, 1.35);
+            if self.hud.follow_ai {
+                self.hud.follow_ai = false;
+            }
+            if self.galaxy_mode
+                || render::camera::focus_blend(self.cam.dist) >= 0.5
+            {
+                // Space-mode WASD orbits the planet — A/D yaw HORIZONTALLY,
+                // W/S tilts pitch.
+                self.cam.rotate(-rgt * 1.6 * dt, fwd * 1.2 * dt);
             } else {
-                // M11: panning politely pauses [Follow AI].
-                if self.hud.follow_ai {
-                    self.hud.follow_ai = false;
-                }
-                if render::camera::focus_blend(self.cam.dist) >= 0.5 {
-                    // Space-mode WASD orbits the planet — A/D yaw HORIZONTALLY,
-                    // W/S tilts pitch.
-                    self.cam.rotate(-rgt * 1.6 * dt, fwd * 1.2 * dt);
-                } else {
-                    self.cam.pan(fwd, rgt, dt);
-                }
+                self.cam.pan(fwd, rgt, dt);
             }
         }
         if rot != 0.0 {
@@ -2236,6 +2264,11 @@ fn render_test() {
     // range — close surface building -> full 360° voxel planet in orbit,
     // plus a beacon showcase close-up.
     let core_dir = tile_normal(core);
+    let galaxy_sys = render::galaxy::GalaxySystem::generate(
+        SEED,
+        colony.world.theme,
+        &colony.conquered_biomes,
+    );
     let frames = [
         // 1. dist 36: crisp voxel surface — ColonyCore, roads, bots,
         //    trees, micro-texture & AO.
@@ -2302,6 +2335,13 @@ fn render_test() {
             dist: 44.0,
             space: false,
         },
+        FrameSpec {
+            name: "seamless_zoom_900",
+            yaw: 0.75,
+            pitch: 0.65,
+            dist: 900.0,
+            space: true,
+        },
     ];
 
     std::fs::create_dir_all("screenshots").expect("screenshots dir");
@@ -2353,6 +2393,7 @@ fn render_test() {
             size,
             None,
             None,
+            (f.name == "seamless_zoom_900").then_some(&galaxy_sys),
             None,
         );
         renderer.logistics_overlay = false;
@@ -2406,11 +2447,6 @@ fn render_test() {
         saved += 1;
     }
 
-    let galaxy_sys = render::galaxy::GalaxySystem::generate(
-        SEED,
-        colony.world.theme,
-        &colony.conquered_biomes,
-    );
     let time = render::scene_time(&colony);
     let current_theme = colony.world.theme;
     let empire_biomes = colony.conquered_biomes.clone();
@@ -2436,6 +2472,7 @@ fn render_test() {
             size,
             voyage,
             Some((galaxy_sys, galaxy_cam)),
+            None,
             None,
         );
         renderer.readback_copy(&color, &staging, size);
@@ -2570,6 +2607,7 @@ fn render_test() {
             None,
             None,
             None,
+            None,
         );
         biome_renderer.readback_copy(&color, &staging, size);
         staging
@@ -2633,7 +2671,7 @@ fn render_test() {
     );
 
     println!("[render-test] OK: {saved} PNGs in ./screenshots/");
-    assert_eq!(saved, 13);
+    assert_eq!(saved, 14);
 }
 
 // ------------------------------------------------------------------ playtest
@@ -2694,6 +2732,7 @@ fn save_hud_frame(
         st,
         cam.dist,
         cam.focus_dir,
+        cam,
         None,
     );
     let warm = renderer.egui_ctx.end_pass();
@@ -2712,6 +2751,7 @@ fn save_hud_frame(
         st,
         cam.dist,
         cam.focus_dir,
+        cam,
         None,
     );
     let out = renderer.egui_ctx.end_pass();
@@ -2746,6 +2786,7 @@ fn save_hud_frame(
         st.fog_of_war,
         &view,
         size,
+        None,
         None,
         None,
         Some((jobs, desc)),

@@ -28,34 +28,103 @@ fn vs_main(@location(0) pos : vec3<f32>, @location(1) _uv : vec2<f32>) -> VSOut 
     return out;
 }
 
+fn fhash(p: vec3<f32>) -> f32 {
+    let q = vec3<f32>(
+        dot(p, vec3<f32>(127.1, 311.7, 74.7)),
+        dot(p, vec3<f32>(269.5, 183.3, 246.1)),
+        dot(p, vec3<f32>(113.5, 271.9, 124.6)),
+    );
+    return fract(sin(q.x * 12.9898 + q.y * 78.233 + q.z * 37.719) * 43758.5453);
+}
+
+fn fnoise(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let u = f * f * (3.0 - 2.0 * f);
+    let n000 = fhash(i);
+    let n100 = fhash(i + vec3<f32>(1.0, 0.0, 0.0));
+    let n010 = fhash(i + vec3<f32>(0.0, 1.0, 0.0));
+    let n110 = fhash(i + vec3<f32>(1.0, 1.0, 0.0));
+    let n001 = fhash(i + vec3<f32>(0.0, 0.0, 1.0));
+    let n101 = fhash(i + vec3<f32>(1.0, 0.0, 1.0));
+    let n011 = fhash(i + vec3<f32>(0.0, 1.0, 1.0));
+    let n111 = fhash(i + vec3<f32>(1.0, 1.0, 1.0));
+    let x0 = mix(n000, n100, u.x);
+    let x1 = mix(n010, n110, u.x);
+    let y0 = mix(x0, x1, u.y);
+    let x2 = mix(n001, n101, u.x);
+    let x3 = mix(n011, n111, u.x);
+    return mix(y0, mix(x2, x3, u.y), u.z);
+}
+
+fn fbm_cloud(p: vec3<f32>) -> f32 {
+    var s = 0.0;
+    var a = 0.5;
+    var q = p;
+    for (var k = 0; k < 4; k = k + 1) {
+        s = s + a * fnoise(q);
+        q = q * 2.05 + vec3<f32>(9.3, 4.7, 13.1);
+        a = a * 0.5;
+    }
+    return s;
+}
+
 @fragment
 fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
     let night = g.params.y;
     let time = g.params.z;
     let theme = g.params.w;
     let nrm = normalize(i.nrm);
-    let twilight = clamp(dot(nrm, normalize(g.sun_dir.xyz)) * 0.5 + 0.5, 0.0, 1.0);
-    let slow = time * 0.018;
-    let n = fract(sin(dot(nrm.xz + vec2<f32>(slow, -slow), vec2<f32>(12.9898, 78.233))) * 43758.5453);
+    let sun = normalize(g.sun_dir.xyz);
+    let view_dir = normalize(g.cam_pos.xyz - i.wpos);
 
-    var day_mist = vec3<f32>(0.16, 0.23, 0.29);
-    var night_mist = vec3<f32>(0.025, 0.04, 0.075);
+    // True 3D spherical lighting: clear day/night terminator so the unexplored
+    // planet always reads as a crisp 3D globe floating in starry space.
+    let ndl_raw = dot(nrm, sun);
+    let day_lit = smoothstep(-0.18, 0.25, ndl_raw) * (1.0 - night * 0.82);
+    let diffuse = max(ndl_raw, 0.0) * (1.0 - night * 0.85);
+    let fresnel = pow(1.0 - max(dot(nrm, view_dir), 0.0), 2.8);
+
+    // Swirling planetary cloud/mist bands over the unexplored surface.
+    let drift = vec3<f32>(time * 0.012, 0.0, -time * 0.008);
+    let swirl = fbm_cloud(nrm * 3.8 + drift);
+    let detail = fbm_cloud(nrm * 8.2 - drift * 1.4);
+    let cloud_band = smoothstep(0.32, 0.76, swirl * 0.72 + detail * 0.28);
+
+    var day_base = vec3<f32>(0.13, 0.24, 0.38);
+    var day_cloud = vec3<f32>(0.36, 0.48, 0.62);
+    var night_base = vec3<f32>(0.018, 0.032, 0.068);
+    var rim_col = vec3<f32>(0.24, 0.58, 0.98);
     if theme >= 0.5 && theme < 1.5 {
-        day_mist = vec3<f32>(0.10, 0.26, 0.34);
-        night_mist = vec3<f32>(0.015, 0.042, 0.082);
+        day_base = vec3<f32>(0.07, 0.26, 0.40);
+        day_cloud = vec3<f32>(0.30, 0.54, 0.64);
+        night_base = vec3<f32>(0.012, 0.036, 0.072);
+        rim_col = vec3<f32>(0.16, 0.76, 0.92);
     } else if theme >= 1.5 && theme < 2.5 {
-        day_mist = vec3<f32>(0.14, 0.25, 0.36);
-        night_mist = vec3<f32>(0.016, 0.036, 0.082);
+        day_base = vec3<f32>(0.16, 0.28, 0.44);
+        day_cloud = vec3<f32>(0.48, 0.58, 0.72);
+        night_base = vec3<f32>(0.016, 0.036, 0.085);
+        rim_col = vec3<f32>(0.42, 0.75, 1.0);
     } else if theme >= 2.5 && theme < 3.5 {
-        day_mist = vec3<f32>(0.28, 0.11, 0.065);
-        night_mist = vec3<f32>(0.075, 0.022, 0.014);
+        day_base = vec3<f32>(0.20, 0.09, 0.06);
+        day_cloud = vec3<f32>(0.44, 0.20, 0.11);
+        night_base = vec3<f32>(0.055, 0.018, 0.014);
+        rim_col = vec3<f32>(1.0, 0.36, 0.12);
     } else if theme >= 3.5 {
-        day_mist = vec3<f32>(0.32, 0.21, 0.11);
-        night_mist = vec3<f32>(0.045, 0.032, 0.055);
+        day_base = vec3<f32>(0.28, 0.19, 0.10);
+        day_cloud = vec3<f32>(0.54, 0.38, 0.20);
+        night_base = vec3<f32>(0.038, 0.026, 0.048);
+        rim_col = vec3<f32>(0.92, 0.62, 0.24);
     }
 
-    let mist = mix(day_mist, night_mist, night);
-    var col = mist * (0.72 + 0.18 * n + 0.10 * twilight);
+    let lit_surface = mix(day_base, day_cloud, cloud_band) * (0.28 + 0.95 * diffuse);
+    let dark_surface = night_base * (0.75 + 0.55 * cloud_band);
+    var col = mix(dark_surface, lit_surface, day_lit);
+
+    // Golden sunset terminator + sapphire/biome atmospheric rim highlight.
+    let terminator = exp(-pow(ndl_raw * 5.0, 2.0)) * (1.0 - night * 0.7);
+    col = col + vec3<f32>(0.85, 0.40, 0.14) * terminator * 0.22;
+    col = col + rim_col * fresnel * (0.18 + 0.52 * day_lit);
 
     // FrozenAlpine: shimmering Aurora Borealis curtains reflected across polar mist at night.
     if abs(theme - 2.0) < 0.5 && night > 0.15 {

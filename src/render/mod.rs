@@ -735,6 +735,7 @@ impl Renderer {
         size: [u32; 2],
         voyage: Option<&VoyageState>,
         galaxy: Option<(&galaxy::GalaxySystem, &galaxy::GalaxyCamera)>,
+        unified_system: Option<&galaxy::GalaxySystem>,
         egui_jobs: Option<(
             Vec<egui::epaint::ClippedPrimitive>,
             egui_wgpu::ScreenDescriptor,
@@ -775,6 +776,110 @@ impl Renderer {
         // (legacy) shader warp fully disabled.
         let curve = [0.0, 0.0, 0.0, 0.0];
         let time = scene_time(colony);
+
+        let mut unified_bodies = Vec::new();
+        let mut unified_orbit_vertices = Vec::new();
+        if !transit && cam.dist >= 90.0
+            && let Some(system) = unified_system
+        {
+            let scale = system.unified_scale();
+            let anchor = system.planet_pos(system.viewed_planet_idx, time);
+            unified_bodies.push(pipelines::GalaxyBody {
+                center_radius: [
+                    -anchor.x * scale,
+                    -anchor.y * scale,
+                    -anchor.z * scale,
+                    system.star_radius * scale,
+                ],
+                params: [-1.0, 0.0, 0.0, 0.0],
+                tint: [1.0, 0.62, 0.20, 1.0],
+            });
+            for (idx, planet) in system.planets.iter().enumerate() {
+                if idx == system.viewed_planet_idx {
+                    continue;
+                }
+                let position = system.unified_planet_pos(idx, time);
+                let theme = crate::voxel::PlanetTheme::ALL
+                    .iter()
+                    .position(|candidate| *candidate == planet.theme)
+                    .unwrap_or(0) as f32;
+                let tint = match planet.theme {
+                    crate::voxel::PlanetTheme::Terran => [0.20, 0.52, 1.0, 1.0],
+                    crate::voxel::PlanetTheme::Archipelago => [0.12, 0.85, 0.78, 1.0],
+                    crate::voxel::PlanetTheme::FrozenAlpine => [0.42, 0.72, 1.0, 1.0],
+                    crate::voxel::PlanetTheme::VolcanicIron => [1.0, 0.24, 0.07, 1.0],
+                    crate::voxel::PlanetTheme::AetherDesert => [0.95, 0.58, 0.20, 1.0],
+                };
+                unified_bodies.push(pipelines::GalaxyBody {
+                    center_radius: [
+                        position.x,
+                        position.y,
+                        position.z,
+                        planet.planet_radius * scale,
+                    ],
+                    params: [
+                        theme,
+                        (planet.seed % 10_000) as f32 * 0.01,
+                        if planet.colonized
+                            || (system.rivals_enabled
+                                && matches!(
+                                    planet.owner,
+                                    galaxy::Faction::Solaris | galaxy::Faction::Vesper
+                                ))
+                        {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        0.0,
+                    ],
+                    tint,
+                });
+            }
+            self.queue.write_buffer(
+                &self.pipes.galaxy_global_buf,
+                0,
+                cast_slice(&[pipelines::GalaxyGlobal {
+                    view_proj: cam.view_proj(aspect),
+                    cam_pos: [eye.x, eye.y, eye.z, 1.0],
+                    sun_pos_time: [-anchor.x * scale, -anchor.y * scale, -anchor.z * scale, time],
+                }]),
+            );
+            self.queue
+                .write_buffer(&self.pipes.galaxy_bodies_buf, 0, cast_slice(&unified_bodies));
+
+            if cam.dist >= 160.0 {
+                unified_orbit_vertices = system.build_orbit_lines(time, None);
+                unified_orbit_vertices.extend(
+                    system.build_trade_and_preview_lines(time, None, colony.dyson_nodes),
+                );
+                let orbit_alpha = camera::smoothstepf(160.0, 300.0, cam.dist);
+                for vertex in &mut unified_orbit_vertices {
+                    let pos = Vec3::from_array(vertex.pos);
+                    vertex.pos = ((pos - anchor) * scale).to_array();
+                    vertex.color[3] *= orbit_alpha;
+                }
+                self.queue.write_buffer(
+                    &self.pipes.orbit_global_buf,
+                    0,
+                    cast_slice(&[pipelines::OrbitGlobal {
+                        view_proj: cam.view_proj(aspect),
+                    }]),
+                );
+                let orbit_bytes = unified_orbit_vertices.len()
+                    * std::mem::size_of::<galaxy::OrbitVertex>();
+                if orbit_bytes > self.orbit_vbuf.size() as usize {
+                    self.orbit_vbuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("unified-orbit-lines"),
+                        size: (orbit_bytes * 2) as u64,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                }
+                self.queue
+                    .write_buffer(&self.orbit_vbuf, 0, cast_slice(&unified_orbit_vertices));
+            }
+        }
 
         // ---- Scene uniforms (+ water variant with params.w = 1) ----
         let (lights, light_colors) = build_lights(colony);
@@ -906,6 +1011,23 @@ impl Renderer {
                 }
                 VoyageAct::Ascent => {}
             }
+        }
+        if !transit && cam.dist >= 90.0
+            && let Some(system) = unified_system
+        {
+            let scale = system.unified_scale();
+            let anchor = system.planet_pos(system.viewed_planet_idx, time);
+            let unified = Mat4::from_scale(Vec3::splat(scale)) * Mat4::from_translation(-anchor);
+            let (empire_cubes, empire_models) =
+                entities::build_galaxy_empire_instances(system, time, colony.dyson_nodes);
+            insts.extend(empire_cubes.into_iter().map(|mut instance| {
+                instance.model = unified * instance.model;
+                instance
+            }));
+            model_list.extend(empire_models.into_iter().map(|(id, mut instance)| {
+                instance.model = unified * instance.model;
+                (id, instance)
+            }));
         }
         // Group model instances by ModelId so each asset draws in 1 instanced call.
         self.model_batches.clear();
@@ -1109,6 +1231,20 @@ impl Renderer {
                 theme_id,
             );
 
+            if !unified_orbit_vertices.is_empty() {
+                rp.set_pipeline(&self.pipes.orbit_line);
+                rp.set_bind_group(0, &self.pipes.orbit_bg, &[]);
+                rp.set_vertex_buffer(0, self.orbit_vbuf.slice(..));
+                rp.draw(0..unified_orbit_vertices.len() as u32, 0..1);
+            }
+            if !unified_bodies.is_empty() {
+                rp.set_pipeline(&self.pipes.galaxy_planet);
+                rp.set_bind_group(0, &self.pipes.galaxy_bg, &[]);
+                rp.set_vertex_buffer(0, self.globe_vbuf.slice(..));
+                rp.set_index_buffer(self.globe_ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                rp.draw_indexed(0..self.globe_icount, 0, 0..unified_bodies.len() as u32);
+            }
+
             // M11: NO smooth focused globe — the watertight voxel cube-sphere
             // IS the planet at every altitude (halo + cloud shells below keep
             // the atmosphere readable from orbit).
@@ -1141,9 +1277,10 @@ impl Renderer {
                     .iter()
                     .any(|d| *d < crate::sim::DISCOVERED_KNOWN_THRESHOLD)
             {
+                let fog_r = PLANET_R + (crate::voxel::SEA_LEVEL as f32 + 1.0) * crate::voxel::LAYER_H;
                 let fu = HaloUniforms {
                     view_proj: cam.view_proj(aspect),
-                    center: [0.0, 0.0, 0.0, PLANET_R + 6.0 * 16.0 + 2.0],
+                    center: [0.0, 0.0, 0.0, fog_r],
                     sun_dir: [sun.x, sun.y, sun.z, 1.0],
                     params: [1.0, night, time, theme_id],
                     cam_pos: [eye.x, eye.y, eye.z, 1.0],
