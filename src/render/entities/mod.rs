@@ -4199,7 +4199,7 @@ pub fn spark_rand(seed: u64, salt: u64) -> f32 {
     x ^= x >> 30;
     x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x ^= x >> 27;
-    (x.wrapping_mul(0x94D0_49BB_1331_11EB) ^ x >> 31) as f32 / (u32::MAX as f32)
+    ((x.wrapping_mul(0x94D0_49BB_1331_11EB) ^ (x >> 31)) as u32) as f32 / (u32::MAX as f32)
 }
 
 /// M11 brush ghost: the glowing oriented footprint under the mouse.

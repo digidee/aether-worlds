@@ -1394,6 +1394,10 @@ pub(crate) fn apply_blueprint_completion(colony: &mut crate::sim::Colony, bp_idx
         // `Colony::queue_rocket_stage`.
         BlueprintKind::RocketStage { stage } => {
             colony.starship_stage = colony.starship_stage.max(stage);
+            if colony.starship_stage == 4 {
+                let tile = colony.launchpad_tile().unwrap_or(colony.core_tile);
+                colony.spawn_celebration(tile, [1.0, 0.85, 0.25]);
+            }
             colony.sculpt_epoch += 1;
         }
     }
