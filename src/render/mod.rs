@@ -161,6 +161,8 @@ pub struct Renderer {
     /// M22 Pass B: live highway hover preview `(tile, kind)` pairs (fed by
     /// the app; rendered as glowing preview frames alongside the anchor).
     pub highway_preview: Vec<(TileCoord, BlueprintKind)>,
+    /// M32: 3D logistics flow and charger coverage overlay.
+    pub logistics_overlay: bool,
 }
 
 impl Renderer {
@@ -319,6 +321,7 @@ impl Renderer {
             selection: None,
             highway_anchor: None,
             highway_preview: Vec::new(),
+            logistics_overlay: false,
         };
         // Dark theme: bright text on dark panels stays readable over any scene.
         r.egui_ctx.set_visuals(egui::Visuals::dark());
@@ -972,6 +975,9 @@ impl Renderer {
                 self.beacons.as_slice(),
                 colony.tick_count,
             ));
+            if self.logistics_overlay {
+                insts.extend(entities::build_logistics_overlay(colony, Vec3::ZERO));
+            }
             // M22 Pass B: camera-centered 3D era weather (skipped when zoomed
             // way out to deep space) + live highway hover preview frames.
             insts.extend(entities::build_era_weather(

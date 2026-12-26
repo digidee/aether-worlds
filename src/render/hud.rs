@@ -644,6 +644,8 @@ pub struct HudState {
     pub load_request: bool,
     // ---- M29 dynasty god powers, save slots and seed launcher ----
     pub active_god_power: Option<crate::sim::GodPower>,
+    pub active_stamp: Option<crate::sim::actions::DistrictStamp>,
+    pub logistics_overlay: bool,
     pub save_slots_open: bool,
     pub save_slot_request: Option<u8>,
     pub load_slot_request: Option<u8>,
@@ -1703,6 +1705,12 @@ pub fn draw(
         {
             st.tunnel_cutaway = !st.tunnel_cutaway;
         }
+        if toggle_btn(ui, st.logistics_overlay, "[Flow]")
+            .on_hover_text("Toggle 3D Logistics Flow & Charger Coverage Overlay (L)")
+            .clicked()
+        {
+            st.logistics_overlay = !st.logistics_overlay;
+        }
         sep(ui);
         if toggle_btn(ui, st.muted, if st.muted { "Mute" } else { "Vol" }).clicked() {
             st.muted = !st.muted;
@@ -2034,8 +2042,23 @@ pub fn draw(
                     } else {
                         Some(power)
                     };
+                    st.active_stamp = None;
                 }
                 resp.on_hover_text(power.description());
+            }
+            sep(ui);
+            ui.label("Stamps:");
+            for stamp in crate::sim::actions::DistrictStamp::ALL {
+                let resp = toggle_btn(ui, st.active_stamp == Some(stamp), &format!("[{}]", stamp.name()));
+                if resp.clicked() {
+                    st.active_stamp = if st.active_stamp == Some(stamp) {
+                        None
+                    } else {
+                        Some(stamp)
+                    };
+                    st.active_god_power = None;
+                }
+                resp.on_hover_text(stamp.description());
             }
             if let Some(reason) = &st.build_reason {
                 ui.label(RichText::new(reason).color(Color32::from_rgb(255, 120, 100)));
@@ -2663,7 +2686,7 @@ pub fn draw(
 
     // ---- M16 P2: full Colony Overview dialog (Tab hotkey / [Overview]) ----
     if st.overview_open {
-        colony_overview_window(ctx, colony, st);
+        colony_overview_window(ctx, colony, st, galaxy.map(|(sys, _)| sys));
     }
 
     // ---- M21 Pass B: PLANET MASTERY — STARSHIP LAUNCHED! modal ----
@@ -4408,7 +4431,12 @@ fn overview_metabolism_tab(ui: &mut egui::Ui, colony: &Colony, _st: &mut HudStat
 /// Buildings (complete building map + [Build]/[Locate] actions),
 /// Resources (4-tier supply chain + terrain speeds), Tech & Quests,
 /// Bots & Evolution and Cities & World. ASCII-only glyphs throughout.
-fn colony_overview_window(ctx: &egui::Context, colony: &Colony, st: &mut HudState) {
+fn colony_overview_window(
+    ctx: &egui::Context,
+    colony: &Colony,
+    st: &mut HudState,
+    galaxy_sys: Option<&crate::render::galaxy::GalaxySystem>,
+) {
     let modal_frame = egui::Frame::default()
         .fill(Color32::from_rgba_unmultiplied(10, 14, 22, 255))
         .stroke(Stroke::new(1.5, Color32::from_rgba_unmultiplied(110, 165, 215, 190)))
@@ -4497,7 +4525,7 @@ fn colony_overview_window(ctx: &egui::Context, colony: &Colony, st: &mut HudStat
                     OverviewTab::CitiesWorld => overview_cities_world_tab(ui, colony, st),
                     OverviewTab::Insights => overview_insights_tab(ui, colony, st),
                     OverviewTab::Metabolism => overview_metabolism_tab(ui, colony, st),
-                    OverviewTab::Dynasty => overview_dynasty_tab(ui, colony),
+                    OverviewTab::Dynasty => overview_dynasty_tab(ui, colony, st, galaxy_sys),
                 });
         });
     all_edge_resize_handles(
@@ -4762,8 +4790,53 @@ const OV_CYAN: Color32 = Color32::from_rgb(90, 220, 255);
 const OV_GRAY: Color32 = Color32::from_rgb(150, 165, 185);
 const OV_TEXT: Color32 = Color32::from_rgb(210, 220, 235);
 
-/// `Dynasty` tab: relic unlocks and the departed-planet expedition log.
-fn overview_dynasty_tab(ui: &mut egui::Ui, colony: &Colony) {
+/// `Dynasty` tab: live star-system empire, relic unlocks and departed-planet log.
+fn overview_dynasty_tab(
+    ui: &mut egui::Ui,
+    colony: &Colony,
+    st: &mut HudState,
+    galaxy_sys: Option<&crate::render::galaxy::GalaxySystem>,
+) {
+    if let Some(sys) = galaxy_sys {
+        ui.group(|ui| {
+            let owned = sys.planets.iter().filter(|p| p.colonized).count();
+            ui.label(
+                RichText::new(format!(
+                    "Live Star-System Empire -- {} Worlds | Dyson Ring {}/{}",
+                    owned,
+                    colony.dyson_nodes,
+                    Colony::DYSON_MAX_NODES
+                ))
+                .strong()
+                .color(OV_CYAN),
+            );
+            ui.add_space(4.0);
+            for (idx, planet) in sys.planets.iter().enumerate() {
+                if !planet.colonized {
+                    continue;
+                }
+                let export = Colony::biome_export_resource(planet.theme).name();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} ({}) -- Export: {}",
+                            planet.name,
+                            planet.theme.name(),
+                            export
+                        ))
+                        .color(theme_color(planet.theme)),
+                    );
+                    if planet.is_current {
+                        ui.label(RichText::new("[CURRENT]").strong().color(OV_GREEN));
+                    } else if ui.small_button("[Travel]").clicked() {
+                        st.travel_to_galaxy_planet_request = Some(idx);
+                        st.overview_open = false;
+                    }
+                });
+            }
+        });
+        ui.add_space(6.0);
+    }
     ui.group(|ui| {
         ui.label(RichText::new("Dynasty Relics").strong().color(OV_AMBER));
         ui.add_space(4.0);
@@ -6453,6 +6526,8 @@ impl Default for HudState {
             save_request: false,
             load_request: false,
             active_god_power: None,
+            active_stamp: None,
+            logistics_overlay: false,
             save_slots_open: false,
             save_slot_request: None,
             load_slot_request: None,

@@ -3377,6 +3377,89 @@ pub fn build_entry_instances(
     (out, models)
 }
 
+/// M32: optional logistics knowledge overlay. Three hover segments trace each
+/// known bot's active arc; coverage rings mark every discovered energy hub.
+pub fn build_logistics_overlay(colony: &Colony, offset: Vec3) -> Vec<EInst> {
+    let mut out = Vec::new();
+    for b in &colony.bots {
+        if !colony.is_tile_discovered(b.tile) {
+            continue;
+        }
+        let Some(target) = b.target else {
+            continue;
+        };
+        if !colony.is_tile_discovered(target) {
+            continue;
+        }
+        let color = if b.energy >= 35.0 && !b.is_depleted() {
+            [0.18, 0.92, 0.85]
+        } else {
+            [1.0, 0.35, 0.15]
+        };
+        let n0 = b.tile.normal();
+        let n1 = target.normal();
+        let r0 = crate::voxel::surface_pos_for(b.tile, colony.world.height(b.tile)).length();
+        let r1 = crate::voxel::surface_pos_for(target, colony.world.height(target)).length();
+        for step in 1..=3 {
+            let t = step as f32 / 4.0;
+            let up = (n0 + (n1 - n0) * t).normalize_or(n0);
+            let tangent = (n1 - n0 - up * (n1 - n0).dot(up)).normalize_or(Vec3::Z);
+            let right = up.cross(tangent).normalize_or(Vec3::X);
+            let forward = up.cross(right).normalize_or(tangent);
+            let frame = Mat4::from_translation(up * (r0 + (r1 - r0) * t + 0.55) + offset)
+                * Mat4::from_mat3(Mat3::from_cols(right, up, forward));
+            push_box_local(
+                &mut out,
+                frame,
+                [0.0; 3],
+                [0.18, 0.055, 0.72],
+                color,
+                color,
+                1.4,
+            );
+        }
+    }
+    for building in &colony.buildings {
+        if !colony.is_tile_discovered(building.tile)
+            || !matches!(
+                building.kind,
+                Building::ChargingStation | Building::ColonyCore | Building::CityHub
+            )
+        {
+            continue;
+        }
+        let normal = building.tile.normal();
+        let neighbor = crate::voxel::step_tile(building.tile, 1, 0).normal();
+        let tangent = (neighbor - normal * neighbor.dot(normal)).normalize_or(Vec3::X);
+        let bitangent = normal.cross(tangent).normalize_or(Vec3::Y);
+        let radius = crate::voxel::surface_pos_for(building.tile, colony.world.height(building.tile))
+            .length();
+        let tile_width = (neighbor - normal).length() * radius;
+        let angle = 5.8 * tile_width / radius;
+        let segment_len = 2.0 * radius * angle * (std::f32::consts::PI / 16.0).sin() * 0.92;
+        for segment in 0..16 {
+            let a = segment as f32 * std::f32::consts::TAU / 16.0;
+            let radial = tangent * a.cos() + bitangent * a.sin();
+            let up = (normal * a.cos() + radial * a.sin()).normalize_or(normal);
+            let around = -tangent * a.sin() + bitangent * a.cos();
+            let right = up.cross(around).normalize_or(Vec3::X);
+            let forward = up.cross(right).normalize_or(around);
+            let frame = Mat4::from_translation(up * (radius + 0.08) + offset)
+                * Mat4::from_mat3(Mat3::from_cols(right, up, forward));
+            push_box_local(
+                &mut out,
+                frame,
+                [0.0; 3],
+                [0.10, 0.045, segment_len],
+                [0.18, 0.92, 0.85],
+                [0.18, 0.92, 0.85],
+                1.35,
+            );
+        }
+    }
+    out
+}
+
 /// M20: pulsing cyan-gold ANCHOR ring on the pinned highway start tile
 /// (Tool::Highway first click) — ground ring + 4 golden corner pins so the
 /// player clearly sees where their point-to-point highway begins.
@@ -5260,6 +5343,60 @@ mod tests {
                     && instance.emissive.iter().all(|v| v.is_finite())
             }), "{power:?} emitted non-finite instances");
         }
+    }
+
+    #[test]
+    fn logistics_overlay_emits_finite_rings_and_flow_segments() {
+        let mut c = Colony::new(41);
+        c.discovered.fill(255);
+        c.buildings.clear();
+        for (kind, du, dv) in [
+            (Building::ColonyCore, 0, 0),
+            (Building::ChargingStation, 2, 0),
+            (Building::CityHub, 0, 2),
+            (Building::Sawmill, 4, 0),
+        ] {
+            c.buildings.push(Placed {
+                kind,
+                tile: step_tile(c.core_tile, du, dv),
+            });
+        }
+        let mut bot = c.bots[0].clone();
+        bot.tile = step_tile(c.core_tile, -2, 0);
+        bot.target = Some(step_tile(c.core_tile, 3, 3));
+        bot.energy = 50.0;
+        c.bots = vec![bot];
+        let insts = build_logistics_overlay(&c, Vec3::ZERO);
+        assert_eq!(insts.len(), 51, "3 flow segments + 3 x 16 ring segments");
+        assert_eq!(
+            insts
+                .iter()
+                .filter(|i| i.color[..3] == [1.0, 0.35, 0.15])
+                .count(),
+            0
+        );
+        c.bots[0].energy = 12.0;
+        let low_energy = build_logistics_overlay(&c, Vec3::ZERO);
+        assert_eq!(
+            low_energy
+                .iter()
+                .filter(|i| i.color[..3] == [1.0, 0.35, 0.15])
+                .count(),
+            3
+        );
+        assert!(insts.iter().all(|instance| {
+            (0..4).all(|column| {
+                instance
+                    .model
+                    .col(column)
+                    .as_ref()
+                    .iter()
+                    .all(|v| v.is_finite())
+            }) && instance.color.iter().all(|v| v.is_finite())
+                && instance.emissive.iter().all(|v| v.is_finite())
+        }));
+        c.discovered.fill(0);
+        assert!(build_logistics_overlay(&c, Vec3::ZERO).is_empty());
     }
 
     #[test]

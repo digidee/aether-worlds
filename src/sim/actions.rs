@@ -88,6 +88,67 @@ impl GameAction {
     ];
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DistrictStamp {
+    MiningOutpost,
+    RefineryHub,
+}
+
+impl DistrictStamp {
+    pub const ALL: [Self; 2] = [Self::MiningOutpost, Self::RefineryHub];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::MiningOutpost => "Outpost",
+            Self::RefineryHub => "Refinery Hub",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::MiningOutpost => "Stamp StoneStorage + ChargingStation at the clicked district.",
+            Self::RefineryHub => "Stamp Smelter + Workshop + ChargingStation at the clicked district.",
+        }
+    }
+}
+
+/// Queue a complete district at exact tile offsets, paying each real build cost.
+pub fn place_district_stamp(
+    colony: &mut Colony,
+    stamp: DistrictStamp,
+    center: TileCoord,
+) -> ActionResult {
+    let layout: &[(i32, i32, Building)] = match stamp {
+        DistrictStamp::MiningOutpost => &[
+            (0, 0, Building::StoneStorage),
+            (2, 0, Building::ChargingStation),
+        ],
+        DistrictStamp::RefineryHub => &[
+            (0, 0, Building::Smelter),
+            (2, 0, Building::Workshop),
+            (0, 2, Building::ChargingStation),
+        ],
+    };
+    let mut placed = 0;
+    for &(du, dv, kind) in layout {
+        let tile = crate::voxel::step_tile(center, du, 0);
+        let tile = crate::voxel::step_tile(tile, 0, dv);
+        if colony.is_tile_discovered(tile) && colony.queue_building_site(kind, tile).is_some() {
+            placed += 1;
+        }
+    }
+    let label = format!(
+        "Stamped {} ({placed}/{} structures)",
+        stamp.name(),
+        layout.len()
+    );
+    if placed == 0 {
+        fail(format!("{label}: no valid, affordable tiles"))
+    } else {
+        ok(label, Some(center), FeedKind::Build)
+    }
+}
+
 /// Color-coded feed category (HUD AI strategy timeline):
 /// `[BUILD]` gold · `[BOT]` cyan · `[ROAD]` slate-blue · `[TECH]` violet.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2608,6 +2669,52 @@ mod tests {
 
     fn boot() -> Colony {
         Colony::new(11)
+    }
+
+    #[test]
+    fn district_stamp_places_real_buildings_and_handles_invalid_tiles() {
+        let mut c = boot();
+        c.discovered.fill(255);
+        c.blueprints.clear();
+        c.buildings.clear();
+        for resource in Resource::ALL {
+            c.stockpile.add(resource, 999);
+        }
+        let center = crate::voxel::step_tile(c.core_tile, 6, 4);
+        for du in -1..=3 {
+            for dv in -1..=3 {
+                c.world
+                    .set_height(crate::voxel::step_tile(center, du, dv), 9);
+            }
+        }
+        let result = place_district_stamp(&mut c, DistrictStamp::MiningOutpost, center);
+        assert!(result.executed, "{}", result.label);
+        assert_eq!(result.tile, Some(center));
+        assert_eq!(result.feed, Some(FeedKind::Build));
+        assert!(result.label.contains("(2/2 structures)"));
+        for (kind, du, dv) in [
+            (Building::StoneStorage, 0, 0),
+            (Building::ChargingStation, 2, 0),
+        ] {
+            let tile = crate::voxel::step_tile(center, du, dv);
+            assert!(c.blueprints.iter().any(|bp| {
+                bp.tile == tile && matches!(bp.kind, BlueprintKind::Build { kind: k } if k == kind)
+            }));
+        }
+        let invalid = place_district_stamp(&mut c, DistrictStamp::MiningOutpost, center);
+        assert!(!invalid.executed);
+        assert!(invalid.label.contains("(0/2 structures)"));
+
+        let water = crate::voxel::step_tile(c.core_tile, 10, 4);
+        for du in 0..=2 {
+            for dv in 0..=2 {
+                c.world
+                    .set_height(crate::voxel::step_tile(water, du, dv), 0);
+            }
+        }
+        let dry = place_district_stamp(&mut c, DistrictStamp::RefineryHub, water);
+        assert!(!dry.executed, "{}", dry.label);
+        assert!(dry.label.contains("(0/3 structures)"));
     }
 
     #[test]

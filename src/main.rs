@@ -1500,6 +1500,7 @@ impl App {
         // M22 Pass B: live highway hover preview instances (alongside the
         // pinned start anchor).
         renderer.highway_preview = self.highway_preview.clone();
+        renderer.logistics_overlay = self.hud.logistics_overlay;
         // #1: mirror the highway hover preview into the HUD so it can show
         // the predicted ROAD-BURN reduction while the Highway tool is active.
         self.hud.highway_preview = self.highway_preview.clone();
@@ -1658,7 +1659,9 @@ impl ApplicationHandler for App {
                     // M16 P2 Esc chain: exit Galaxy Mode, close cinema/map/overlay dialogs first,
                     // then cancel a highway start, clear selection + reset the
                     // tool; quits only when fully idle.
-                    if self.hud.active_god_power.is_some() {
+                    if self.hud.active_stamp.is_some() {
+                        self.hud.active_stamp = None;
+                    } else if self.hud.active_god_power.is_some() {
                         self.hud.active_god_power = None;
                     } else if self.hud.save_slots_open {
                         self.hud.save_slots_open = false;
@@ -1739,6 +1742,9 @@ impl ApplicationHandler for App {
                             }
                         }
                         PhysicalKey::Code(KeyCode::KeyM) => self.hud.muted = !self.hud.muted,
+                        PhysicalKey::Code(KeyCode::KeyL) => {
+                            self.hud.logistics_overlay = !self.hud.logistics_overlay;
+                        }
                         PhysicalKey::Code(KeyCode::KeyG) if self.voyage.is_none() => {
                             self.toggle_galaxy_mode();
                         }
@@ -1848,6 +1854,7 @@ impl ApplicationHandler for App {
                             && !self.galaxy_mode
                             && !zoom_out
                             && self.hud.active_god_power.is_none()
+                            && self.hud.active_stamp.is_none()
                             && self.hud.tool != Tool::Inspect
                         {
                             self.sculpt_press();
@@ -1879,6 +1886,21 @@ impl ApplicationHandler for App {
                                             );
                                         }
                                         Err(reason) => self.hud.build_reason = Some(reason),
+                                    }
+                                }
+                            } else if let Some(stamp) = self.hud.active_stamp {
+                                if let Some(hit) = self.pick() {
+                                    let res = sim::actions::place_district_stamp(
+                                        &mut self.colony,
+                                        stamp,
+                                        hit.tile,
+                                    );
+                                    if res.executed {
+                                        self.audio.trigger(audio::Sfx::BuildThud);
+                                        self.hud.active_stamp = None;
+                                        self.note_action(&res, "[Stamp]");
+                                    } else {
+                                        self.hud.build_reason = Some(res.label);
                                     }
                                 }
                             } else if zoom_out || self.hud.tool == Tool::Inspect {
