@@ -143,6 +143,9 @@ struct App {
     prev_mastery: bool,
     prev_explored_faces: u8,
     prev_landmarks_mask: u32,
+    prev_meteor_impacts: u32,
+    prev_dyson_nodes: u32,
+    prev_dilemma_active: bool,
     // ---- Milestone 22 Pass B: live highway hover preview ----
     /// Hovered tile while the Highway tool is active (preview endpoint).
     hovered_tile: Option<TileCoord>,
@@ -200,6 +203,9 @@ impl App {
             prev_mastery: false,
             prev_explored_faces,
             prev_landmarks_mask,
+            prev_meteor_impacts: 0,
+            prev_dyson_nodes: 0,
+            prev_dilemma_active: false,
             hovered_tile: None,
             highway_preview_key: None,
             highway_preview: Vec::new(),
@@ -234,6 +240,9 @@ impl App {
     fn sync_discovery_audio_tracking(&mut self) {
         self.prev_explored_faces = self.colony.explored_faces_rewarded;
         self.prev_landmarks_mask = self.colony.discovered_landmarks_mask;
+        self.prev_meteor_impacts = self.colony.meteor_impacts_total;
+        self.prev_dyson_nodes = self.colony.dyson_nodes;
+        self.prev_dilemma_active = self.colony.active_dilemma.is_some();
     }
 
     /// Atomically adopt a loaded or seed-generated colony and refresh every
@@ -1032,6 +1041,7 @@ impl App {
             } else {
                 self.colony.resolve_dilemma(choice)
             };
+            self.cam.add_shake(0.35);
             self.audio.trigger(audio::Sfx::GodPowerCast);
             self.hud.active_toast = Some((result.unwrap_or_else(|error| error), 4.5));
         }
@@ -1330,6 +1340,7 @@ impl App {
                 && !self.colony.starship_launched
                 && self.colony.launch_starship().is_ok()
             {
+                self.cam.add_shake(1.1);
                 self.audio.trigger(audio::Sfx::RocketLaunch);
             }
             if self.colony.starship_launched {
@@ -1558,6 +1569,7 @@ impl App {
                 && !self.colony.starship_launched
                 && self.colony.launch_starship().is_ok()
             {
+                self.cam.add_shake(1.1);
                 self.audio.trigger(audio::Sfx::RocketLaunch);
             }
             let pad = self
@@ -1891,6 +1903,23 @@ impl App {
         }
         self.prev_explored_faces = self.colony.explored_faces_rewarded;
         self.prev_landmarks_mask = self.colony.discovered_landmarks_mask;
+        if self.colony.meteor_impacts_total > self.prev_meteor_impacts {
+            self.cam.add_shake(0.65);
+            self.audio.trigger(audio::Sfx::DropPodLand);
+        }
+        if self.colony.dyson_nodes > self.prev_dyson_nodes {
+            self.audio.trigger(audio::Sfx::DysonChime);
+        }
+        let dilemma_active = self.colony.active_dilemma.is_some();
+        if dilemma_active && !self.prev_dilemma_active {
+            self.audio.trigger(audio::Sfx::VaultAwaken);
+        }
+        self.prev_meteor_impacts = self.colony.meteor_impacts_total;
+        self.prev_dyson_nodes = self.colony.dyson_nodes;
+        self.prev_dilemma_active = dilemma_active;
+        self.audio.set_altitude_frac(
+            ((self.cam.dist - 24.0) / (260.0 - 24.0)).clamp(0.0, 1.0),
+        );
         if self.colony.buildings.len() > self.prev_buildings {
             self.audio.trigger(audio::Sfx::BuildThud);
             self.prev_buildings = self.colony.buildings.len();
@@ -2249,6 +2278,71 @@ impl ApplicationHandler for App {
                             self.hud.minimap_open = true;
                             self.hud.cinema_mode = false;
                         }
+                        PhysicalKey::Code(KeyCode::F12) => {
+                            let path = format!(
+                                "screenshots/photo_{}.png",
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_secs()
+                            );
+                            let transit_cam = self
+                                .voyage
+                                .as_ref()
+                                .filter(|v| {
+                                    v.act() == render::voyage::VoyageAct::Transit
+                                })
+                                .map(|v| {
+                                    let (ship_pos, _) = v.transit_pos(v.act_progress());
+                                    let midpoint =
+                                        (v.depart_pos + v.dest_pos) * 0.5;
+                                    render::galaxy::GalaxyCamera {
+                                        focus: ship_pos.lerp(midpoint, 0.35),
+                                        yaw: 0.65 + v.elapsed * 0.08,
+                                        pitch: 0.42,
+                                        dist: 210.0,
+                                        ..Default::default()
+                                    }
+                                });
+                            let galaxy_view = transit_cam
+                                .as_ref()
+                                .map(|cam| (&self.galaxy, cam));
+                            let unified_view = if galaxy_view.is_none() {
+                                Some(&self.galaxy)
+                            } else {
+                                None
+                            };
+                            let result = if let Some(renderer) = self.renderer.as_mut() {
+                                std::fs::create_dir_all("screenshots")
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|_| {
+                                        renderer.capture_clean_png(
+                                            &mut self.colony,
+                                            &self.cam,
+                                            self.hud.effective_sun_mode(),
+                                            self.hud.fog_of_war,
+                                            self.size,
+                                            self.voyage.as_ref(),
+                                            galaxy_view,
+                                            unified_view,
+                                            &path,
+                                        )
+                                    })
+                            } else {
+                                Err("Renderer unavailable".to_string())
+                            };
+                            match result {
+                                Ok(()) => {
+                                    self.hud.active_toast =
+                                        Some((format!("PHOTO SAVED: {path}"), 4.0));
+                                    self.audio.play_discovery_chime();
+                                }
+                                Err(e) => {
+                                    self.hud.active_toast =
+                                        Some((format!("PHOTO FAILED: {e}"), 4.0));
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -2365,6 +2459,7 @@ impl ApplicationHandler for App {
                                 if let Some(hit) = self.pick() {
                                     match self.colony.cast_god_power(power, hit.tile) {
                                         Ok(summary) => {
+                                            self.cam.add_shake(0.35);
                                             self.audio.trigger(audio::Sfx::GodPowerCast);
                                             self.hud.active_god_power = None;
                                             self.note_action(
@@ -2424,14 +2519,43 @@ impl ApplicationHandler for App {
                 });
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let dy = match delta {
-                    MouseScrollDelta::PixelDelta(p) => p.y as f32,
-                    MouseScrollDelta::LineDelta(_, y) => y * 40.0,
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::PixelDelta(p) => (p.x as f32, p.y as f32),
+                    MouseScrollDelta::LineDelta(x, y) => (x * 40.0, y * 40.0),
                 };
-                if self.voyage.is_none() {
-                    let prev_dist = self.cam.dist;
-                    self.cam.zoom(-dy);
-                    let zooming_in = self.cam.dist < prev_dist;
+                let over_hud = self
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|r| r.egui_ctx.egui_wants_pointer_input());
+                if over_hud {
+                    let (unit, vec) = match delta {
+                        MouseScrollDelta::PixelDelta(p) => {
+                            let ppp = self
+                                .window
+                                .as_ref()
+                                .map(|w| w.scale_factor() as f32)
+                                .unwrap_or(1.0)
+                                .max(1.0);
+                            (
+                                egui::MouseWheelUnit::Point,
+                                egui::vec2(p.x as f32 / ppp, p.y as f32 / ppp),
+                            )
+                        }
+                        MouseScrollDelta::LineDelta(x, y) => {
+                            (egui::MouseWheelUnit::Line, egui::vec2(x, y))
+                        }
+                    };
+                    self.egui_events.push(egui::Event::MouseWheel {
+                        unit,
+                        delta: vec,
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::default(),
+                        source: egui::MouseWheelSource::Wheel,
+                    });
+                    let _ = dx;
+                } else if self.voyage.is_none() {
+                    self.cam.zoom_impulse(-dy);
+                    let zooming_in = dy < 0.0;
                     if zooming_in
                         && self.cam.dist >= 260.0
                         && self.galaxy_cam.selected_planet.is_none()

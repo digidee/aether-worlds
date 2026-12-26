@@ -86,6 +86,9 @@ pub struct OrbitCamera {
     pub yaw: f32,
     pub pitch: f32,
     pub dist: f32,
+    pub zoom_vel: f32,
+    pub shake_amp: f32,
+    pub shake_time: f32,
     /// Animated zoom target (HUD presets). None = free wheel.
     pub zoom_target: Option<f32>,
     /// Animated focus target: smooth slerp of `focus_dir` toward this unit
@@ -109,6 +112,9 @@ impl Default for OrbitCamera {
             yaw: std::f32::consts::FRAC_PI_4,
             pitch: 50f32.to_radians(),
             dist: PRESET_SURFACE,
+            zoom_vel: 0.0,
+            shake_amp: 0.0,
+            shake_time: 0.0,
             zoom_target: None,
             focus_target: None,
             system_offset: Vec3::ZERO,
@@ -135,6 +141,7 @@ impl OrbitCamera {
     pub fn eye(&self) -> Vec3 {
         let horiz = (self.north * self.yaw.cos() + self.east * self.yaw.sin()) * self.pitch.cos();
         self.look_target() + (horiz + self.focus_dir * self.pitch.sin()) * self.dist
+            + self.shake_offset()
     }
 
     pub fn view(&self) -> Mat4 {
@@ -281,9 +288,30 @@ impl OrbitCamera {
 
     /// Continuous logarithmic wheel zoom (dist clamped 16..3200): one smooth
     /// chain from voxel micro-detail to the full 360° planet in orbit.
+    #[allow(dead_code)]
     pub fn zoom(&mut self, delta: f32) {
         self.zoom_target = None;
         self.dist = (self.dist * (-delta * 0.002).exp()).clamp(DIST_MIN, DIST_MAX);
+    }
+
+    pub fn zoom_impulse(&mut self, delta: f32) {
+        self.zoom_target = None;
+        self.zoom_vel = (self.zoom_vel + delta * 0.0022).clamp(-0.38, 0.38);
+    }
+
+    pub fn add_shake(&mut self, amplitude: f32) {
+        self.shake_amp = self.shake_amp.max(amplitude.clamp(0.0, 2.5));
+    }
+
+    pub fn shake_offset(&self) -> Vec3 {
+        if self.shake_amp <= 1e-3 {
+            return Vec3::ZERO;
+        }
+        (self.east * (self.shake_time * 37.0).sin()
+            + self.north * (self.shake_time * 43.0 + 1.3).cos()
+            + self.focus_dir * (self.shake_time * 29.0 + 0.7).sin() * 0.4)
+            * self.shake_amp
+            * (self.dist / 45.0).clamp(0.35, 3.0)
     }
 
     /// HUD preset: animate `dist` toward the preset altitude.
@@ -301,6 +329,21 @@ impl OrbitCamera {
 
     /// Per-frame animation: exponential lerp of zoom + focus-slerp targets.
     pub fn tick(&mut self, dt: f32) {
+        if self.zoom_vel.abs() > 1e-4 {
+            self.dist = (self.dist * (-self.zoom_vel * (dt * 12.0).min(1.0)).exp())
+                .clamp(DIST_MIN, DIST_MAX);
+            self.zoom_vel *= (-dt * 11.0).exp();
+            if self.zoom_vel.abs() < 1e-4 {
+                self.zoom_vel = 0.0;
+            }
+        }
+        if self.shake_amp > 1e-3 {
+            self.shake_time += dt;
+            self.shake_amp *= (-dt * 4.5).exp();
+            if self.shake_amp < 1e-3 {
+                self.shake_amp = 0.0;
+            }
+        }
         let k = 1.0 - (-dt * 3.2).exp();
         let k_sys = 1.0 - (-dt * 6.5).exp();
         if let Some(target) = self.system_offset_target {
@@ -510,4 +553,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn zoom_impulse_glides_and_decays_to_zero() {
+        let mut c = OrbitCamera {
+            zoom_target: Some(120.0),
+            ..Default::default()
+        };
+        c.zoom_impulse(1000.0);
+        let start = c.dist;
+        assert_eq!(c.zoom_target, None);
+        assert!(c.zoom_vel > 0.0);
+        c.tick(0.016);
+        assert!(c.dist < start && c.dist > DIST_MIN);
+        for _ in 0..200 {
+            c.tick(0.05);
+        }
+        assert_eq!(c.zoom_vel, 0.0);
+        assert!(c.dist < start && c.dist > DIST_MIN);
+    }
+
+    #[test]
+    fn shake_perturbs_eye_and_decays_to_zero() {
+        let mut c = OrbitCamera::default();
+        let clean_eye = c.eye();
+        assert_eq!(c.shake_offset(), Vec3::ZERO);
+        c.add_shake(1.1);
+        c.tick(0.016);
+        assert!((c.eye() - clean_eye).length() > 1e-4);
+        for _ in 0..200 {
+            c.tick(0.05);
+        }
+        assert_eq!(c.shake_offset(), Vec3::ZERO);
+        assert_eq!(c.eye(), clean_eye);
+    }
 }

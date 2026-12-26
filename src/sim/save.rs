@@ -433,6 +433,7 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         drop_pods: Vec::new(),
         meteors: Vec::new(),
         active_dilemma: None,
+        meteor_impacts_total: 0,
         // M37 discovery banners are transient and never serialized.
         discovery_toasts: Vec::new(),
     };

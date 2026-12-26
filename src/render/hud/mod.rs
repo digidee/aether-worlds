@@ -2478,7 +2478,7 @@ pub fn draw(
                 .inner_margin(6.0)
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new("LMB drag turn globe / click inspect - RMB orbit - WASD glide - Wheel zoom - Tab overview - Esc close - H home - F1 cinema - F2 map")
+                        RichText::new("LMB drag turn globe / click inspect - RMB orbit - WASD glide - Wheel zoom - Tab overview - Esc close - H home - F1 cinema - F2 map - F12 photo")
                             .color(Color32::from_rgb(150, 165, 185))
                             .size(11.0),
                     );

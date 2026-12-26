@@ -55,6 +55,8 @@ pub enum Sfx {
     GodPowerCast,
     DropPodLand,
     GeneSplice,
+    DysonChime,
+    VaultAwaken,
 }
 
 impl Sfx {
@@ -73,6 +75,8 @@ impl Sfx {
             Sfx::GodPowerCast => 10,
             Sfx::DropPodLand => 11,
             Sfx::GeneSplice => 12,
+            Sfx::DysonChime => 13,
+            Sfx::VaultAwaken => 14,
         }
     }
 
@@ -90,6 +94,8 @@ impl Sfx {
             10 => Sfx::GodPowerCast,
             11 => Sfx::DropPodLand,
             12 => Sfx::GeneSplice,
+            13 => Sfx::DysonChime,
+            14 => Sfx::VaultAwaken,
             _ => Sfx::MineClink,
         }
     }
@@ -108,6 +114,8 @@ impl Sfx {
             Sfx::GodPowerCast => 2.4,
             Sfx::DropPodLand => 1.5,
             Sfx::GeneSplice => 1.4,
+            Sfx::DysonChime => 1.8,
+            Sfx::VaultAwaken => 2.0,
         }
     }
 
@@ -250,9 +258,11 @@ struct DspState {
     ambient_t: f32,
     space_mode: bool,
     biome_id: u32,
+    altitude_frac: f32,
+    altitude_smooth: f32,
     reverb: Schroeder,
     // Independent event voices; a voice is never shared by two cues.
-    voices: [SfxVoice; 13],
+    voices: [SfxVoice; 15],
     work_proximity: f32,
     charger_hum: f32,
     charger_t: f32,
@@ -287,8 +297,10 @@ impl DspState {
             ambient_t: 0.0,
             space_mode: false,
             biome_id: 0,
+            altitude_frac: 0.0,
+            altitude_smooth: 0.0,
             reverb: Schroeder::new(sr),
-            voices: [SfxVoice::default(); 13],
+            voices: [SfxVoice::default(); 15],
             work_proximity: 1.0,
             charger_hum: 0.0,
             charger_t: 0.0,
@@ -463,6 +475,31 @@ impl DspState {
                 }
                 out
             }
+            Sfx::DysonChime => {
+                // Ascending C-major-9th chord with a warm harmonic shimmer.
+                let mut out = 0.0;
+                for (k, f) in [261.63f32, 329.63, 392.0, 587.33].iter().enumerate() {
+                    let start = k as f32 * 0.13;
+                    if t >= start {
+                        let tt = t - start;
+                        out += ((tt * f * TAU).sin() + 0.22 * (tt * f * 2.0 * TAU).sin())
+                            * (tt / 0.025).clamp(0.0, 1.0)
+                            * env_decay(tt, 0.55)
+                            * (1.0 - t / s.duration()).max(0.0)
+                            * 0.065;
+                    }
+                }
+                out
+            }
+            Sfx::VaultAwaken => {
+                let p = (t / s.duration()).clamp(0.0, 1.0);
+                let swell = (t / 0.45).clamp(0.0, 1.0) * (1.0 - p);
+                let fifth = (t * 73.42 * TAU).sin() * 0.14
+                    + (t * 110.0 * TAU).sin() * 0.10;
+                let crystal = (t * 880.0 * TAU).sin() * 0.035
+                    + (t * 1320.0 * TAU).sin() * 0.022;
+                (fifth + crystal) * swell
+            }
         }
     }
 
@@ -526,6 +563,14 @@ impl DspState {
             self.trigger(s);
         }
         let dt = 1.0 / self.sr;
+        self.altitude_smooth += (self.altitude_frac - self.altitude_smooth)
+            * (2.5 / self.sr).min(1.0);
+        let low_alt = (1.0 - self.altitude_smooth * 2.2).clamp(0.0, 1.0);
+        let high_alt = if self.altitude_smooth > 0.5 {
+            (self.altitude_smooth - 0.5) * 2.0
+        } else {
+            0.0
+        };
 
         // Scene crossfade (~0.8 s).
         let target = [
@@ -554,8 +599,12 @@ impl DspState {
                 * self.chime_env
                 * 0.10;
             self.breeze = self.breeze * 0.995 + (self.next_rand() * 2.0 - 1.0) * 0.005;
-            let breeze_pad = self.breeze * 6.0 * 0.05;
-            out += (chime + breeze_pad) * self.mix[0];
+            let breeze_pad = self.breeze * 6.0 * 0.05 * (1.0 - 0.35 * low_alt);
+            let colony_murmur = ((self.hum_t * 55.0 * TAU).sin()
+                + 0.45 * (self.hum_t * 82.5 * TAU).sin())
+                * 0.018
+                * low_alt;
+            out += (chime + breeze_pad + colony_murmur) * self.mix[0];
         }
 
         // ---- Underground: deep warm cavern hum ----
@@ -574,10 +623,12 @@ impl DspState {
             for (k, f) in [110.0f32, 164.81, 220.0].iter().enumerate() {
                 self.pad_ph[k] += (f * (1.0 + 0.002 * (self.hum_t * 0.05 + k as f32)).sin())
                     / self.sr;
-                pad += (self.pad_ph[k] * TAU).sin() * 0.033;
+                pad += (self.pad_ph[k] * TAU).sin()
+                    * (0.033 + high_alt * 0.012 * (k as f32 + 1.0));
             }
             let wet = self.reverb.tick(pad);
-            out += (pad * 0.55 + wet * 0.45) * self.mix[2];
+            out += (pad * (0.55 - 0.20 * high_alt) + wet * (0.45 + 0.20 * high_alt))
+                * self.mix[2];
         }
 
         // ---- Reactive deep-space / surface-biome ambience ----
@@ -662,6 +713,7 @@ pub struct AudioEngine {
     pub charger_hum: Arc<AtomicU32>,
     pub space_mode: Arc<AtomicBool>,
     pub biome_id: Arc<AtomicU32>,
+    pub altitude_frac: Arc<AtomicU32>,
     events: Arc<Mutex<VecDeque<Sfx>>>,
     pub active: bool,
 }
@@ -676,6 +728,7 @@ impl AudioEngine {
         let charger_hum = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let space_mode = Arc::new(AtomicBool::new(false));
         let biome_id = Arc::new(AtomicU32::new(0));
+        let altitude_frac = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let events: Arc<Mutex<VecDeque<Sfx>>> = Arc::new(Mutex::new(VecDeque::new()));
 
         let mut engine = Self {
@@ -687,6 +740,7 @@ impl AudioEngine {
             charger_hum: charger_hum.clone(),
             space_mode: space_mode.clone(),
             biome_id: biome_id.clone(),
+            altitude_frac: altitude_frac.clone(),
             events: events.clone(),
             active: false,
         };
@@ -714,6 +768,7 @@ impl AudioEngine {
                                  charger_hum: Arc<AtomicU32>,
                                  space_mode: Arc<AtomicBool>,
                                  biome_id: Arc<AtomicU32>,
+                                 altitude_frac: Arc<AtomicU32>,
                                  events: Arc<Mutex<VecDeque<Sfx>>>| {
                 let sc = Scene::from_id(scene.load(Ordering::Relaxed));
                 let vol = f32::from_bits(volume.load(Ordering::Relaxed));
@@ -726,6 +781,9 @@ impl AudioEngine {
                 ));
                 dsp.space_mode = space_mode.load(Ordering::Relaxed);
                 dsp.biome_id = biome_id.load(Ordering::Relaxed);
+                dsp.altitude_frac = unit_value(f32::from_bits(
+                    altitude_frac.load(Ordering::Relaxed),
+                ));
                 // Non-blocking: use an empty queue if the main thread holds the lock.
                 let mut q = events.try_lock().ok();
                 let mut owned = match q.as_mut() {
@@ -754,6 +812,7 @@ impl AudioEngine {
                     charger_hum.clone(),
                     space_mode.clone(),
                     biome_id.clone(),
+                    altitude_frac.clone(),
                     events.clone(),
                 )
             };
@@ -806,6 +865,11 @@ impl AudioEngine {
 
     pub fn set_biome(&self, theme_id: u32) {
         self.biome_id.store(theme_id, Ordering::Relaxed);
+    }
+
+    pub fn set_altitude_frac(&self, frac: f32) {
+        self.altitude_frac
+            .store(unit_value(frac).to_bits(), Ordering::Relaxed);
     }
 
     pub fn trigger(&self, s: Sfx) {
@@ -1043,6 +1107,33 @@ mod tests {
             for _ in 0..2_048 {
                 let (l, r) = dsp.render_frame(Scene::SurfaceDay, 1.0, false, &mut q);
                 assert!(l.is_finite() && r.is_finite() && l.abs() <= 1.0 && r.abs() <= 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn dyson_vault_and_altitude_are_finite_audible_and_bounded() {
+        let engine = AudioEngine::new();
+        for frac in [0.0, 0.5, 1.0] {
+            engine.set_altitude_frac(frac);
+            assert_eq!(
+                f32::from_bits(engine.altitude_frac.load(Ordering::Relaxed)),
+                frac
+            );
+            for sfx in [Sfx::DysonChime, Sfx::VaultAwaken] {
+                let mut dsp = DspState::new(8_000.0);
+                dsp.mix = [0.0; 3];
+                dsp.altitude_frac = frac;
+                let mut q = VecDeque::from([sfx]);
+                let mut peak = 0.0f32;
+                for _ in 0..(dsp.sr as usize * 3) {
+                    dsp.mix = [0.0; 3];
+                    let (l, r) = dsp.render_frame(Scene::SurfaceDay, 1.0, false, &mut q);
+                    assert!(l.is_finite() && r.is_finite());
+                    assert!(l.abs() <= 1.0 && r.abs() <= 1.0);
+                    peak = peak.max(l.abs().max(r.abs()));
+                }
+                assert!(peak > 0.005, "{sfx:?} was silent at altitude {frac}");
             }
         }
     }

@@ -779,6 +779,8 @@ pub struct Colony {
     /// M42 transient meteor showers and interactive vault decisions (not saved).
     pub meteors: Vec<MeteorImpact>,
     pub active_dilemma: Option<GodDilemma>,
+    /// Runtime-only total count of meteors that reached impact.
+    pub meteor_impacts_total: u32,
     /// M37 transient planetary discovery messages consumed by the HUD.
     pub discovery_toasts: Vec<String>,
 }
@@ -1125,6 +1127,7 @@ impl Colony {
             drop_pods: Vec::new(),
             meteors: Vec::new(),
             active_dilemma: None,
+            meteor_impacts_total: 0,
             discovery_toasts: Vec::new(),
         };
         // Starter crew: 3 harvesters (2 Miner + 1 Hauler) + 1 Researcher,
@@ -2644,6 +2647,7 @@ impl Colony {
             if m.progress < 1.0 {
                 return true;
             }
+            self.meteor_impacts_total = self.meteor_impacts_total.saturating_add(1);
             let occupied = self.buildings.iter().any(|b| b.tile == m.tile)
                 || self.blueprints.iter().any(|b| b.tile == m.tile);
             if !self.world.is_water(m.tile)

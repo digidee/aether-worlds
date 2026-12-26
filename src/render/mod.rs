@@ -1513,6 +1513,123 @@ impl Renderer {
             .submit(std::iter::once(encoder.finish()).chain(extra));
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_clean_png(
+        &mut self,
+        colony: &mut Colony,
+        cam: &camera::OrbitCamera,
+        sun_mode: hud::SunMode,
+        fog_enabled: bool,
+        size: [u32; 2],
+        voyage: Option<&VoyageState>,
+        galaxy: Option<(&galaxy::GalaxySystem, &galaxy::GalaxyCamera)>,
+        unified_system: Option<&galaxy::GalaxySystem>,
+        out_path: &str,
+    ) -> Result<(), String> {
+        let [w, h] = [size[0].max(1), size[1].max(1)];
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("photo-mode-color"),
+            dimension: wgpu::TextureDimension::D2,
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.render(
+            colony,
+            cam,
+            0.0,
+            sun_mode,
+            fog_enabled,
+            &view,
+            [w, h],
+            voyage,
+            galaxy,
+            unified_system,
+            None,
+        );
+
+        let unpadded_bpr = w * 4;
+        let padded_bpr = unpadded_bpr.div_ceil(256) * 256;
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("photo-mode-staging"),
+            size: padded_bpr as u64 * h as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("photo-mode-readback"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        staging.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|error| error.to_string())?;
+        receiver
+            .recv()
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        let pixels = staging
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|error| error.to_string())?;
+        let mut rgba = vec![0u8; unpadded_bpr as usize * h as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let src = y * padded_bpr as usize + x * 4;
+                let dst = (y * w as usize + x) * 4;
+                rgba[dst] = pixels[src + 2];
+                rgba[dst + 1] = pixels[src + 1];
+                rgba[dst + 2] = pixels[src];
+                rgba[dst + 3] = 255;
+            }
+        }
+        drop(pixels);
+        staging.unmap();
+
+        if let Some(parent) = std::path::Path::new(out_path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        image::save_buffer(out_path, &rgba, w, h, image::ColorType::Rgba8)
+            .map_err(|error| error.to_string())
+    }
+
     /// Copy the current color target into a COPY_DST staging buffer (headless
     /// readback for --render-test PNGs). Caller submits + maps.
     pub fn readback_copy(
