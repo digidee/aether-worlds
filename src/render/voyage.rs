@@ -23,7 +23,8 @@ pub enum VoyageAct {
     Entry,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
 pub struct VoyageState {
     pub elapsed: f32,
     pub from_theme: PlanetTheme,
@@ -31,6 +32,11 @@ pub struct VoyageState {
     pub next_seed: u64,
     pub next_planet_index: u32,
     pub swapped_colony: bool,
+    pub depart_pos: Vec3,
+    pub dest_pos: Vec3,
+    pub dest_name: String,
+    pub dest_planet_idx: Option<usize>,
+    control_pos: Vec3,
 }
 
 impl VoyageState {
@@ -47,7 +53,44 @@ impl VoyageState {
             next_seed,
             next_planet_index,
             swapped_colony: false,
+            depart_pos: DEPART_POS,
+            dest_pos: DEST_POS,
+            dest_name: String::new(),
+            dest_planet_idx: None,
+            control_pos: TRANSIT_CONTROL,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_in_galaxy(
+        from_theme: PlanetTheme,
+        to_theme: PlanetTheme,
+        next_seed: u64,
+        next_planet_index: u32,
+        depart_pos: Vec3,
+        dest_pos: Vec3,
+        dest_name: String,
+        dest_planet_idx: Option<usize>,
+    ) -> Self {
+        let mut voyage = Self::new(from_theme, to_theme, next_seed, next_planet_index);
+        voyage.depart_pos = depart_pos;
+        voyage.dest_pos = dest_pos;
+        voyage.dest_name = dest_name;
+        voyage.dest_planet_idx = dest_planet_idx;
+        let midpoint = (depart_pos + dest_pos) * 0.5;
+        let side = (dest_pos - depart_pos).cross(Vec3::Y).normalize_or(Vec3::Z);
+        voyage.control_pos = midpoint + Vec3::Y * 48.0 + side * 35.0;
+        voyage
+    }
+
+    pub fn transit_pos(&self, t: f32) -> (Vec3, Vec3) {
+        let t = t.clamp(0.0, 1.0);
+        let u = 1.0 - t;
+        let position =
+            self.depart_pos * (u * u) + self.control_pos * (2.0 * u * t) + self.dest_pos * (t * t);
+        let tangent = (self.control_pos - self.depart_pos) * (2.0 * u)
+            + (self.dest_pos - self.control_pos) * (2.0 * t);
+        (position, tangent.normalize_or(Vec3::X))
     }
 
     pub fn act(&self) -> VoyageAct {
@@ -83,11 +126,18 @@ impl VoyageState {
             VoyageAct::Ascent => {
                 format!("ORBITAL ASCENT -- Departing {}", self.from_theme.name())
             }
-            VoyageAct::Transit => format!(
-                "INTERPLANETARY TRANSIT -- En route to Planet #{} ({})",
-                self.next_planet_index,
-                self.to_theme.name()
-            ),
+            VoyageAct::Transit => {
+                let destination = if self.dest_name.is_empty() {
+                    format!(
+                        "Planet #{} ({})",
+                        self.next_planet_index,
+                        self.to_theme.name()
+                    )
+                } else {
+                    self.dest_name.clone()
+                };
+                format!("INTERPLANETARY TRANSIT -- En route to {destination}")
+            }
             VoyageAct::Entry => {
                 format!("ATMOSPHERIC ENTRY -- Touchdown on {}", self.to_theme.name())
             }
@@ -97,12 +147,13 @@ impl VoyageState {
 
 /// Quadratic Bezier flight path in the galaxy frame. The returned tangent is
 /// normalized so it is safe to use directly for model orientation.
+#[allow(dead_code)]
 pub fn transit_bezier(t: f32) -> (Vec3, Vec3) {
     let t = t.clamp(0.0, 1.0);
     let u = 1.0 - t;
     let position = DEPART_POS * (u * u) + TRANSIT_CONTROL * (2.0 * u * t) + DEST_POS * (t * t);
-    let tangent = (TRANSIT_CONTROL - DEPART_POS) * (2.0 * u)
-        + (DEST_POS - TRANSIT_CONTROL) * (2.0 * t);
+    let tangent =
+        (TRANSIT_CONTROL - DEPART_POS) * (2.0 * u) + (DEST_POS - TRANSIT_CONTROL) * (2.0 * t);
     (position, tangent.normalize_or(Vec3::X))
 }
 
@@ -111,12 +162,7 @@ mod tests {
     use super::*;
 
     fn voyage() -> VoyageState {
-        VoyageState::new(
-            PlanetTheme::Terran,
-            PlanetTheme::VolcanicIron,
-            77,
-            2,
-        )
+        VoyageState::new(PlanetTheme::Terran, PlanetTheme::VolcanicIron, 77, 2)
     }
 
     #[test]
@@ -160,10 +206,7 @@ mod tests {
     #[test]
     fn captions_are_ascii_and_name_both_planets() {
         let mut v = voyage();
-        assert_eq!(
-            v.caption(),
-            "ORBITAL ASCENT -- Departing Terran Cradle"
-        );
+        assert_eq!(v.caption(), "ORBITAL ASCENT -- Departing Terran Cradle");
         v.elapsed = ASCENT_END;
         assert_eq!(
             v.caption(),

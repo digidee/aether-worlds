@@ -660,7 +660,13 @@ pub struct HudState {
     pub auto_roads: bool,
     /// M20: modular autonomy — auto bot recruitment.
     pub auto_recruit: bool,
-    /// Tracks last viewport size so floating HUD windows auto-reflow to screen
+    /// Phase 2: interactive 3D galaxy view and destination requests.
+    pub galaxy_mode: bool,
+    pub toggle_galaxy_request: bool,
+    pub exit_galaxy_request: bool,
+    pub select_galaxy_planet_request: Option<usize>,
+    pub colonize_galaxy_planet_request: Option<usize>,
+    /// Track last viewport size so floating HUD windows auto-reflow to screen
     /// edges and fit the new height whenever the OS window is resized.
     pub last_hud_size: egui::Vec2,
     /// True on frames when the OS viewport resized, so windows smoothly snap
@@ -779,6 +785,156 @@ fn theme_color(theme: PlanetTheme) -> Color32 {
     }
 }
 
+/// Phase 2: compact galaxy-only HUD. Surface cards and dock are intentionally
+/// replaced so the real 3D star system remains visible.
+fn galaxy_hud(
+    ctx: &egui::Context,
+    colony: &Colony,
+    st: &mut HudState,
+    system: &crate::render::galaxy::GalaxySystem,
+    selected_idx: Option<usize>,
+) {
+    ctx.root_ui(|ui| {
+        bar_row(ui, |ui| {
+            if toggle_btn(ui, true, "[Galaxy]")
+                .on_hover_text("Toggle 3D Galaxy View (G) or zoom out past orbit")
+                .clicked()
+            {
+                st.toggle_galaxy_request = true;
+            }
+            ui.label(RichText::new(format!("{} System", system.star_name)).color(OV_CYAN));
+        });
+    });
+
+    let banner = if colony.can_launch_starship() || colony.starship_launched {
+        "STARSHIP READY -- Click a candidate planet to launch & colonize!  |  [G] Return".to_string()
+    } else {
+        format!(
+            "GALAXY VIEW -- {} System  |  Click any planet to survey  |  [G] Return",
+            system.star_name
+        )
+    };
+    egui::Area::new(egui::Id::unique("galaxy_banner"))
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            panel().show(ui, |ui| {
+                ui.label(RichText::new(banner).strong().color(OV_AMBER).size(12.5));
+            });
+        });
+
+    egui::Area::new(egui::Id::unique("galaxy_roster"))
+        .anchor(egui::Align2::LEFT_TOP, egui::vec2(8.0, 56.0))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            panel().show(ui, |ui| {
+                ui.set_width(230.0);
+                ui.label(RichText::new("System Planets").strong().color(OV_CYAN));
+                for (idx, planet) in system.planets.iter().enumerate() {
+                    let marker = if planet.is_current {
+                        "[CURRENT]"
+                    } else if planet.colonized {
+                        "[COLONIZED]"
+                    } else {
+                        "[CANDIDATE]"
+                    };
+                    let selected = selected_idx == Some(idx);
+                    let row = format!(
+                        "{} {} {} {}",
+                        planet.name,
+                        planet.theme.short_tag(),
+                        marker,
+                        if selected { ">" } else { "" }
+                    );
+                    if ui
+                        .button(RichText::new(row).color(theme_color(planet.theme)).size(10.5))
+                        .clicked()
+                    {
+                        st.select_galaxy_planet_request = Some(idx);
+                    }
+                }
+            });
+        });
+
+    let Some(idx) = selected_idx else { return };
+    let Some(planet) = system.planets.get(idx).cloned() else { return };
+    let status = if planet.is_current {
+        "CURRENT WORLD"
+    } else if planet.colonized {
+        "COLONIZED"
+    } else {
+        "CANDIDATE"
+    };
+    let ready = colony.can_launch_starship() || colony.starship_launched;
+    egui::Area::new(egui::Id::unique("galaxy_survey"))
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 56.0))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            panel().show(ui, |ui| {
+                ui.set_width(264.0);
+                ui.label(
+                    RichText::new(format!("{}  [{}]", planet.name, status))
+                        .strong()
+                        .color(theme_color(planet.theme))
+                        .size(14.0),
+                );
+                ui.label(format!("Biome: {} - {}", planet.theme.name(), planet.theme.summary()));
+                ui.label(format!("Ocean Coverage: {}%", planet.ocean_pct));
+                ui.add(
+                    egui::ProgressBar::new(planet.ocean_pct as f32 / 100.0)
+                        .desired_width(264.0)
+                        .desired_height(8.0)
+                        .fill(Color32::from_rgb(55, 145, 210)),
+                );
+                ui.label(format!(
+                    "Iron Richness: {}/5  |  Crystal Richness: {}/5",
+                    planet.iron_richness, planet.crystal_richness
+                ));
+                ui.label(format!("Hazards: {}", planet.hazards));
+                let (relic, bonus) = dynasty_relic_desc(planet.theme);
+                let unlocked = colony.has_relic(planet.theme);
+                ui.label(
+                    RichText::new(format!(
+                        "Dynasty Relic: {} - {bonus} [{}]",
+                        if unlocked { "[UNLOCKED]" } else { "[UNCLAIMED]" },
+                        relic
+                    ))
+                    .color(if unlocked { OV_GREEN } else { OV_AMBER }),
+                );
+                ui.separator();
+                if planet.is_current {
+                    if ui.button("[Return to Surface]").clicked() {
+                        st.exit_galaxy_request = true;
+                    }
+                } else if ready {
+                    let response = ui.add(
+                        egui::Button::new(
+                            RichText::new("[Launch & Colonize]")
+                                .strong()
+                                .color(Color32::from_rgb(8, 24, 30)),
+                        )
+                        .fill(OV_AMBER),
+                    );
+                    if response.clicked() {
+                        st.colonize_galaxy_planet_request = Some(idx);
+                    }
+                } else {
+                    ui.add_enabled(
+                        false,
+                        egui::Button::new("[Launch & Colonize]"),
+                    );
+                    ui.label(format!(
+                        "Requires Starship Stage 4 Ready (Stage {}/4)",
+                        colony.starship_stage.min(4)
+                    ));
+                }
+            });
+        });
+}
+
 /// Draw the whole HUD. `st` carries the app-synced state; requests flow back
 /// through it (app consumes + clears).
 pub fn draw(
@@ -787,11 +943,18 @@ pub fn draw(
     st: &mut HudState,
     cam_dist: f32,
     cam_focus_dir: glam::Vec3,
+    galaxy: Option<(&crate::render::galaxy::GalaxySystem, Option<usize>)>,
 ) {
     let viewport_size = ctx.content_rect().size();
     st.hud_reflow_frame = st.last_hud_size != egui::Vec2::ZERO
         && (viewport_size - st.last_hud_size).length_sq() > 1.0;
     st.last_hud_size = viewport_size;
+    if st.galaxy_mode
+        && let Some((system, selected_idx)) = galaxy
+    {
+        galaxy_hud(ctx, colony, st, system, selected_idx);
+        return;
+    }
     ctx.root_ui(|ui| {
     // Phase 4 voyage cinema: hide every normal panel and keep only the
     // current act caption plus the skip hint.
@@ -961,6 +1124,12 @@ pub fn draw(
             ));
         if toggle_btn(ui, st.overview_open, "Overview (Tab)").clicked() {
             st.overview_open = !st.overview_open;
+        }
+        if toggle_btn(ui, st.galaxy_mode, "[Galaxy]")
+            .on_hover_text("Toggle 3D Galaxy View (G) or zoom out past orbit")
+            .clicked()
+        {
+            st.toggle_galaxy_request = true;
         }
     });
 
@@ -3833,6 +4002,13 @@ fn victory_modal_window(ctx: &egui::Context, colony: &Colony, st: &mut HudState)
                     st.victory_modal_shown = true;
                 }
                 if ui
+                    .button(RichText::new("[Choose Destination in Galaxy]").color(OV_CYAN))
+                    .clicked()
+                {
+                    st.toggle_galaxy_request = true;
+                    st.victory_modal_open = false;
+                }
+                if ui
                     .button(RichText::new("[Keep Exploring This Planet]").color(Color32::from_rgb(205, 215, 230)))
                     .clicked()
                 {
@@ -5527,6 +5703,11 @@ impl Default for HudState {
             auto_build: true,
             auto_roads: true,
             auto_recruit: true,
+            galaxy_mode: false,
+            toggle_galaxy_request: false,
+            exit_galaxy_request: false,
+            select_galaxy_planet_request: None,
+            colonize_galaxy_planet_request: None,
             last_hud_size: egui::Vec2::ZERO,
             hud_reflow_frame: false,
         }
@@ -5975,7 +6156,7 @@ mod tests {
             };
             for _ in 0..4 {
                 ctx.begin_pass(input());
-                draw(&ctx, &colony, &mut st, 10.0, glam::Vec3::Y);
+                draw(&ctx, &colony, &mut st, 10.0, glam::Vec3::Y, None);
                 let _ = ctx.end_pass();
             }
             let names = [
@@ -6038,7 +6219,7 @@ mod tests {
         };
         for _ in 0..3 {
             ctx.begin_pass(make_input(1280.0, 720.0));
-            draw(&ctx, &colony, &mut st, 10.0, glam::Vec3::Y);
+            draw(&ctx, &colony, &mut st, 10.0, glam::Vec3::Y, None);
             let _ = ctx.end_pass();
         }
         let civ_h_720 = ctx
@@ -6047,7 +6228,7 @@ mod tests {
             .height();
         for _ in 0..3 {
             ctx.begin_pass(make_input(1920.0, 1080.0));
-            draw(&ctx, &colony, &mut st, 10.0, glam::Vec3::Y);
+            draw(&ctx, &colony, &mut st, 10.0, glam::Vec3::Y, None);
             let _ = ctx.end_pass();
         }
         let civ_h_1080 = ctx

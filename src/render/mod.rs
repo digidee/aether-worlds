@@ -14,6 +14,7 @@
 pub mod camera;
 pub mod chunks;
 pub mod entities;
+pub mod galaxy;
 pub mod globe;
 pub mod hud;
 pub mod models;
@@ -31,9 +32,7 @@ use crate::sim::buildings::{BlueprintKind, Building};
 use crate::voxel::{PLANET_R, TileCoord, World, surface_pos_for, tile_normal};
 
 use chunks::ChunkCache;
-use entities::{
-    CUBE_INDICES, EInst, Spark, build_fx_instances, build_selection_ring, cube_mesh,
-};
+use entities::{CUBE_INDICES, EInst, Spark, build_fx_instances, build_selection_ring, cube_mesh};
 use globe::uv_sphere_mesh;
 use pipelines::ScenePipelines;
 use voyage::{VoyageAct, VoyageState};
@@ -54,7 +53,7 @@ pub struct Uniforms {
     pub sun_dir: [f32; 4],
     pub focus: [f32; 4],
     pub params: [f32; 4], // x=voxel_fade (LOD handoff), y=night, z=time, w=water
-    pub curve: [f32; 4], // x=wrap strength t, yzw=giant-planet centre (galaxy frame)
+    pub curve: [f32; 4],  // x=wrap strength t, yzw=giant-planet centre (galaxy frame)
     pub model_offset: [f32; 4], // xyz = galaxy-frame offset of the voxel world
     pub lights: [[f32; 4]; 16], // xyz pos, w intensity
     pub light_colors: [[f32; 4]; 16], // rgb + alpha
@@ -140,6 +139,7 @@ pub struct Renderer {
     globe_vbuf: wgpu::Buffer,
     globe_ibuf: wgpu::Buffer,
     globe_icount: u32,
+    orbit_vbuf: wgpu::Buffer,
     /// Phase 8: cosmic background + HDR bloom + ACES composite.
     post: post::PostFx,
     pub egui_renderer: egui_wgpu::Renderer,
@@ -299,6 +299,12 @@ impl Renderer {
             globe_vbuf,
             globe_ibuf,
             globe_icount: gi.len() as u32,
+            orbit_vbuf: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("orbit-lines"),
+                size: (32 * 384 * std::mem::size_of::<galaxy::OrbitVertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
             post,
             egui_renderer: egui_wgpu::Renderer::new(
                 &device,
@@ -335,8 +341,16 @@ impl Renderer {
             // Scatter in the tile's tangent plane + lift along the normal.
             let t1 = up.cross(Vec3::X).length().max(1e-3);
             let t2 = up.cross(Vec3::Z).length().max(1e-3);
-            let ta = if t1 > 0.01 { up.cross(Vec3::X).normalize() } else { Vec3::X };
-            let tb = if t2 > 0.01 { up.cross(Vec3::Z).normalize() } else { Vec3::Z };
+            let ta = if t1 > 0.01 {
+                up.cross(Vec3::X).normalize()
+            } else {
+                Vec3::X
+            };
+            let tb = if t2 > 0.01 {
+                up.cross(Vec3::Z).normalize()
+            } else {
+                Vec3::Z
+            };
             let vel = (ta * az.cos() + tb * az.sin()) * sp + up * (0.8 + el.abs() * sp);
             self.sparks.push(Spark {
                 pos: base,
@@ -349,6 +363,321 @@ impl Renderer {
             let excess = self.sparks.len() - 240;
             self.sparks.drain(..excess);
         }
+    }
+
+    /// Render the real 3D star system. Kept separate from the voxel scene so
+    /// surface simulation/upload work is not performed in Galaxy Mode.
+    #[allow(clippy::too_many_arguments)]
+    fn render_galaxy(
+        &mut self,
+        colony: &Colony,
+        system: &galaxy::GalaxySystem,
+        cam: &galaxy::GalaxyCamera,
+        voyage: Option<&VoyageState>,
+        color_view: &wgpu::TextureView,
+        size: [u32; 2],
+        egui_jobs: Option<(
+            Vec<egui::epaint::ClippedPrimitive>,
+            egui_wgpu::ScreenDescriptor,
+        )>,
+    ) {
+        self.post.ensure(size);
+        let aspect = size[0] as f32 / size[1].max(1) as f32;
+        let time = scene_time(colony);
+        let view_proj = cam.view_proj(aspect);
+        let eye = cam.eye();
+
+        let mut bodies = Vec::with_capacity(system.planets.len() + 1);
+        bodies.push(pipelines::GalaxyBody {
+            center_radius: [0.0, 0.0, 0.0, system.star_radius],
+            params: [-1.0, 0.0, 0.0, 0.0],
+            tint: [1.0, 0.62, 0.20, 1.0],
+        });
+        for (idx, planet) in system.planets.iter().take(31).enumerate() {
+            let position = system.planet_pos(idx, time);
+            let theme = crate::voxel::PlanetTheme::ALL
+                .iter()
+                .position(|candidate| *candidate == planet.theme)
+                .unwrap_or(0) as f32;
+            let tint = match planet.theme {
+                crate::voxel::PlanetTheme::Terran => [0.20, 0.52, 1.0, 1.0],
+                crate::voxel::PlanetTheme::Archipelago => [0.12, 0.85, 0.78, 1.0],
+                crate::voxel::PlanetTheme::FrozenAlpine => [0.42, 0.72, 1.0, 1.0],
+                crate::voxel::PlanetTheme::VolcanicIron => [1.0, 0.24, 0.07, 1.0],
+                crate::voxel::PlanetTheme::AetherDesert => [0.95, 0.58, 0.20, 1.0],
+            };
+            bodies.push(pipelines::GalaxyBody {
+                center_radius: [position.x, position.y, position.z, planet.planet_radius],
+                params: [
+                    theme,
+                    (planet.seed % 10_000) as f32 * 0.01,
+                    planet.colonized as u8 as f32,
+                    (cam.selected_planet == Some(idx)) as u8 as f32,
+                ],
+                tint,
+            });
+        }
+        self.queue.write_buffer(
+            &self.pipes.galaxy_global_buf,
+            0,
+            cast_slice(&[pipelines::GalaxyGlobal {
+                view_proj,
+                cam_pos: [eye.x, eye.y, eye.z, 1.0],
+                sun_pos_time: [0.0, 0.0, 0.0, time],
+            }]),
+        );
+        self.queue
+            .write_buffer(&self.pipes.galaxy_bodies_buf, 0, cast_slice(&bodies));
+
+        let mut orbit_vertices = system.build_orbit_lines(time, cam.selected_planet);
+        orbit_vertices.truncate(32 * 384);
+        self.queue.write_buffer(
+            &self.pipes.orbit_global_buf,
+            0,
+            cast_slice(&[pipelines::OrbitGlobal { view_proj }]),
+        );
+        self.queue
+            .write_buffer(&self.orbit_vbuf, 0, cast_slice(&orbit_vertices));
+
+        let (lights, light_colors) = build_lights(colony);
+        self.queue.write_buffer(
+            &self.uniform_buf,
+            0,
+            cast_slice(&[Uniforms {
+                view_proj,
+                light_view_proj: Mat4::IDENTITY,
+                sun_dir: [1.0, 0.0, 0.0, 1.0],
+                focus: [0.0; 4],
+                params: [1.0, 1.0, time, 0.0],
+                curve: [0.0; 4],
+                model_offset: [0.0; 4],
+                lights,
+                light_colors,
+                cam_pos: [eye.x, eye.y, eye.z, 1.0],
+                era_tint: [1.0; 4],
+            }]),
+        );
+
+        let (trail_instances, ship_instances) = voyage
+            .filter(|v| v.act() == VoyageAct::Transit)
+            .map(entities::build_transit_instances)
+            .unwrap_or_default();
+        if !trail_instances.is_empty() {
+            self.queue
+                .write_buffer(&self.inst_buf, 0, cast_slice(&trail_instances));
+        }
+        if let Some(lib) = self.model_lib.as_ref()
+            && !ship_instances.is_empty()
+        {
+            let packed: Vec<EInst> = ship_instances
+                .iter()
+                .map(|(_, instance)| *instance)
+                .collect();
+            self.queue
+                .write_buffer(&lib.inst_buf, 0, cast_slice(&packed));
+        }
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("galaxy"),
+            });
+        let depth_view = self.chunk_cache.ensure_depth(&self.device, size);
+        let hdr_view = self.post.hdr_view().clone();
+        {
+            let mut rp = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("galaxy-main"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &hdr_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.006,
+                                g: 0.009,
+                                b: 0.026,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                })
+                .forget_lifetime();
+            self.post
+                .draw_sky(&mut rp, view_proj.inverse(), time, 1.0, 1.0, Vec3::Y);
+
+            if !orbit_vertices.is_empty() {
+                rp.set_pipeline(&self.pipes.orbit_line);
+                rp.set_bind_group(0, &self.pipes.orbit_bg, &[]);
+                rp.set_vertex_buffer(0, self.orbit_vbuf.slice(..));
+                rp.draw(0..orbit_vertices.len() as u32, 0..1);
+            }
+
+            rp.set_pipeline(&self.pipes.galaxy_planet);
+            rp.set_bind_group(0, &self.pipes.galaxy_bg, &[]);
+            rp.set_vertex_buffer(0, self.globe_vbuf.slice(..));
+            rp.set_index_buffer(self.globe_ibuf.slice(..), wgpu::IndexFormat::Uint32);
+            rp.draw_indexed(0..self.globe_icount, 0, 0..bodies.len() as u32);
+
+            if !trail_instances.is_empty() {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("galaxy-trail-bg"),
+                    layout: &self.pipes.inst_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.uniform_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: self.inst_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&self.fog_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Sampler(&self.fog_sampler),
+                        },
+                    ],
+                });
+                rp.set_pipeline(&self.pipes.entity);
+                rp.set_bind_group(0, &bg, &[]);
+                rp.set_vertex_buffer(0, self.entity_vbuf.slice(..));
+                rp.set_index_buffer(self.entity_ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                rp.draw_indexed(0..CUBE_INDICES, 0, 0..trail_instances.len() as u32);
+            }
+            if let Some(lib) = self.model_lib.as_ref()
+                && !ship_instances.is_empty()
+            {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("galaxy-ship-bg"),
+                    layout: &self.pipes.inst_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.uniform_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: lib.inst_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&self.fog_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Sampler(&self.fog_sampler),
+                        },
+                    ],
+                });
+                rp.set_pipeline(&self.pipes.entity);
+                rp.set_bind_group(0, &bg, &[]);
+                rp.set_vertex_buffer(0, lib.vbuf.slice(..));
+                rp.set_index_buffer(lib.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                let slice =
+                    lib.slices[models::ModelId::StarshipS4 as usize].expect("starship model");
+                rp.draw_indexed(
+                    slice.first_index..slice.first_index + slice.index_count,
+                    0,
+                    0..ship_instances.len() as u32,
+                );
+            }
+        }
+
+        // Shared HDR bloom + ACES chain.
+        {
+            fn post_pass<'e>(
+                enc: &'e mut wgpu::CommandEncoder,
+                view: &'e wgpu::TextureView,
+                label: &'static str,
+            ) -> wgpu::RenderPass<'e> {
+                enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(label),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                })
+            }
+            let texel = [1.5 / size[0].max(1) as f32, 1.5 / size[1].max(1) as f32];
+            let mut rp = post_pass(
+                &mut encoder,
+                self.post.bloom_a_view(),
+                "galaxy-bloom-bright",
+            )
+            .forget_lifetime();
+            self.post.draw_bright(&mut rp);
+            drop(rp);
+            let mut rp = post_pass(&mut encoder, self.post.bloom_b_view(), "galaxy-bloom-h")
+                .forget_lifetime();
+            self.post
+                .draw_blur(&mut rp, self.post.bloom_a_view(), [texel[0], 0.0]);
+            drop(rp);
+            let mut rp = post_pass(&mut encoder, self.post.bloom_a_view(), "galaxy-bloom-v")
+                .forget_lifetime();
+            self.post
+                .draw_blur(&mut rp, self.post.bloom_b_view(), [0.0, texel[1]]);
+            drop(rp);
+            let mut rp = post_pass(&mut encoder, color_view, "galaxy-aces").forget_lifetime();
+            self.post.draw_composite(&mut rp);
+        }
+
+        let mut extra = Vec::new();
+        if let Some((jobs, desc)) = egui_jobs {
+            let commands = self.egui_renderer.update_buffers(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &jobs,
+                &desc,
+            );
+            let mut rp = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("galaxy-egui"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                })
+                .forget_lifetime();
+            self.egui_renderer.render(&mut rp, &jobs, &desc);
+            extra = commands;
+        }
+        self.queue
+            .submit(std::iter::once(encoder.finish()).chain(extra));
     }
 
     /// Draw one frame: the ONE 360° voxel planet at the origin. Shadow pass
@@ -365,9 +694,21 @@ impl Renderer {
         color_view: &wgpu::TextureView,
         size: [u32; 2],
         voyage: Option<&VoyageState>,
-        egui_jobs: Option<(Vec<egui::epaint::ClippedPrimitive>, egui_wgpu::ScreenDescriptor)>,
+        galaxy: Option<(&galaxy::GalaxySystem, &galaxy::GalaxyCamera)>,
+        egui_jobs: Option<(
+            Vec<egui::epaint::ClippedPrimitive>,
+            egui_wgpu::ScreenDescriptor,
+        )>,
     ) {
         let transit = voyage.is_some_and(|v| v.act() == VoyageAct::Transit);
+        if let Some((system, galaxy_cam)) = galaxy
+            && !voyage.is_some_and(|v| matches!(v.act(), VoyageAct::Ascent | VoyageAct::Entry))
+        {
+            self.render_galaxy(
+                colony, system, galaxy_cam, voyage, color_view, size, egui_jobs,
+            );
+            return;
+        }
         self.chunk_cache
             .sync_known(&mut colony.world, &colony.discovered);
         self.post.ensure(size);
@@ -375,10 +716,7 @@ impl Renderer {
         let aspect = size[0] as f32 / size[1].max(1) as f32;
         let (sun, night, planetary_light) = match sun_mode {
             hud::SunMode::Orbit => {
-                let sun = camera::planetary_sun_dir(
-                    colony.sim_seconds,
-                    Colony::DAY_SECONDS as f32,
-                );
+                let sun = camera::planetary_sun_dir(colony.sim_seconds, Colony::DAY_SECONDS as f32);
                 let local_night = camera::smoothstepf(0.18, -0.18, cam.focus_dir.dot(sun));
                 (sun, local_night, true)
             }
@@ -414,21 +752,34 @@ impl Renderer {
             view_proj: cam.view_proj(aspect),
             light_view_proj,
             sun_dir: [sun.x, sun.y, sun.z, 1.0],
-            focus: [cam.look_target().x, cam.look_target().y, cam.look_target().z, 1.0],
+            focus: [
+                cam.look_target().x,
+                cam.look_target().y,
+                cam.look_target().z,
+                1.0,
+            ],
             params: [1.0, night, time, 0.0],
             curve,
             model_offset: [0.0; 4],
             lights,
             light_colors,
             cam_pos: [eye.x, eye.y, eye.z, 1.0],
-            era_tint: [tint[0], tint[1], tint[2], if planetary_light { 1.0 } else { 0.0 }],
+            era_tint: [
+                tint[0],
+                tint[1],
+                tint[2],
+                if planetary_light { 1.0 } else { 0.0 },
+            ],
         };
         let mut water_uniforms = base;
         water_uniforms.params[3] = 1.0;
         self.queue
             .write_buffer(&self.uniform_buf, 0, cast_slice(&[base]));
-        self.queue
-            .write_buffer(&self.pipes.water_uniform_buf, 0, cast_slice(&[water_uniforms]));
+        self.queue.write_buffer(
+            &self.pipes.water_uniform_buf,
+            0,
+            cast_slice(&[water_uniforms]),
+        );
 
         // Upload when discovery, the mist toggle, or terrain height changes.
         // The atlas is a 384x64 row-major RG8 image: x = face * 64 + u, y = v.
@@ -541,55 +892,63 @@ impl Renderer {
                 }
             }
             if !packed.is_empty() {
-                self.queue.write_buffer(&lib.inst_buf, 0, cast_slice(&packed));
+                self.queue
+                    .write_buffer(&lib.inst_buf, 0, cast_slice(&packed));
             }
         }
         if voyage.is_none() {
-        // M13: golden pulsing selection ring around the selected building.
-        if let Some(sel) = self.selection {
-            insts.extend(build_selection_ring(colony, sel, Vec3::ZERO, colony.tick_count));
-        }
-        // M20: pulsing cyan-gold anchor ring on the pinned highway start.
-        if let Some(anchor) = self.highway_anchor {
-            insts.extend(entities::build_highway_anchor(
+            // M13: golden pulsing selection ring around the selected building.
+            if let Some(sel) = self.selection {
+                insts.extend(build_selection_ring(
+                    colony,
+                    sel,
+                    Vec3::ZERO,
+                    colony.tick_count,
+                ));
+            }
+            // M20: pulsing cyan-gold anchor ring on the pinned highway start.
+            if let Some(anchor) = self.highway_anchor {
+                insts.extend(entities::build_highway_anchor(
+                    colony,
+                    anchor,
+                    Vec3::ZERO,
+                    colony.tick_count,
+                ));
+            }
+            // FX: pulsing action beacons, harvest sparks, brush ghost.
+            self.sparks
+                .retain(|s| time - s.birth <= entities::SPARK_LIFE);
+            insts.extend(build_fx_instances(
                 colony,
-                anchor,
                 Vec3::ZERO,
+                time,
+                &self.sparks,
+                self.ghost.as_ref(),
+                self.beacons.as_slice(),
                 colony.tick_count,
             ));
-        }
-        // FX: pulsing action beacons, harvest sparks, brush ghost.
-        self.sparks.retain(|s| time - s.birth <= entities::SPARK_LIFE);
-        insts.extend(build_fx_instances(
-            colony,
-            Vec3::ZERO,
-            time,
-            &self.sparks,
-            self.ghost.as_ref(),
-            self.beacons.as_slice(),
-            colony.tick_count,
-        ));
-        // M22 Pass B: camera-centered 3D era weather (skipped when zoomed
-        // way out to deep space) + live highway hover preview frames.
-        insts.extend(entities::build_era_weather(
-            colony,
-            Vec3::ZERO,
-            cam.focus_dir,
-            time,
-            cam.dist,
-        ));
-        if !self.highway_preview.is_empty() {
-            insts.extend(entities::build_highway_preview(
+            // M22 Pass B: camera-centered 3D era weather (skipped when zoomed
+            // way out to deep space) + live highway hover preview frames.
+            insts.extend(entities::build_era_weather(
                 colony,
-                &self.highway_preview,
                 Vec3::ZERO,
+                cam.focus_dir,
+                time,
+                cam.dist,
             ));
-        }
+            if !self.highway_preview.is_empty() {
+                insts.extend(entities::build_highway_preview(
+                    colony,
+                    &self.highway_preview,
+                    Vec3::ZERO,
+                ));
+            }
         }
         insts.truncate(entities::MAX_ENTITIES);
         self.entity_count = insts.len();
         if !insts.is_empty() {
-            self.queue.write_buffer(&self.inst_buf, 0, cast_slice(&insts));
+            self.queue
+                .write_buffer(&self.inst_buf, 0, cast_slice(&insts));
         }
 
         // ---- Clear color: continuous atmosphere <-> deep-space blend ----
@@ -601,9 +960,24 @@ impl Renderer {
         };
         // M9 Bug 5: day clear matched to the new rich sky gradient (the sky
         // triangle covers it, but the bloom/ACES chain reads the HDR target).
-        let day_sky = wgpu::Color { r: 0.18, g: 0.42, b: 0.80, a: 1.0 };
-        let night_sky = wgpu::Color { r: 0.02, g: 0.03, b: 0.09, a: 1.0 };
-        let deep_space = wgpu::Color { r: 0.012, g: 0.018, b: 0.05, a: 1.0 };
+        let day_sky = wgpu::Color {
+            r: 0.18,
+            g: 0.42,
+            b: 0.80,
+            a: 1.0,
+        };
+        let night_sky = wgpu::Color {
+            r: 0.02,
+            g: 0.03,
+            b: 0.09,
+            a: 1.0,
+        };
+        let deep_space = wgpu::Color {
+            r: 0.012,
+            g: 0.018,
+            b: 0.05,
+            a: 1.0,
+        };
         let clear = lerp_c(lerp_c(day_sky, night_sky, night), deep_space, space);
 
         let mut encoder = self
@@ -690,7 +1064,8 @@ impl Renderer {
                     params: [halo_a, night, 0.0, 0.0],
                     cam_pos: [eye.x, eye.y, eye.z, 1.0],
                 };
-                self.queue.write_buffer(&self.pipes.halo_uniform_buf, 0, cast_slice(&[hu]));
+                self.queue
+                    .write_buffer(&self.pipes.halo_uniform_buf, 0, cast_slice(&[hu]));
                 rp.set_pipeline(&self.pipes.halo);
                 rp.set_bind_group(0, &self.pipes.halo_bg, &[]);
                 rp.set_vertex_buffer(0, self.globe_vbuf.slice(..));
@@ -702,7 +1077,10 @@ impl Renderer {
             // their shaders, leaving this shell visible instead of a hole.
             // No depth write: surveyed terrain drawn afterwards replaces it.
             if !transit
-                && colony.discovered.iter().any(|d| *d < crate::sim::DISCOVERED_KNOWN_THRESHOLD)
+                && colony
+                    .discovered
+                    .iter()
+                    .any(|d| *d < crate::sim::DISCOVERED_KNOWN_THRESHOLD)
             {
                 let fu = HaloUniforms {
                     view_proj: cam.view_proj(aspect),
@@ -711,7 +1089,8 @@ impl Renderer {
                     params: [1.0, night, time, 0.0],
                     cam_pos: [eye.x, eye.y, eye.z, 1.0],
                 };
-                self.queue.write_buffer(&self.pipes.fog_shell_uniform_buf, 0, cast_slice(&[fu]));
+                self.queue
+                    .write_buffer(&self.pipes.fog_shell_uniform_buf, 0, cast_slice(&[fu]));
                 rp.set_pipeline(&self.pipes.fog_shell);
                 rp.set_bind_group(0, &self.pipes.fog_shell_bg, &[]);
                 rp.set_vertex_buffer(0, self.globe_vbuf.slice(..));
@@ -825,22 +1204,19 @@ impl Renderer {
                     params: [cloud_a * 0.6, night, time, 0.0],
                     cam_pos: [eye.x, eye.y, eye.z, 1.0],
                 };
-                self.queue.write_buffer(&self.pipes.cloud_uniform_buf, 0, cast_slice(&[cu]));
+                self.queue
+                    .write_buffer(&self.pipes.cloud_uniform_buf, 0, cast_slice(&[cu]));
                 rp.set_pipeline(&self.pipes.clouds);
                 rp.set_bind_group(0, &self.pipes.cloud_bg, &[]);
                 rp.set_vertex_buffer(0, self.globe_vbuf.slice(..));
                 rp.set_index_buffer(self.globe_ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 rp.draw_indexed(0..self.globe_icount, 0, 0..1);
             }
-
         }
 
         // ---- Phase 8 post chain: bright-pass -> separable blur -> ACES ----
         {
-            let texel = [
-                1.5 / size[0].max(1) as f32,
-                1.5 / size[1].max(1) as f32,
-            ];
+            let texel = [1.5 / size[0].max(1) as f32, 1.5 / size[1].max(1) as f32];
             fn post_pass<'e>(
                 enc: &'e mut wgpu::CommandEncoder,
                 view: &'e wgpu::TextureView,
@@ -864,28 +1240,25 @@ impl Renderer {
                 })
             }
             {
-                let mut rp =
-                    post_pass(&mut encoder, self.post.bloom_a_view(), "bloom-bright")
-                        .forget_lifetime();
+                let mut rp = post_pass(&mut encoder, self.post.bloom_a_view(), "bloom-bright")
+                    .forget_lifetime();
                 self.post.draw_bright(&mut rp);
             }
             {
-                let mut rp =
-                    post_pass(&mut encoder, self.post.bloom_b_view(), "bloom-blur-h")
-                        .forget_lifetime();
+                let mut rp = post_pass(&mut encoder, self.post.bloom_b_view(), "bloom-blur-h")
+                    .forget_lifetime();
                 self.post
                     .draw_blur(&mut rp, self.post.bloom_a_view(), [texel[0], 0.0]);
             }
             {
-                let mut rp =
-                    post_pass(&mut encoder, self.post.bloom_a_view(), "bloom-blur-v")
-                        .forget_lifetime();
+                let mut rp = post_pass(&mut encoder, self.post.bloom_a_view(), "bloom-blur-v")
+                    .forget_lifetime();
                 self.post
                     .draw_blur(&mut rp, self.post.bloom_b_view(), [0.0, texel[1]]);
             }
             {
-                let mut rp = post_pass(&mut encoder, color_view, "aces-composite")
-                    .forget_lifetime();
+                let mut rp =
+                    post_pass(&mut encoder, color_view, "aces-composite").forget_lifetime();
                 self.post.draw_composite(&mut rp);
             }
         }
@@ -893,9 +1266,13 @@ impl Renderer {
         // ---- egui overlay ----
         let mut extra: Vec<wgpu::CommandBuffer> = Vec::new();
         if let Some((jobs, desc)) = egui_jobs {
-            let cmds = self
-                .egui_renderer
-                .update_buffers(&self.device, &self.queue, &mut encoder, &jobs, &desc);
+            let cmds = self.egui_renderer.update_buffers(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &jobs,
+                &desc,
+            );
             {
                 let mut rp = encoder
                     .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -920,7 +1297,8 @@ impl Renderer {
             extra = cmds;
         }
 
-        self.queue.submit(std::iter::once(encoder.finish()).chain(extra));
+        self.queue
+            .submit(std::iter::once(encoder.finish()).chain(extra));
     }
 
     /// Copy the current color target into a COPY_DST staging buffer (headless
@@ -933,7 +1311,9 @@ impl Renderer {
     ) {
         let mut encoder = self
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("readback") });
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("readback"),
+            });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: color_src,

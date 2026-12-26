@@ -419,6 +419,11 @@ impl PlanetTheme {
         }
     }
 
+    /// Concise ASCII gameplay summary shown in planet survey cards.
+    pub fn summary(self) -> &'static str {
+        self.description()
+    }
+
     /// Concise ASCII gameplay modifier shown in the world and deploy HUDs.
     pub fn modifier_desc(self) -> &'static str {
         match self {

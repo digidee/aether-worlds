@@ -29,20 +29,20 @@ use winit::{
     window::{Window, WindowAttributes, WindowId},
 };
 
+use render::Renderer;
 use render::camera::OrbitCamera;
 use render::entities::GhostBox;
 use render::hud::{HudState, PlayMode, Tool, build_check};
-use render::Renderer;
 use sim::Colony;
 use sim::actions::{self, ActionBeacon, ActionResult, FeedKind, GameAction};
 use sim::buildings::Building;
 use sim::economy::Resource;
-use sim::r#terraform::{self, Brush};
 use sim::score;
+use sim::r#terraform::{self, Brush};
 use sim::tools;
 use voxel::block::Block;
 use voxel::raycast::raycast;
-use voxel::{Face, PlanetTheme, SEA_LEVEL, TileCoord, surface_pos_for, step_tile, tile_normal};
+use voxel::{Face, PlanetTheme, SEA_LEVEL, TileCoord, step_tile, surface_pos_for, tile_normal};
 
 const SEED: u64 = 1337;
 const PLAYTEST_SEED: u64 = 2026_1221;
@@ -122,6 +122,9 @@ struct App {
     /// to deterministic headless callers.
     voyage: Option<render::voyage::VoyageState>,
     voyage_start_dist: f32,
+    galaxy: render::galaxy::GalaxySystem,
+    galaxy_cam: render::galaxy::GalaxyCamera,
+    galaxy_mode: bool,
     // ---- Milestone 3: audio + event SFX bookkeeping ----
     audio: audio::AudioEngine,
     prev_wood_chopped: u32,
@@ -146,6 +149,11 @@ struct App {
 impl App {
     fn new(seed: u64) -> Self {
         let colony = Colony::new(seed);
+        let galaxy = render::galaxy::GalaxySystem::generate(
+            seed,
+            colony.world.theme,
+            &colony.conquered_biomes,
+        );
         let prev_explored_faces = colony.explored_faces_rewarded;
         let prev_landmarks_mask = colony.discovered_landmarks_mask;
         Self {
@@ -170,6 +178,9 @@ impl App {
             beacons: Vec::new(),
             voyage: None,
             voyage_start_dist: 48.0,
+            galaxy,
+            galaxy_cam: render::galaxy::GalaxyCamera::default(),
+            galaxy_mode: false,
             audio: audio::AudioEngine::new(),
             prev_wood_chopped: 0,
             prev_mineral_mined: 0,
@@ -228,6 +239,32 @@ impl App {
         raycast(&self.colony.world, origin, dir, 800.0)
     }
 
+    fn toggle_galaxy_mode(&mut self) {
+        self.galaxy_mode = !self.galaxy_mode;
+        if self.galaxy_mode && self.galaxy_cam.focus_target.is_none() {
+            self.galaxy_cam.focus_target = Some(Vec3::ZERO);
+        }
+    }
+
+    fn pick_galaxy_planet(&mut self) {
+        let aspect = self.size[0] as f32 / self.size[1].max(1) as f32;
+        let ndc = [
+            2.0 * self.mouse_pos.x as f32 / self.size[0] as f32 - 1.0,
+            1.0 - 2.0 * self.mouse_pos.y as f32 / self.size[1] as f32,
+        ];
+        let time = render::scene_time(&self.colony);
+        let (ro, rd) = self.galaxy_cam.ray(ndc, aspect);
+        let picked = self.galaxy.ray_pick(ro, rd, time);
+        self.galaxy_cam.selected_planet = picked;
+        self.galaxy_cam.focus_target = Some(match picked {
+            Some(idx) => self.galaxy.planet_pos(idx, time),
+            None => Vec3::ZERO,
+        });
+        if picked.is_some() {
+            self.galaxy_cam.dist = self.galaxy_cam.dist.min(145.0);
+        }
+    }
+
     /// M11 brush ghost: glowing oriented footprint for the active tool.
     fn compute_ghost(&mut self) -> Option<GhostBox> {
         let hit = self.pick()?;
@@ -240,8 +277,16 @@ impl App {
                 let occupied = r#terraform::building_at(&self.colony, hit.tile);
                 Some(GhostBox {
                     cells: vec![hit.tile],
-                    color: if occupied.is_some() { [0.95, 0.5, 0.15] } else { [0.5, 0.5, 0.55] },
-                    emissive: if occupied.is_some() { [0.9, 0.45, 0.1] } else { [0.4, 0.4, 0.45] },
+                    color: if occupied.is_some() {
+                        [0.95, 0.5, 0.15]
+                    } else {
+                        [0.5, 0.5, 0.55]
+                    },
+                    emissive: if occupied.is_some() {
+                        [0.9, 0.45, 0.1]
+                    } else {
+                        [0.4, 0.4, 0.45]
+                    },
                     emissive_scale: 1.3,
                 })
             }
@@ -251,8 +296,16 @@ impl App {
                 self.hud.build_reason = reason;
                 Some(GhostBox {
                     cells: vec![hit.tile],
-                    color: if valid { [0.25, 0.95, 0.4] } else { [0.95, 0.25, 0.2] },
-                    emissive: if valid { [0.2, 0.9, 0.35] } else { [0.95, 0.2, 0.15] },
+                    color: if valid {
+                        [0.25, 0.95, 0.4]
+                    } else {
+                        [0.95, 0.25, 0.2]
+                    },
+                    emissive: if valid {
+                        [0.2, 0.9, 0.35]
+                    } else {
+                        [0.95, 0.2, 0.15]
+                    },
                     emissive_scale: 1.5,
                 })
             }
@@ -387,11 +440,15 @@ impl App {
                                 "cancelled {} blueprint",
                                 match kind {
                                     sim::buildings::BlueprintKind::Cut { .. } => "Cut".to_string(),
-                                    sim::buildings::BlueprintKind::Fill { .. } => "Fill".to_string(),
-                                    sim::buildings::BlueprintKind::Road { .. } => "Road".to_string(),
+                                    sim::buildings::BlueprintKind::Fill { .. } =>
+                                        "Fill".to_string(),
+                                    sim::buildings::BlueprintKind::Road { .. } =>
+                                        "Road".to_string(),
                                     sim::buildings::BlueprintKind::Ramp => "Ramp".to_string(),
-                                    sim::buildings::BlueprintKind::Tunnel { .. } => "Tunnel".to_string(),
-                                    sim::buildings::BlueprintKind::Build { kind } => kind.name().to_string(),
+                                    sim::buildings::BlueprintKind::Tunnel { .. } =>
+                                        "Tunnel".to_string(),
+                                    sim::buildings::BlueprintKind::Build { kind } =>
+                                        kind.name().to_string(),
                                     sim::buildings::BlueprintKind::RocketStage { stage } => {
                                         // M21: starship stage build.
                                         format!("Starship Stage {stage}")
@@ -605,11 +662,16 @@ impl App {
     /// Advance the real-time cutscene. Taking the state out first lets the
     /// Entry swap rebuild the renderer without holding a borrow on self.
     fn update_voyage(&mut self, dt: f32) {
-        let Some(mut voyage) = self.voyage.take() else { return };
+        let Some(mut voyage) = self.voyage.take() else {
+            return;
+        };
         voyage.elapsed += dt;
 
         if voyage.act() == render::voyage::VoyageAct::Entry && !voyage.swapped_colony {
             self.deploy_to_new_planet_now(voyage.next_seed, voyage.to_theme);
+            if let Some(dest_idx) = voyage.dest_planet_idx {
+                self.galaxy.mark_colonized_and_switch(dest_idx);
+            }
             voyage.swapped_colony = true;
             self.cam = OrbitCamera {
                 focus_dir: tile_normal(self.colony.core_tile),
@@ -657,9 +719,14 @@ impl App {
     /// Space/Esc skips directly to the landed colony, performing the same
     /// deployment and cache reset if Entry has not happened yet.
     fn skip_voyage(&mut self) {
-        let Some(voyage) = self.voyage.take() else { return };
+        let Some(voyage) = self.voyage.take() else {
+            return;
+        };
         if !voyage.swapped_colony {
             self.deploy_to_new_planet_now(voyage.next_seed, voyage.to_theme);
+            if let Some(dest_idx) = voyage.dest_planet_idx {
+                self.galaxy.mark_colonized_and_switch(dest_idx);
+            }
             self.cam = OrbitCamera {
                 focus_dir: tile_normal(self.colony.core_tile),
                 ..Default::default()
@@ -697,11 +764,59 @@ impl App {
         // M21 Pass B: REAL-time liftoff animation clock (dt is real
         // seconds — never frozen by pause / 1000x sim speed) + the
         // automatic mission-complete modal ~3.2s after ignition (once).
-        if self.voyage.is_none() && let Some(t) = self.colony.launch_anim.as_mut() {
+        if self.voyage.is_none()
+            && let Some(t) = self.colony.launch_anim.as_mut()
+        {
             *t += dt;
             if *t >= 3.2 && !self.hud.victory_modal_shown {
                 self.hud.victory_modal_open = true;
                 self.hud.victory_modal_shown = true;
+            }
+        }
+        // Phase 2: galaxy navigation and destination selection requests.
+        if std::mem::take(&mut self.hud.toggle_galaxy_request) && self.voyage.is_none() {
+            self.toggle_galaxy_mode();
+        }
+        if std::mem::take(&mut self.hud.exit_galaxy_request) {
+            self.galaxy_mode = false;
+            self.cam.dist = 210.0;
+        }
+        if let Some(idx) = std::mem::take(&mut self.hud.select_galaxy_planet_request)
+            && idx < self.galaxy.planets.len()
+        {
+            self.galaxy_cam.selected_planet = Some(idx);
+            self.galaxy_cam.focus_target = Some(
+                self.galaxy
+                    .planet_pos(idx, render::scene_time(&self.colony)),
+            );
+            self.galaxy_cam.dist = self.galaxy_cam.dist.min(145.0);
+        }
+        if let Some(dest_idx) = std::mem::take(&mut self.hud.colonize_galaxy_planet_request)
+            && let Some(dest) = self.galaxy.planets.get(dest_idx).cloned()
+        {
+            if self.colony.can_launch_starship()
+                && !self.colony.starship_launched
+                && self.colony.launch_starship().is_ok()
+            {
+                self.audio.trigger(audio::Sfx::RocketLaunch);
+            }
+            if self.colony.starship_launched {
+                let time = render::scene_time(&self.colony);
+                let current_idx = self.galaxy.current_planet_idx();
+                self.voyage_start_dist = self.cam.dist;
+                self.voyage = Some(render::voyage::VoyageState::new_in_galaxy(
+                    self.colony.world.theme,
+                    dest.theme,
+                    dest.seed,
+                    self.colony.planet_index + 1,
+                    self.galaxy.planet_pos(current_idx, time),
+                    self.galaxy.planet_pos(dest_idx, time),
+                    dest.name,
+                    Some(dest_idx),
+                ));
+                self.galaxy_mode = false;
+                self.hud.victory_modal_open = false;
+                self.hud.voyage_caption = self.voyage.as_ref().map(|v| v.caption());
             }
         }
         // HUD requests: Home glide / city jump.
@@ -756,6 +871,13 @@ impl App {
         if std::mem::take(&mut self.hud.new_planet) {
             let seed = random_seed();
             self.colony = Colony::new(seed);
+            self.galaxy = render::galaxy::GalaxySystem::generate(
+                seed,
+                self.colony.world.theme,
+                &self.colony.conquered_biomes,
+            );
+            self.galaxy_cam = render::galaxy::GalaxyCamera::default();
+            self.galaxy_mode = false;
             self.hud = HudState::default();
             self.beacons.clear();
             self.rebuild_renderer();
@@ -774,6 +896,13 @@ impl App {
         if let Some(theme) = std::mem::take(&mut self.hud.new_themed_planet) {
             let seed = random_seed();
             self.colony = Colony::new_themed(seed, theme);
+            self.galaxy = render::galaxy::GalaxySystem::generate(
+                seed,
+                self.colony.world.theme,
+                &self.colony.conquered_biomes,
+            );
+            self.galaxy_cam = render::galaxy::GalaxyCamera::default();
+            self.galaxy_mode = false;
             self.hud = HudState::default();
             self.beacons.clear();
             self.rebuild_renderer();
@@ -791,7 +920,8 @@ impl App {
         // ---- M19 Pass B: god-game + save/load requests (consume + clear) ----
         if let Some(opt_tile) = std::mem::take(&mut self.hud.rally_request) {
             let cleared = opt_tile.is_none();
-            let beacon_tile = opt_tile.unwrap_or(self.colony.rally_tile.unwrap_or(self.colony.core_tile));
+            let beacon_tile =
+                opt_tile.unwrap_or(self.colony.rally_tile.unwrap_or(self.colony.core_tile));
             self.colony.set_rally(opt_tile);
             self.note_action(
                 &ActionResult {
@@ -800,12 +930,7 @@ impl App {
                         "Rally Banner cleared".to_string()
                     } else {
                         let t = beacon_tile;
-                        format!(
-                            "Rally Banner placed at {} ({},{})",
-                            t.face.name(),
-                            t.u,
-                            t.v
-                        )
+                        format!("Rally Banner placed at {} ({},{})", t.face.name(), t.u, t.v)
                     },
                     tile: Some(beacon_tile),
                     feed: Some(FeedKind::Road),
@@ -834,7 +959,9 @@ impl App {
                     self.note_action(
                         &ActionResult {
                             executed: true,
-                            label: format!("Cloned bot #{bot_id} -> #{new_id} (Gen {gen_n}) for 6 Planks"),
+                            label: format!(
+                                "Cloned bot #{bot_id} -> #{new_id} (Gen {gen_n}) for 6 Planks"
+                            ),
                             tile: Some(tile),
                             feed: Some(FeedKind::Bot),
                         },
@@ -900,18 +1027,51 @@ impl App {
             let from_theme = self.colony.world.theme;
             let next_idx = self.colony.planet_index + 1;
             self.voyage_start_dist = self.cam.dist;
-            let voyage = render::voyage::VoyageState::new(
-                from_theme,
-                target_theme,
-                seed,
-                next_idx,
-            );
+            let time = render::scene_time(&self.colony);
+            let current_idx = self.galaxy.current_planet_idx();
+            let dest = self
+                .galaxy
+                .planets
+                .iter()
+                .enumerate()
+                .find(|(_, planet)| !planet.colonized && planet.theme == target_theme)
+                .or_else(|| {
+                    self.galaxy
+                        .planets
+                        .iter()
+                        .enumerate()
+                        .find(|(_, planet)| !planet.colonized)
+                })
+                .map(|(idx, planet)| (idx, planet.clone()));
+            let voyage = if let Some((dest_idx, dest)) = dest {
+                render::voyage::VoyageState::new_in_galaxy(
+                    from_theme,
+                    dest.theme,
+                    dest.seed,
+                    next_idx,
+                    self.galaxy.planet_pos(current_idx, time),
+                    self.galaxy.planet_pos(dest_idx, time),
+                    dest.name,
+                    Some(dest_idx),
+                )
+            } else {
+                render::voyage::VoyageState::new(from_theme, target_theme, seed, next_idx)
+            };
             self.hud.victory_modal_open = false;
             self.hud.victory_modal_shown = true;
             self.hud.voyage_caption = Some(voyage.caption());
             self.voyage = Some(voyage);
         }
         self.update_voyage(dt);
+        if self.galaxy_mode
+            && let Some(idx) = self.galaxy_cam.selected_planet
+        {
+            self.galaxy_cam.focus_target =
+                Some(self.galaxy.planet_pos(idx, render::scene_time(&self.colony)));
+        }
+        if self.galaxy_mode {
+            self.galaxy_cam.update(dt);
+        }
         if let Some(sp) = std::mem::take(&mut self.hud.favor_species_request) {
             self.colony.toggle_favor_species(&sp);
             let favored = self.colony.favored_species.as_deref() == Some(sp.as_str());
@@ -948,6 +1108,13 @@ impl App {
             match sim::save::load_colony(&sim::save::default_save_path()) {
                 Ok(loaded) => {
                     self.colony = loaded;
+                    self.galaxy = render::galaxy::GalaxySystem::generate(
+                        self.colony.seed,
+                        self.colony.world.theme,
+                        &self.colony.conquered_biomes,
+                    );
+                    self.galaxy_cam = render::galaxy::GalaxyCamera::default();
+                    self.galaxy_mode = false;
                     self.rebuild_renderer();
                     self.beacons.clear();
                     self.hud.insights_cache = render::hud::InsightsCache::default();
@@ -992,7 +1159,11 @@ impl App {
             self.note_action(
                 &ActionResult {
                     executed: true,
-                    label: format!("Era rotated: {} ({})", self.colony.era.name(), self.colony.era.effect_summary()),
+                    label: format!(
+                        "Era rotated: {} ({})",
+                        self.colony.era.name(),
+                        self.colony.era.effect_summary()
+                    ),
                     tile: Some(self.colony.core_tile),
                     feed: Some(FeedKind::Tech),
                 },
@@ -1017,11 +1188,13 @@ impl App {
             .iter()
             .filter(|b| b.kind == Building::ChargingStation)
             .count();
-        let core_near = self.colony.bots.iter().any(|bot| {
-            sim::pathfinding::heuristic(bot.tile, self.colony.core_tile) <= 4
-        });
-        let charger_level = (charger_count as f32 * 0.25 + if core_near { 0.15 } else { 0.0 })
-            .min(1.0);
+        let core_near = self
+            .colony
+            .bots
+            .iter()
+            .any(|bot| sim::pathfinding::heuristic(bot.tile, self.colony.core_tile) <= 4);
+        let charger_level =
+            (charger_count as f32 * 0.25 + if core_near { 0.15 } else { 0.0 }).min(1.0);
         let charger_hum = if self.hud.speed == 0 {
             0.0
         } else {
@@ -1120,7 +1293,9 @@ impl App {
         {
             renderer.spawn_sparks(tile, scene_t);
         }
-        let Some(renderer) = self.renderer.as_mut() else { return };
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
         let Some(gpu) = self.gpu.as_ref() else { return };
         if (new_minerals > 0 || new_wood > 0)
             && let Some(tile) = self.colony.last_harvest
@@ -1162,6 +1337,7 @@ impl App {
             events: std::mem::take(&mut self.egui_events),
             ..Default::default()
         };
+        self.hud.galaxy_mode = self.galaxy_mode;
         renderer.egui_ctx.begin_pass(raw);
         render::hud::draw(
             &renderer.egui_ctx,
@@ -1169,6 +1345,7 @@ impl App {
             &mut self.hud,
             self.cam.dist,
             self.cam.focus_dir,
+            Some((&self.galaxy, self.galaxy_cam.selected_planet)),
         );
         let out = renderer.egui_ctx.end_pass();
         for (id, deltas) in &out.textures_delta.set {
@@ -1184,7 +1361,8 @@ impl App {
         let surface = gpu.surface.as_ref().expect("surface");
         let current = surface.get_current_texture();
         let st = match current {
-            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+            wgpu::CurrentSurfaceTexture::Success(t)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             _ => return,
         };
         let fb = [st.texture.width().max(1), st.texture.height().max(1)];
@@ -1192,7 +1370,31 @@ impl App {
             size_in_pixels: fb,
             pixels_per_point: ppp,
         };
-        let view = st.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = st
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let transit_cam = self
+            .voyage
+            .as_ref()
+            .filter(|v| v.act() == render::voyage::VoyageAct::Transit)
+            .map(|v| {
+                let (ship_pos, _) = v.transit_pos(v.act_progress());
+                let midpoint = (v.depart_pos + v.dest_pos) * 0.5;
+                render::galaxy::GalaxyCamera {
+                    focus: ship_pos.lerp(midpoint, 0.35),
+                    yaw: 0.65 + v.elapsed * 0.08,
+                    pitch: 0.42,
+                    dist: 210.0,
+                    ..Default::default()
+                }
+            });
+        let galaxy_view = if let Some(cam) = transit_cam.as_ref() {
+            Some((&self.galaxy, cam))
+        } else if self.galaxy_mode {
+            Some((&self.galaxy, &self.galaxy_cam))
+        } else {
+            None
+        };
         renderer.render(
             &mut self.colony,
             &self.cam,
@@ -1202,6 +1404,7 @@ impl App {
             &view,
             fb,
             self.voyage.as_ref(),
+            galaxy_view,
             Some((jobs, desc)),
         );
         gpu.queue.present(st);
@@ -1248,12 +1451,7 @@ impl ApplicationHandler for App {
         self.cam.dist = render::camera::PRESET_SURFACE;
     }
 
-    fn window_event(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        _id: WindowId,
-        event: WindowEvent,
-    ) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::KeyboardInput {
@@ -1275,10 +1473,12 @@ impl ApplicationHandler for App {
                     return;
                 }
                 if key.physical_key == PhysicalKey::Code(KeyCode::Escape) && pressed {
-                    // M16 P2 Esc chain: close cinema/map/overlay dialogs first,
+                    // M16 P2 Esc chain: exit Galaxy Mode, close cinema/map/overlay dialogs first,
                     // then cancel a highway start, clear selection + reset the
                     // tool; quits only when fully idle.
-                    if self.hud.cinema_mode {
+                    if self.galaxy_mode {
+                        self.galaxy_mode = false;
+                    } else if self.hud.cinema_mode {
                         self.hud.cinema_mode = false;
                     } else if self.hud.minimap_fullscreen {
                         self.hud.minimap_fullscreen = false;
@@ -1353,6 +1553,9 @@ impl ApplicationHandler for App {
                             }
                         }
                         PhysicalKey::Code(KeyCode::KeyM) => self.hud.muted = !self.hud.muted,
+                        PhysicalKey::Code(KeyCode::KeyG) if self.voyage.is_none() => {
+                            self.toggle_galaxy_mode();
+                        }
                         // M22 Pass B: F1 cinema / photo mode (hide ALL HUD).
                         PhysicalKey::Code(KeyCode::F1) => {
                             self.hud.cinema_mode = !self.hud.cinema_mode;
@@ -1377,26 +1580,46 @@ impl ApplicationHandler for App {
                 let dx = x - self.mouse_pos.x;
                 let dy = y - self.mouse_pos.y;
                 self.mouse_pos = LogicalPosition::new(x, y);
-                if self.right_down {
-                    self.cam.orbit(dx as f32, dy as f32);
-                }
-                // Primary mouse drag: in Inspect mode (or zoomed out to the
-                // orbit view), drag turns the 360° globe smoothly under the cursor;
-                // in sculpt modes, drag continues flatten/add painting.
-                if self.left_down && !self.left_started_over_hud {
-                    let zoom_out = render::camera::focus_blend(self.cam.dist) >= 0.5;
-                    if zoom_out || self.hud.tool == Tool::Inspect {
+                let over_hud = self
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|r| r.egui_ctx.egui_wants_pointer_input());
+                if self.galaxy_mode && self.voyage.is_none() {
+                    if !over_hud && self.right_down {
+                        self.galaxy_cam.orbit(dx as f32, dy as f32);
+                    }
+                    if self.left_down && !self.left_started_over_hud && !over_hud {
                         let dpx = x - self.left_press_pos.x;
                         let dpy = y - self.left_press_pos.y;
                         if !self.left_dragged && (dpx * dpx + dpy * dpy) >= 25.0 {
                             self.left_dragged = true;
                         }
                         if self.left_dragged {
-                            self.hud.follow_ai = false;
-                            self.cam.drag_globe(dx as f32, dy as f32);
+                            self.galaxy_cam.orbit(dx as f32, dy as f32);
                         }
-                    } else {
-                        self.sculpt_drag();
+                    }
+                } else {
+                    if self.right_down {
+                        self.cam.orbit(dx as f32, dy as f32);
+                    }
+                    // Primary mouse drag: in Inspect mode (or zoomed out to the
+                    // orbit view), drag turns the 360° globe smoothly under the cursor;
+                    // in sculpt modes, drag continues flatten/add painting.
+                    if self.left_down && !self.left_started_over_hud {
+                        let zoom_out = render::camera::focus_blend(self.cam.dist) >= 0.5;
+                        if zoom_out || self.hud.tool == Tool::Inspect {
+                            let dpx = x - self.left_press_pos.x;
+                            let dpy = y - self.left_press_pos.y;
+                            if !self.left_dragged && (dpx * dpx + dpy * dpy) >= 25.0 {
+                                self.left_dragged = true;
+                            }
+                            if self.left_dragged {
+                                self.hud.follow_ai = false;
+                                self.cam.drag_globe(dx as f32, dy as f32);
+                            }
+                        } else {
+                            self.sculpt_drag();
+                        }
                     }
                 }
                 // egui works in LOGICAL points — divide the physical cursor
@@ -1412,9 +1635,7 @@ impl ApplicationHandler for App {
                     y as f32 / ppp,
                 )));
             }
-            WindowEvent::MouseInput {
-                button, state, ..
-            } => {
+            WindowEvent::MouseInput { button, state, .. } => {
                 let pressed = state == ElementState::Pressed;
                 if button == winit::event::MouseButton::Right {
                     self.right_down = pressed;
@@ -1437,7 +1658,11 @@ impl ApplicationHandler for App {
                         self.left_dragged = false;
                         self.left_started_over_hud = over_hud;
                         // Immediate sculpt/build press when a non-Inspect tool is active on surface.
-                        if !over_hud && !zoom_out && self.hud.tool != Tool::Inspect {
+                        if !over_hud
+                            && !self.galaxy_mode
+                            && !zoom_out
+                            && self.hud.tool != Tool::Inspect
+                        {
                             self.sculpt_press();
                         }
                     } else {
@@ -1446,9 +1671,13 @@ impl ApplicationHandler for App {
                         if self.left_down
                             && !self.left_started_over_hud
                             && !self.left_dragged
-                            && (zoom_out || self.hud.tool == Tool::Inspect)
+                            && !over_hud
                         {
-                            self.sculpt_press();
+                            if self.galaxy_mode {
+                                self.pick_galaxy_planet();
+                            } else if zoom_out || self.hud.tool == Tool::Inspect {
+                                self.sculpt_press();
+                            }
                         }
                         self.left_down = false;
                         self.left_dragged = false;
@@ -1479,9 +1708,28 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::PixelDelta(p) => p.y as f32,
                     MouseScrollDelta::LineDelta(_, y) => y * 40.0,
                 };
-                // ONE continuous logarithmic zoom chain (16 .. 260):
-                // Surface building -> full 360° voxel planet in orbit.
-                self.cam.zoom(-dy);
+                if self.voyage.is_none() {
+                    if !self.galaxy_mode {
+                        if dy < 0.0 && self.cam.dist >= render::camera::DIST_MAX - 1.5 {
+                            self.galaxy_mode = true;
+                            self.galaxy_cam.dist = 360.0;
+                            self.galaxy_cam.focus_target = Some(Vec3::ZERO);
+                        } else {
+                            self.cam.zoom(-dy);
+                        }
+                    } else {
+                        self.galaxy_cam.zoom((-dy * 0.002).exp());
+                        if dy > 0.0
+                            && self.galaxy_cam.dist <= 62.0
+                            && self.galaxy_cam.selected_planet.is_none_or(|idx| {
+                                idx == self.galaxy.current_planet_idx()
+                            })
+                        {
+                            self.galaxy_mode = false;
+                            self.cam.dist = 210.0;
+                        }
+                    }
+                }
             }
             WindowEvent::Resized(sz) => {
                 self.size = [sz.width.max(1), sz.height.max(1)];
@@ -1527,16 +1775,22 @@ impl ApplicationHandler for App {
             }
         }
         if fwd != 0.0 || rgt != 0.0 {
-            // M11: panning politely pauses [Follow AI].
-            if self.hud.follow_ai {
-                self.hud.follow_ai = false;
-            }
-            if render::camera::focus_blend(self.cam.dist) >= 0.5 {
-                // Space-mode WASD orbits the planet — A/D yaw HORIZONTALLY,
-                // W/S tilts pitch.
-                self.cam.rotate(-rgt * 1.6 * dt, fwd * 1.2 * dt);
+            if self.galaxy_mode && self.voyage.is_none() {
+                self.galaxy_cam.yaw -= rgt * 1.6 * dt;
+                self.galaxy_cam.pitch =
+                    (self.galaxy_cam.pitch + fwd * 1.2 * dt).clamp(0.18, 1.35);
             } else {
-                self.cam.pan(fwd, rgt, dt);
+                // M11: panning politely pauses [Follow AI].
+                if self.hud.follow_ai {
+                    self.hud.follow_ai = false;
+                }
+                if render::camera::focus_blend(self.cam.dist) >= 0.5 {
+                    // Space-mode WASD orbits the planet — A/D yaw HORIZONTALLY,
+                    // W/S tilts pitch.
+                    self.cam.rotate(-rgt * 1.6 * dt, fwd * 1.2 * dt);
+                } else {
+                    self.cam.pan(fwd, rgt, dt);
+                }
             }
         }
         if rot != 0.0 {
@@ -1560,12 +1814,14 @@ impl ApplicationHandler for App {
                     && self.colony.tick_count.is_multiple_of(8)
                 {
                     let decision = match self.hud.play_mode {
-                        PlayMode::SimOptimal => ai::strategy::OptimalAgent::decide_filtered_with_reason(
-                            &self.colony,
-                            self.hud.auto_build,
-                            self.hud.auto_roads,
-                            self.hud.auto_recruit,
-                        ),
+                        PlayMode::SimOptimal => {
+                            ai::strategy::OptimalAgent::decide_filtered_with_reason(
+                                &self.colony,
+                                self.hud.auto_build,
+                                self.hud.auto_roads,
+                                self.hud.auto_recruit,
+                            )
+                        }
                         PlayMode::Manual => ai::strategy::OptimalDecision {
                             action: GameAction::Wait,
                             reason: String::new(),
@@ -1676,17 +1932,53 @@ fn render_test() {
     let frames = [
         // 1. dist 36: crisp voxel surface — ColonyCore, roads, bots,
         //    trees, micro-texture & AO.
-        FrameSpec { name: "zoom_01_close_36", yaw: 0.95, pitch: 0.66, dist: 36.0, space: false },
+        FrameSpec {
+            name: "zoom_01_close_36",
+            yaw: 0.95,
+            pitch: 0.66,
+            dist: 36.0,
+            space: false,
+        },
         // 2. dist 90: wide continent curving over the 360° sphere.
-        FrameSpec { name: "zoom_02_mid_90", yaw: 0.75, pitch: 0.72, dist: 90.0, space: false },
+        FrameSpec {
+            name: "zoom_02_mid_90",
+            yaw: 0.75,
+            pitch: 0.72,
+            dist: 90.0,
+            space: false,
+        },
         // 3. dist 150: horizon view — the voxel sphere's limb against space.
-        FrameSpec { name: "zoom_03_horizon_150", yaw: 0.542, pitch: 0.80, dist: 150.0, space: false },
+        FrameSpec {
+            name: "zoom_03_horizon_150",
+            yaw: 0.542,
+            pitch: 0.80,
+            dist: 150.0,
+            space: false,
+        },
         // 4. dist 220: full curved planet — clouds + halo, no artifacts.
-        FrameSpec { name: "zoom_04_blend_220", yaw: 0.62, pitch: 0.90, dist: 220.0, space: false },
+        FrameSpec {
+            name: "zoom_04_blend_220",
+            yaw: 0.62,
+            pitch: 0.90,
+            dist: 220.0,
+            space: false,
+        },
         // 5. dist 260 (DIST_MAX): the ENTIRE 360° voxel planet in orbit.
-        FrameSpec { name: "zoom_05_globe_260", yaw: 0.7, pitch: 0.95, dist: 260.0, space: true },
+        FrameSpec {
+            name: "zoom_05_globe_260",
+            yaw: 0.7,
+            pitch: 0.95,
+            dist: 260.0,
+            space: true,
+        },
         // 6. Beacon showcase: pulsing action beacons on the surface.
-        FrameSpec { name: "zoom_06_beacons_40", yaw: 0.8, pitch: 0.72, dist: 40.0, space: false },
+        FrameSpec {
+            name: "zoom_06_beacons_40",
+            yaw: 0.8,
+            pitch: 0.72,
+            dist: 40.0,
+            space: false,
+        },
     ];
 
     std::fs::create_dir_all("screenshots").expect("screenshots dir");
@@ -1695,10 +1987,26 @@ fn render_test() {
         // Beacons for the showcase frame (fresh, all colors).
         renderer.beacons = if f.name.contains("beacons") {
             vec![
-                ActionBeacon { tile: step_tile(core, 2, 0), kind: FeedKind::Build, born_tick: colony.tick_count },
-                ActionBeacon { tile: step_tile(core, -2, 1), kind: FeedKind::Bot, born_tick: colony.tick_count },
-                ActionBeacon { tile: step_tile(core, 0, -2), kind: FeedKind::Road, born_tick: colony.tick_count },
-                ActionBeacon { tile: step_tile(core, 3, 2), kind: FeedKind::Tech, born_tick: colony.tick_count },
+                ActionBeacon {
+                    tile: step_tile(core, 2, 0),
+                    kind: FeedKind::Build,
+                    born_tick: colony.tick_count,
+                },
+                ActionBeacon {
+                    tile: step_tile(core, -2, 1),
+                    kind: FeedKind::Bot,
+                    born_tick: colony.tick_count,
+                },
+                ActionBeacon {
+                    tile: step_tile(core, 0, -2),
+                    kind: FeedKind::Road,
+                    born_tick: colony.tick_count,
+                },
+                ActionBeacon {
+                    tile: step_tile(core, 3, 2),
+                    kind: FeedKind::Tech,
+                    born_tick: colony.tick_count,
+                },
             ]
         } else {
             Vec::new()
@@ -1711,7 +2019,18 @@ fn render_test() {
             ..Default::default()
         };
         let view = color.create_view(&wgpu::TextureViewDescriptor::default());
-        renderer.render(&mut colony, &cam, 0.0, render::hud::SunMode::Day, true, &view, size, None, None);
+        renderer.render(
+            &mut colony,
+            &cam,
+            0.0,
+            render::hud::SunMode::Day,
+            true,
+            &view,
+            size,
+            None,
+            None,
+            None,
+        );
         renderer.readback_copy(&color, &staging, size);
 
         // Map + stats + PNG.
@@ -1721,7 +2040,11 @@ fn render_test() {
         gpu.device
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("device poll");
-        let pixels: Vec<u8> = staging.slice(..).get_mapped_range().expect("mapped").to_vec();
+        let pixels: Vec<u8> = staging
+            .slice(..)
+            .get_mapped_range()
+            .expect("mapped")
+            .to_vec();
         staging.unmap();
 
         // BGRA -> RGBA + luminance stats.
@@ -1733,7 +2056,10 @@ fn render_test() {
             rgba[i + 1] = pixels[i + 1];
             rgba[i + 2] = pixels[i];
             rgba[i + 3] = 255;
-            let l = (0.2126 * rgba[i] as f64 + 0.7152 * rgba[i + 1] as f64 + 0.0722 * rgba[i + 2] as f64) / 255.0;
+            let l = (0.2126 * rgba[i] as f64
+                + 0.7152 * rgba[i + 1] as f64
+                + 0.0722 * rgba[i + 2] as f64)
+                / 255.0;
             sum += l;
             sumsq += l * l;
         }
@@ -1753,8 +2079,110 @@ fn render_test() {
         .expect("save png");
         saved += 1;
     }
+
+    let galaxy_sys = render::galaxy::GalaxySystem::generate(
+        SEED,
+        colony.world.theme,
+        &colony.conquered_biomes,
+    );
+    let time = render::scene_time(&colony);
+    let current_theme = colony.world.theme;
+    let mut save_galaxy_frame = |name: &'static str,
+                                galaxy_cam: &render::galaxy::GalaxyCamera,
+                                voyage: Option<&render::voyage::VoyageState>| {
+        let view = color.create_view(&wgpu::TextureViewDescriptor::default());
+        renderer.render(
+            &mut colony,
+            &OrbitCamera::default(),
+            0.0,
+            render::hud::SunMode::Day,
+            true,
+            &view,
+            size,
+            voyage,
+            Some((&galaxy_sys, galaxy_cam)),
+            None,
+        );
+        renderer.readback_copy(&color, &staging, size);
+        staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("device poll");
+        let pixels: Vec<u8> = staging
+            .slice(..)
+            .get_mapped_range()
+            .expect("mapped")
+            .to_vec();
+        staging.unmap();
+
+        let mut rgba = vec![0u8; pixels.len()];
+        let mut sum = 0f64;
+        let mut sumsq = 0f64;
+        for i in (0..pixels.len()).step_by(4) {
+            rgba[i] = pixels[i + 2];
+            rgba[i + 1] = pixels[i + 1];
+            rgba[i + 2] = pixels[i];
+            rgba[i + 3] = 255;
+            let l = (0.2126 * rgba[i] as f64
+                + 0.7152 * rgba[i + 1] as f64
+                + 0.0722 * rgba[i + 2] as f64)
+                / 255.0;
+            sum += l;
+            sumsq += l * l;
+        }
+        let n = (pixels.len() / 4) as f64;
+        let mean = sum / n;
+        let std = (sumsq / n - mean * mean).max(0.0).sqrt();
+        println!("[render-test] {name}: mean={mean:.3} std={std:.3}");
+        assert!(mean > 0.01, "{name}: black frame (mean {mean})");
+        assert!(std > 0.02, "{name}: flat frame (std {std})");
+        image::save_buffer(
+            format!("screenshots/{name}.png"),
+            &rgba,
+            size[0],
+            size[1],
+            image::ExtendedColorType::Rgba8,
+        )
+        .expect("save png");
+        saved += 1;
+    };
+
+    let galaxy_cam = render::galaxy::GalaxyCamera {
+        yaw: 0.65,
+        pitch: 0.72,
+        dist: 440.0,
+        selected_planet: Some(1),
+        ..Default::default()
+    };
+    save_galaxy_frame("galaxy_view", &galaxy_cam, None);
+
+    let dest = &galaxy_sys.planets[1];
+    let mut transit_voyage = render::voyage::VoyageState::new_in_galaxy(
+        current_theme,
+        dest.theme,
+        dest.seed,
+        1,
+        galaxy_sys.planet_pos(0, time),
+        galaxy_sys.planet_pos(1, time),
+        dest.name.clone(),
+        Some(1),
+    );
+    transit_voyage.elapsed = 4.25;
+    let (ship_pos, _) = transit_voyage.transit_pos(transit_voyage.act_progress());
+    let midpoint = (transit_voyage.depart_pos + transit_voyage.dest_pos) * 0.5;
+    let transit_cam = render::galaxy::GalaxyCamera {
+        focus: ship_pos.lerp(midpoint, 0.35),
+        yaw: 0.65 + transit_voyage.elapsed * 0.08,
+        pitch: 0.42,
+        dist: 210.0,
+        ..Default::default()
+    };
+    save_galaxy_frame("voyage_transit", &transit_cam, Some(&transit_voyage));
+
     println!("[render-test] OK: {saved} PNGs in ./screenshots/");
-    assert_eq!(saved, 6);
+    assert_eq!(saved, 8);
 }
 
 // ------------------------------------------------------------------ playtest
@@ -1809,7 +2237,14 @@ fn save_hud_frame(
     };
     // Warmup pass: egui 0.38 resolves window layouts with a one-frame delay.
     renderer.egui_ctx.begin_pass(raw.clone());
-    render::hud::draw(&renderer.egui_ctx, colony, st, cam.dist, cam.focus_dir);
+    render::hud::draw(
+        &renderer.egui_ctx,
+        colony,
+        st,
+        cam.dist,
+        cam.focus_dir,
+        None,
+    );
     let warm = renderer.egui_ctx.end_pass();
     for (id, deltas) in &warm.textures_delta.set {
         for d in deltas {
@@ -1820,9 +2255,20 @@ fn save_hud_frame(
     }
 
     renderer.egui_ctx.begin_pass(raw);
-    render::hud::draw(&renderer.egui_ctx, colony, st, cam.dist, cam.focus_dir);
+    render::hud::draw(
+        &renderer.egui_ctx,
+        colony,
+        st,
+        cam.dist,
+        cam.focus_dir,
+        None,
+    );
     let out = renderer.egui_ctx.end_pass();
-    let noop_ct = out.shapes.iter().filter(|s| matches!(s.shape, egui::epaint::Shape::Noop)).count();
+    let noop_ct = out
+        .shapes
+        .iter()
+        .filter(|s| matches!(s.shape, egui::epaint::Shape::Noop))
+        .count();
     for (id, deltas) in &out.textures_delta.set {
         for d in deltas {
             renderer
@@ -1832,13 +2278,27 @@ fn save_hud_frame(
     }
     let n_shapes = out.shapes.len();
     let jobs = renderer.egui_ctx.tessellate(out.shapes, ppp);
-    eprintln!("[hud dbg] {name}: shapes={n_shapes} noop={noop_ct} prims={}", jobs.len());
+    eprintln!(
+        "[hud dbg] {name}: shapes={n_shapes} noop={noop_ct} prims={}",
+        jobs.len()
+    );
     let desc = egui_wgpu::ScreenDescriptor {
         size_in_pixels: size,
         pixels_per_point: ppp,
     };
     let view = color.create_view(&wgpu::TextureViewDescriptor::default());
-    renderer.render(colony, cam, _night, st.effective_sun_mode(), st.fog_of_war, &view, size, None, Some((jobs, desc)));
+    renderer.render(
+        colony,
+        cam,
+        _night,
+        st.effective_sun_mode(),
+        st.fog_of_war,
+        &view,
+        size,
+        None,
+        None,
+        Some((jobs, desc)),
+    );
     renderer.readback_copy(color, staging, size);
 
     staging
@@ -1847,7 +2307,11 @@ fn save_hud_frame(
     gpu.device
         .poll(wgpu::PollType::wait_indefinitely())
         .expect("device poll");
-    let pixels: Vec<u8> = staging.slice(..).get_mapped_range().expect("mapped").to_vec();
+    let pixels: Vec<u8> = staging
+        .slice(..)
+        .get_mapped_range()
+        .expect("mapped")
+        .to_vec();
     staging.unmap();
 
     // BGRA -> RGBA + luminance stats.
@@ -1859,7 +2323,9 @@ fn save_hud_frame(
         rgba[i + 1] = pixels[i + 1];
         rgba[i + 2] = pixels[i];
         rgba[i + 3] = 255;
-        let l = (0.2126 * rgba[i] as f64 + 0.7152 * rgba[i + 1] as f64 + 0.0722 * rgba[i + 2] as f64) / 255.0;
+        let l =
+            (0.2126 * rgba[i] as f64 + 0.7152 * rgba[i + 1] as f64 + 0.0722 * rgba[i + 2] as f64)
+                / 255.0;
         sum += l;
         sumsq += l * l;
     }
@@ -1904,7 +2370,14 @@ fn playtest() {
     {
         use std::collections::HashMap;
         let mut band: HashMap<&'static str, u64> = HashMap::new();
-        for face in [Face::PosY, Face::NegY, Face::PosX, Face::NegX, Face::PosZ, Face::NegZ] {
+        for face in [
+            Face::PosY,
+            Face::NegY,
+            Face::PosX,
+            Face::NegX,
+            Face::PosZ,
+            Face::NegZ,
+        ] {
             for v in 0..64u32 {
                 for u in 0..64u32 {
                     let t = TileCoord::new(face, u, v);
@@ -1930,8 +2403,14 @@ fn playtest() {
         for k in ["ocean", "beach", "grass", "rock", "snow"] {
             assert!(band.get(k).copied().unwrap_or(0) > 0, "band missing: {k}");
         }
-        assert!(band.get("Wood").copied().unwrap_or(0) > 50, "forest missing");
-        assert!(band.get("Stone").copied().unwrap_or(0) > 20, "boulders missing");
+        assert!(
+            band.get("Wood").copied().unwrap_or(0) > 50,
+            "forest missing"
+        );
+        assert!(
+            band.get("Stone").copied().unwrap_or(0) > 20,
+            "boulders missing"
+        );
         println!("[playtest] 2. surface census: {band:?}");
     }
 
@@ -1942,7 +2421,11 @@ fn playtest() {
         let origin = surface_pos_for(core, 24) + up * 14.0;
         let hit = raycast(&colony.world, origin, -up, 64.0).expect("ray hits the plateau");
         assert_eq!(hit.tile, core, "plateau centre pick: {:?}", hit.tile);
-        assert!(hit.normal.dot(up) > 0.99, "outward normal: {:?}", hit.normal);
+        assert!(
+            hit.normal.dot(up) > 0.99,
+            "outward normal: {:?}",
+            hit.normal
+        );
         // A ray from off-plateau lands on a neighbouring tile (prev != hit).
         let off = step_tile(core, 6, 0);
         let o2 = surface_pos_for(off, 24) + tile_normal(off) * 10.0;
@@ -1978,7 +2461,9 @@ fn playtest() {
         // elevation (all four neighbours are dry h=7 ground).
         tun_tile = step_tile(core, 4, 4);
         for (du, dv) in [(5i32, 4i32), (4, 5)] {
-            colony.world.set_height(step_tile(tun_tile, du, dv), LANDING_H);
+            colony
+                .world
+                .set_height(step_tile(tun_tile, du, dv), LANDING_H);
         }
         assert!(r#terraform::tunnel(&mut colony, tun_tile));
         let floor = r#terraform::tunnel_floor_h(&colony, tun_tile);
@@ -2037,13 +2522,24 @@ fn playtest() {
         colony.tick();
     }
     let (mined1, stone1, ingot1) = census(&colony);
-    assert!(mined1 > mined0, "no surface harvesting: {mined0} -> {mined1}");
+    assert!(
+        mined1 > mined0,
+        "no surface harvesting: {mined0} -> {mined1}"
+    );
     assert!(stone1 >= stone0, "stone stable: {stone0} -> {stone1}");
     assert!(ingot1 > ingot0, "no ingots smelted: {ingot0} -> {ingot1}");
     // M17 P2: all three queued blueprints executed during the 250 ticks —
     // Cut dug to h=6, Fill raised to h=8, Tunnel bored at floor h=7.
-    assert_eq!(colony.world.height(cut_tile), 6, "cut blueprint not executed");
-    assert_eq!(colony.world.height(fill_tile), 8, "fill blueprint not executed");
+    assert_eq!(
+        colony.world.height(cut_tile),
+        6,
+        "cut blueprint not executed"
+    );
+    assert_eq!(
+        colony.world.height(fill_tile),
+        8,
+        "fill blueprint not executed"
+    );
     assert_eq!(
         colony.tunnels.get(&tun_tile),
         Some(&LANDING_H),
@@ -2054,7 +2550,12 @@ fn playtest() {
     );
 
     // 8. Tech tree to AetherPower; IronPick progression; aether chain.
-    for t in [Tech::Metallurgy, Tech::Logistics, Tech::BioEngineering, Tech::AetherPower] {
+    for t in [
+        Tech::Metallurgy,
+        Tech::Logistics,
+        Tech::BioEngineering,
+        Tech::AetherPower,
+    ] {
         colony.tech.add_science(t.cost());
     }
     // Seed the aether end of the chain: refinery + crystal storage + ore.
@@ -2062,14 +2563,30 @@ fn playtest() {
     colony.stockpile.add(Resource::AetherCrystal, 4);
     colony.stockpile.add(Resource::StoneBrick, 20);
     colony.stockpile.add(Resource::Planks, 12);
-    assert!(pt_place(&mut colony, Building::OreStorage, core), "place OreStorage");
-    assert!(pt_place(&mut colony, Building::CrystalStorage, core), "place CrystalStorage");
-    assert!(pt_place(&mut colony, Building::AetherRefinery, core), "place AetherRefinery");
+    assert!(
+        pt_place(&mut colony, Building::OreStorage, core),
+        "place OreStorage"
+    );
+    assert!(
+        pt_place(&mut colony, Building::CrystalStorage, core),
+        "place CrystalStorage"
+    );
+    assert!(
+        pt_place(&mut colony, Building::AetherRefinery, core),
+        "place AetherRefinery"
+    );
     for _ in 0..50 {
         colony.tick();
     }
-    assert_eq!(colony.tools.effective(), 3, "IronPick expected (Workshop chain)");
-    assert!(tools::ToolInventory::can_mine(3, Block::AetherCore), "T3 must mine AetherCore");
+    assert_eq!(
+        colony.tools.effective(),
+        3,
+        "IronPick expected (Workshop chain)"
+    );
+    assert!(
+        tools::ToolInventory::can_mine(3, Block::AetherCore),
+        "T3 must mine AetherCore"
+    );
     // Seed an AetherCore surface node near the colony + a Miner beside it.
     let ae_tile = step_tile(core, 8, 8);
     colony.world.add_node(voxel::SurfaceNode {
@@ -2098,19 +2615,37 @@ fn playtest() {
     colony.stockpile.add(Resource::Planks, 40);
     colony.stockpile.add(Resource::StoneBrick, 40);
     colony.stockpile.add(Resource::IronIngot, 24);
-    assert!(pt_place(&mut colony, Building::CityHub, core), "place CityHub 1");
-    assert!(pt_place(&mut colony, Building::CityHub, core), "place CityHub 2");
+    assert!(
+        pt_place(&mut colony, Building::CityHub, core),
+        "place CityHub 1"
+    );
+    assert!(
+        pt_place(&mut colony, Building::CityHub, core),
+        "place CityHub 2"
+    );
     for _ in 0..120 {
         colony.tick();
     }
-    assert!(colony.cities().len() >= 3, "multi-city: {}", colony.cities().len());
-    assert!(pt_place(&mut colony, Building::ChargingStation, core), "place Charger");
-    println!("[playtest] 9. multi-city: {} cities + charger", colony.cities().len());
+    assert!(
+        colony.cities().len() >= 3,
+        "multi-city: {}",
+        colony.cities().len()
+    );
+    assert!(
+        pt_place(&mut colony, Building::ChargingStation, core),
+        "place Charger"
+    );
+    println!(
+        "[playtest] 9. multi-city: {} cities + charger",
+        colony.cities().len()
+    );
 
     // 10. M21 Age V Starship Program: PlanetaryUnity + Orbital Rocketry
     //     -> Launchpad -> bot-built stages 2-4 -> LIFTOFF; quest 10
     //     completes and the champion crew deploys onto a fresh planet.
-    colony.tech.add_science(Tech::PlanetaryUnity.cost() + Tech::OrbitalRocketry.cost());
+    colony
+        .tech
+        .add_science(Tech::PlanetaryUnity.cost() + Tech::OrbitalRocketry.cost());
     for (r, n) in [
         (Resource::Planks, 40),
         (Resource::StoneBrick, 40),
@@ -2129,14 +2664,21 @@ fn playtest() {
     }
     assert_eq!(colony.starship_stage, 1, "launchpad foundation not built");
     for stage in 2..=4u8 {
-        assert_eq!(colony.queue_rocket_stage(), Ok(stage), "queue stage {stage}");
+        assert_eq!(
+            colony.queue_rocket_stage(),
+            Ok(stage),
+            "queue stage {stage}"
+        );
         for _ in 0..400 {
             colony.tick();
             if colony.starship_stage >= stage {
                 break;
             }
         }
-        assert!(colony.starship_stage >= stage, "stage {stage} not assembled");
+        assert!(
+            colony.starship_stage >= stage,
+            "stage {stage} not assembled"
+        );
     }
     assert!(colony.can_launch_starship());
     let crew = colony.launch_starship().expect("liftoff");
@@ -2170,9 +2712,7 @@ fn playtest() {
     // 11. Continuous zoom chain: focus blend + space alpha rise
     //     monotonically; the voxel planet is drawn at EVERY altitude.
     {
-        use render::camera::{
-            DIST_MAX, PRESET_GLOBE, PRESET_SURFACE, focus_blend, space_alpha,
-        };
+        use render::camera::{DIST_MAX, PRESET_GLOBE, PRESET_SURFACE, focus_blend, space_alpha};
         let mut prev_f = -1.0;
         let mut prev_s = -1.0;
         for d in [PRESET_SURFACE, 90.0, 150.0, PRESET_GLOBE, DIST_MAX] {
@@ -2183,7 +2723,10 @@ fn playtest() {
             prev_s = s;
         }
         assert_eq!(focus_blend(PRESET_SURFACE), 0.0);
-        assert!(focus_blend(PRESET_GLOBE) > 0.0, "planetary orbit blend engaging");
+        assert!(
+            focus_blend(PRESET_GLOBE) > 0.0,
+            "planetary orbit blend engaging"
+        );
         assert!(space_alpha(PRESET_SURFACE) < 0.05, "surface = atmosphere");
         assert!(space_alpha(DIST_MAX) > 0.9, "full orbit = deep space");
         println!(
@@ -2230,12 +2773,28 @@ fn playtest() {
         ..Default::default()
     };
     save_hud_frame(
-        &mut renderer, &gpu, &mut colony, &mut st, &mut cam, 0.0,
-        size, &color, &staging, "playtest_surface",
+        &mut renderer,
+        &gpu,
+        &mut colony,
+        &mut st,
+        &mut cam,
+        0.0,
+        size,
+        &color,
+        &staging,
+        "playtest_surface",
     );
     save_hud_frame(
-        &mut renderer, &gpu, &mut colony, &mut st, &mut cam, 0.0,
-        size, &color, &staging, "playtest_surface",
+        &mut renderer,
+        &gpu,
+        &mut colony,
+        &mut st,
+        &mut cam,
+        0.0,
+        size,
+        &color,
+        &staging,
+        "playtest_surface",
     );
 
     // 13. Full 360° voxel planet frame from orbit (DIST_MAX).
@@ -2246,12 +2805,28 @@ fn playtest() {
         ..Default::default()
     };
     save_hud_frame(
-        &mut renderer, &gpu, &mut colony, &mut st, &mut gcam, 0.0,
-        size, &color, &staging, "playtest_globe",
+        &mut renderer,
+        &gpu,
+        &mut colony,
+        &mut st,
+        &mut gcam,
+        0.0,
+        size,
+        &color,
+        &staging,
+        "playtest_globe",
     );
     save_hud_frame(
-        &mut renderer, &gpu, &mut colony, &mut st, &mut gcam, 0.0,
-        size, &color, &staging, "playtest_globe",
+        &mut renderer,
+        &gpu,
+        &mut colony,
+        &mut st,
+        &mut gcam,
+        0.0,
+        size,
+        &color,
+        &staging,
+        "playtest_globe",
     );
 
     // 14. M11: Civ Score + AI Strategy card (Optimal agent plays the LIVE
@@ -2282,7 +2857,11 @@ fn playtest() {
                         },
                     );
                     st15.feed.truncate(6);
-                    beacons.push(ActionBeacon { tile, kind, born_tick: colony.tick_count });
+                    beacons.push(ActionBeacon {
+                        tile,
+                        kind,
+                        born_tick: colony.tick_count,
+                    });
                 }
             }
             colony.tick();
@@ -2295,9 +2874,16 @@ fn playtest() {
             base.total,
             fin.total
         );
-        assert!(colony.bots.len() > 4, "no bot growth: {}", colony.bots.len());
         assert!(
-            colony.buildings.iter().any(|b| b.kind != Building::ColonyCore),
+            colony.bots.len() > 4,
+            "no bot growth: {}",
+            colony.bots.len()
+        );
+        assert!(
+            colony
+                .buildings
+                .iter()
+                .any(|b| b.kind != Building::ColonyCore),
             "no AI buildings placed"
         );
         assert!(
@@ -2312,22 +2898,54 @@ fn playtest() {
         renderer.beacons = beacons.clone();
         // Screenshot: spectator mode with the live Civ Score card + feed.
         save_hud_frame(
-            &mut renderer, &gpu, &mut colony, &mut st15, &mut cam, 0.0,
-            size, &color, &staging, "playtest_sim_mode",
+            &mut renderer,
+            &gpu,
+            &mut colony,
+            &mut st15,
+            &mut cam,
+            0.0,
+            size,
+            &color,
+            &staging,
+            "playtest_sim_mode",
         );
         save_hud_frame(
-            &mut renderer, &gpu, &mut colony, &mut st15, &mut cam, 0.0,
-            size, &color, &staging, "playtest_sim_mode",
+            &mut renderer,
+            &gpu,
+            &mut colony,
+            &mut st15,
+            &mut cam,
+            0.0,
+            size,
+            &color,
+            &staging,
+            "playtest_sim_mode",
         );
         // M16 P2: screenshot with the full Colony Overview dialog open.
         st15.overview_open = true;
         save_hud_frame(
-            &mut renderer, &gpu, &mut colony, &mut st15, &mut cam, 0.0,
-            size, &color, &staging, "playtest_overview",
+            &mut renderer,
+            &gpu,
+            &mut colony,
+            &mut st15,
+            &mut cam,
+            0.0,
+            size,
+            &color,
+            &staging,
+            "playtest_overview",
         );
         save_hud_frame(
-            &mut renderer, &gpu, &mut colony, &mut st15, &mut cam, 0.0,
-            size, &color, &staging, "playtest_overview",
+            &mut renderer,
+            &gpu,
+            &mut colony,
+            &mut st15,
+            &mut cam,
+            0.0,
+            size,
+            &color,
+            &staging,
+            "playtest_overview",
         );
         println!(
             "[playtest] 14. M11 civ score {} -> {} (bots {}, beacons {}, feed {})",

@@ -84,16 +84,20 @@ fn star_layer(dir : vec3<f32>, scale : f32, density : f32, time : f32) -> vec3<f
     if h1 > density {
         return vec3<f32>(0.0);
     }
-    // Star center jittered inside the cell; bright point with soft falloff.
+    // Star center jittered inside the cell; tight pinpoint falloff.
     let c = id + vec3<f32>(0.5) + (vec3<f32>(h2, h3, h1) - 0.5) * 0.72;
     let d = length(p - c);
-    let tw = 0.65 + 0.35 * sin(time * (1.2 + h1 * 3.0) + h2 * 40.0);
-    let b = smoothstep(0.30, 0.0, d) * tw;
-    // Spectral tint: warm dwarfs <-> blue giants.
-    let warm = vec3<f32>(1.0, 0.78, 0.55);
-    let cool = vec3<f32>(0.72, 0.84, 1.0);
-    let tint = mix(warm, cool, h3);
-    return tint * b * (0.7 + h2 * 0.9);
+    let tw = 0.72 + 0.28 * sin(time * (1.2 + h1 * 3.0) + h2 * 40.0);
+    let b = pow(smoothstep(0.11, 0.0, d), 2.2) * tw;
+    // Blue-white, crisp white, warm gold, and soft amber spectral classes.
+    let blue = vec3<f32>(0.58, 0.74, 1.0);
+    let white = vec3<f32>(1.0, 0.98, 0.92);
+    let gold = vec3<f32>(1.0, 0.76, 0.38);
+    let amber = vec3<f32>(1.0, 0.58, 0.25);
+    var tint = mix(blue, white, smoothstep(0.0, 0.42, h3));
+    tint = mix(tint, gold, smoothstep(0.42, 0.72, h3));
+    tint = mix(tint, amber, smoothstep(0.72, 1.0, h3));
+    return tint * b * (0.8 + h2 * 1.25);
 }
 
 // Soft cosmic nebula: two fbm bands, magenta/teal, slow drift.
@@ -106,6 +110,35 @@ fn nebula(dir : vec3<f32>, time : f32) -> vec3<f32> {
     let c1 = vec3<f32>(0.42, 0.16, 0.58); // magenta-purple
     let c2 = vec3<f32>(0.10, 0.30, 0.55); // deep teal-blue
     return c1 * m1 * 0.16 + c2 * m2 * 0.13;
+}
+
+// Deep-space spiral galaxy in a tilted galactic frame. The luminous plane,
+// warm core, logarithmic arm modulation, and dark dust lanes remain visible
+// independently of the daytime atmosphere blend.
+fn spiral_galaxy(dir : vec3<f32>, time : f32) -> vec3<f32> {
+    let tilt = 0.5235988;
+    let ct = cos(tilt);
+    let st = sin(tilt);
+    var g = vec3<f32>(dir.x, ct * dir.y - st * dir.z, st * dir.y + ct * dir.z);
+    let roll = 0.31;
+    let cr = cos(roll);
+    let sr = sin(roll);
+    g = vec3<f32>(cr * g.x - sr * g.y, sr * g.x + cr * g.y, g.z);
+    let radius = length(g.xz);
+    let angle = atan2(g.z, g.x);
+    let band = exp(-g.y * g.y / 0.020);
+    let wide_band = exp(-g.y * g.y / 0.085);
+    let dust_field = fbm(g * 7.0 + vec3<f32>(time * 0.001));
+    let arms = pow(0.5 + 0.5 * sin(angle * 2.0 - radius * 10.0 + dust_field * 3.0), 5.0);
+    let clouds = smoothstep(0.35, 0.76, fbm(g * 4.2 + vec3<f32>(arms * 1.8)));
+    let dust = smoothstep(0.38, 0.62, dust_field);
+    let core = exp(-radius * radius * 16.0) * exp(-g.y * g.y / 0.030);
+    let indigo = vec3<f32>(0.12, 0.075, 0.30);
+    let teal = vec3<f32>(0.055, 0.24, 0.29);
+    let amber = vec3<f32>(0.72, 0.34, 0.10);
+    let light = (indigo * wide_band * 0.32 + teal * arms * clouds * band * 0.82)
+        * (1.0 - dust * 0.58) + amber * core * 1.15;
+    return light;
 }
 
 @fragment
@@ -157,12 +190,15 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
         + vec3<f32>(1.0, 0.38, 0.12) * sunset_band * 0.22;
     let day_col = base + solar;
 
-    // ---- Deep space: multi-layer starfield + nebula (fades in with altitude)
-    var col = vec3<f32>(0.012, 0.018, 0.05); // deep space base
-    col = col + nebula(dir, time);
-    col = col + star_layer(dir, 42.0, 0.16, time) * 0.9;  // sparse bright giants
-    col = col + star_layer(dir, 110.0, 0.22, time) * 0.6; // mid layer
-    col = col + star_layer(dir, 300.0, 0.30, time) * 0.35; // dense dust layer
+    // ---- Deep space: multi-layer pinpoint starfield + spiral galaxy band ----
+    var col = vec3<f32>(0.004, 0.007, 0.020); // rich velvet deep space base
+    col = col + nebula(dir, time) * 0.48;
+    let galactic_frame = vec3<f32>(dir.x, 0.8660254 * dir.y - 0.5 * dir.z, 0.5 * dir.y + 0.8660254 * dir.z);
+    let plane_stars = 0.45 + 2.10 * exp(-galactic_frame.y * galactic_frame.y / 0.025);
+    col = col + star_layer(dir, 115.0, 0.11, time) * plane_stars * 1.45;
+    col = col + star_layer(dir, 230.0, 0.17, time) * (0.75 + plane_stars * 0.55) * 1.35;
+    col = col + star_layer(dir, 420.0, 0.24, time) * 0.65;
+    col = col + spiral_galaxy(dir, time) * 1.35;
     // The sun remains visible in space as well as through the atmosphere.
     col = col + solar * (0.35 + 0.65 * space);
     // Low-altitude night keeps a hint of atmosphere at the horizon.

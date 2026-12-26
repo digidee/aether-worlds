@@ -15,12 +15,12 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Quat, Vec3};
 
 use crate::sim::actions::{ActionBeacon, FeedKind};
+use crate::sim::bot::Bot;
 use crate::sim::buildings::{BlueprintKind, Building};
 use crate::sim::{Colony, bot::BotKind};
-use crate::sim::bot::Bot;
 use crate::voxel::block::Block;
 use crate::voxel::mesher::MeshVertex;
-use crate::voxel::{LandmarkKind, PlanetTheme, TileCoord, tile_normal};
+use crate::voxel::{LandmarkKind, TileCoord, tile_normal};
 
 pub const MAX_ENTITIES: usize = 32_768;
 pub const CUBE_INDICES: u32 = 36; // 6 faces * 2 tris
@@ -40,17 +40,71 @@ pub fn cube_mesh() -> (Vec<MeshVertex>, Vec<u32>) {
     let mut idx = Vec::new();
     // (normal, 4 corners CCW viewed from outside)
     let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
-        ([1.0, 0.0, 0.0], [[0.5, -0.5, -0.5], [0.5, 0.5, -0.5], [0.5, 0.5, 0.5], [0.5, -0.5, 0.5]]),
-        ([-1.0, 0.0, 0.0], [[-0.5, -0.5, 0.5], [-0.5, 0.5, 0.5], [-0.5, 0.5, -0.5], [-0.5, -0.5, -0.5]]),
-        ([0.0, 1.0, 0.0], [[-0.5, 0.5, -0.5], [-0.5, 0.5, 0.5], [0.5, 0.5, 0.5], [0.5, 0.5, -0.5]]),
-        ([0.0, -1.0, 0.0], [[-0.5, -0.5, 0.5], [-0.5, 0.5, 0.5], [0.5, 0.5, 0.5], [0.5, -0.5, -0.5]]),
-        ([0.0, 0.0, 1.0], [[-0.5, -0.5, 0.5], [0.5, -0.5, 0.5], [0.5, 0.5, 0.5], [-0.5, 0.5, 0.5]]),
-        ([0.0, 0.0, -1.0], [[0.5, -0.5, -0.5], [-0.5, -0.5, -0.5], [-0.5, 0.5, -0.5], [0.5, 0.5, -0.5]]),
+        (
+            [1.0, 0.0, 0.0],
+            [
+                [0.5, -0.5, -0.5],
+                [0.5, 0.5, -0.5],
+                [0.5, 0.5, 0.5],
+                [0.5, -0.5, 0.5],
+            ],
+        ),
+        (
+            [-1.0, 0.0, 0.0],
+            [
+                [-0.5, -0.5, 0.5],
+                [-0.5, 0.5, 0.5],
+                [-0.5, 0.5, -0.5],
+                [-0.5, -0.5, -0.5],
+            ],
+        ),
+        (
+            [0.0, 1.0, 0.0],
+            [
+                [-0.5, 0.5, -0.5],
+                [-0.5, 0.5, 0.5],
+                [0.5, 0.5, 0.5],
+                [0.5, 0.5, -0.5],
+            ],
+        ),
+        (
+            [0.0, -1.0, 0.0],
+            [
+                [-0.5, -0.5, 0.5],
+                [-0.5, 0.5, 0.5],
+                [0.5, 0.5, 0.5],
+                [0.5, -0.5, -0.5],
+            ],
+        ),
+        (
+            [0.0, 0.0, 1.0],
+            [
+                [-0.5, -0.5, 0.5],
+                [0.5, -0.5, 0.5],
+                [0.5, 0.5, 0.5],
+                [-0.5, 0.5, 0.5],
+            ],
+        ),
+        (
+            [0.0, 0.0, -1.0],
+            [
+                [0.5, -0.5, -0.5],
+                [-0.5, -0.5, -0.5],
+                [-0.5, 0.5, -0.5],
+                [0.5, 0.5, -0.5],
+            ],
+        ),
     ];
     for (n, corners) in faces {
         let base = v.len() as u32;
         for c in corners {
-            v.push(MeshVertex { pos: c, color: [1.0, 1.0, 1.0], normal: n, emissive: 0.0, aux: 0.0 });
+            v.push(MeshVertex {
+                pos: c,
+                color: [1.0, 1.0, 1.0],
+                normal: n,
+                emissive: 0.0,
+                aux: 0.0,
+            });
         }
         idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
@@ -128,8 +182,7 @@ fn push_road_or_bridge(
 
     // Estimate exact local tile width on the sphere from an adjacent tile.
     let nb_ref = step_tile(tile, 1, 0);
-    let tw = (nb_ref.normal() - up)
-        .length()
+    let tw = (nb_ref.normal() - up).length()
         * (crate::voxel::PLANET_R + crate::voxel::SEA_LEVEL as f32 * crate::voxel::LAYER_H);
     let tw = tw.clamp(1.25, 2.15);
 
@@ -145,10 +198,34 @@ fn push_road_or_bridge(
         let curb = [0.50, 0.52, 0.56];
         let seam = [0.43, 0.45, 0.49];
         // Curb plinth + main pavement slab at tile center.
-        push_box_local(out, frame, [0.0, 0.03, 0.0], [tw * 0.78, 0.06, tw * 0.78], curb, [0.0, 0.0, 0.0], 0.0);
-        push_box_local(out, frame, [0.0, 0.075, 0.0], [tw * 0.68, 0.09, tw * 0.68], paver, [0.0, 0.0, 0.0], 0.0);
+        push_box_local(
+            out,
+            frame,
+            [0.0, 0.03, 0.0],
+            [tw * 0.78, 0.06, tw * 0.78],
+            curb,
+            [0.0, 0.0, 0.0],
+            0.0,
+        );
+        push_box_local(
+            out,
+            frame,
+            [0.0, 0.075, 0.0],
+            [tw * 0.68, 0.09, tw * 0.68],
+            paver,
+            [0.0, 0.0, 0.0],
+            0.0,
+        );
         // Subtle paver cap inset (gives stone-tile depth; mild night visibility).
-        push_box_local(out, frame, [0.0, 0.125, 0.0], [tw * 0.48, 0.015, tw * 0.48], seam, [0.55, 0.60, 0.68], 0.08);
+        push_box_local(
+            out,
+            frame,
+            [0.0, 0.125, 0.0],
+            [tw * 0.48, 0.015, tw * 0.48],
+            seam,
+            [0.55, 0.60, 0.68],
+            0.08,
+        );
 
         // Seamless connected pavement arms toward every adjacent road/building.
         for &(du, dv) in &dirs {
@@ -165,10 +242,34 @@ fn push_road_or_bridge(
             let arm_len = len * 0.56;
             let sf = span_frame(deck + diff * 0.27, diff, up, offset);
             // Continuous curb base + pavement surface + raised side curbs.
-            push_box_local(out, sf, [0.0, 0.03, 0.0], [tw * 0.76, 0.06, arm_len], curb, [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, sf, [0.0, 0.075, 0.0], [tw * 0.66, 0.09, arm_len], paver, [0.0, 0.0, 0.0], 0.0);
+            push_box_local(
+                out,
+                sf,
+                [0.0, 0.03, 0.0],
+                [tw * 0.76, 0.06, arm_len],
+                curb,
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                sf,
+                [0.0, 0.075, 0.0],
+                [tw * 0.66, 0.09, arm_len],
+                paver,
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
             for sx in [-tw * 0.35, tw * 0.35] {
-                push_box_local(out, sf, [sx, 0.105, 0.0], [0.09, 0.06, arm_len], curb, [0.0, 0.0, 0.0], 0.0);
+                push_box_local(
+                    out,
+                    sf,
+                    [sx, 0.105, 0.0],
+                    [0.09, 0.06, arm_len],
+                    curb,
+                    [0.0, 0.0, 0.0],
+                    0.0,
+                );
             }
         }
     } else {
@@ -180,17 +281,49 @@ fn push_road_or_bridge(
 
         // Vertical stone support piers descending from deck down to the
         // seabed / valley floor below.
-        let seabed_r = crate::voxel::PLANET_R
-            + colony.world.height(tile) as f32 * crate::voxel::LAYER_H;
+        let seabed_r =
+            crate::voxel::PLANET_R + colony.world.height(tile) as f32 * crate::voxel::LAYER_H;
         let deck_r = deck.length();
         let pier_h = (deck_r - seabed_r + 0.55).max(0.9);
         let pier_mid_y = -pier_h * 0.5 + 0.02;
-        push_box_local(out, frame, [-tw * 0.24, pier_mid_y, 0.0], [0.24, pier_h, 0.28], pier_stone, [0.0, 0.0, 0.0], 0.0);
-        push_box_local(out, frame, [tw * 0.24, pier_mid_y, 0.0], [0.24, pier_h, 0.28], pier_stone, [0.0, 0.0, 0.0], 0.0);
+        push_box_local(
+            out,
+            frame,
+            [-tw * 0.24, pier_mid_y, 0.0],
+            [0.24, pier_h, 0.28],
+            pier_stone,
+            [0.0, 0.0, 0.0],
+            0.0,
+        );
+        push_box_local(
+            out,
+            frame,
+            [tw * 0.24, pier_mid_y, 0.0],
+            [0.24, pier_h, 0.28],
+            pier_stone,
+            [0.0, 0.0, 0.0],
+            0.0,
+        );
         // Cross-beam cap tying the two piers together under the deck.
-        push_box_local(out, frame, [0.0, -0.14, 0.0], [tw * 0.78, 0.18, tw * 0.74], girder, [0.0, 0.0, 0.0], 0.0);
+        push_box_local(
+            out,
+            frame,
+            [0.0, -0.14, 0.0],
+            [tw * 0.78, 0.18, tw * 0.74],
+            girder,
+            [0.0, 0.0, 0.0],
+            0.0,
+        );
         // Elevated timber bridge deck slab.
-        push_box_local(out, frame, [0.0, 0.05, 0.0], [tw * 0.74, 0.16, tw * 0.74], deck_timber, [0.0, 0.0, 0.0], 0.0);
+        push_box_local(
+            out,
+            frame,
+            [0.0, 0.05, 0.0],
+            [tw * 0.74, 0.16, tw * 0.74],
+            deck_timber,
+            [0.0, 0.0, 0.0],
+            0.0,
+        );
 
         // Connected bridge spans (plus shore ramps when meeting dry land) and
         // protective side railings along open water edges.
@@ -212,26 +345,90 @@ fn push_road_or_bridge(
                 let arm_len = len * 0.56;
                 let sf = span_frame(deck + diff * 0.27, diff, up, offset);
                 // Continuous steel under-girder + elevated timber roadway.
-                push_box_local(out, sf, [0.0, -0.10, 0.0], [tw * 0.72, 0.14, arm_len], girder, [0.0, 0.0, 0.0], 0.0);
-                push_box_local(out, sf, [0.0, 0.05, 0.0], [tw * 0.72, 0.15, arm_len], deck_timber, [0.0, 0.0, 0.0], 0.0);
+                push_box_local(
+                    out,
+                    sf,
+                    [0.0, -0.10, 0.0],
+                    [tw * 0.72, 0.14, arm_len],
+                    girder,
+                    [0.0, 0.0, 0.0],
+                    0.0,
+                );
+                push_box_local(
+                    out,
+                    sf,
+                    [0.0, 0.05, 0.0],
+                    [tw * 0.72, 0.15, arm_len],
+                    deck_timber,
+                    [0.0, 0.0, 0.0],
+                    0.0,
+                );
                 // Continuous side railings + stanchion posts flanking the span!
                 for sx in [-tw * 0.36, tw * 0.36] {
-                    push_box_local(out, sf, [sx, 0.34, 0.0], [0.08, 0.08, arm_len], rail, [0.0, 0.0, 0.0], 0.0);
-                    push_box_local(out, sf, [sx, 0.20, 0.0], [0.09, 0.28, 0.09], pier_stone, [0.0, 0.0, 0.0], 0.0);
+                    push_box_local(
+                        out,
+                        sf,
+                        [sx, 0.34, 0.0],
+                        [0.08, 0.08, arm_len],
+                        rail,
+                        [0.0, 0.0, 0.0],
+                        0.0,
+                    );
+                    push_box_local(
+                        out,
+                        sf,
+                        [sx, 0.20, 0.0],
+                        [0.09, 0.28, 0.09],
+                        pier_stone,
+                        [0.0, 0.0, 0.0],
+                        0.0,
+                    );
                 }
             } else {
                 // Open water edge: guardrail + corner posts along this side.
                 let edge_dir = (nb.normal() - up).normalize_or(Vec3::Z);
                 let sf = span_frame(deck + edge_dir * (tw * 0.36), edge_dir, up, offset);
-                push_box_local(out, sf, [0.0, 0.34, 0.0], [tw * 0.76, 0.08, 0.08], rail, [0.0, 0.0, 0.0], 0.0);
-                push_box_local(out, sf, [-tw * 0.34, 0.20, 0.0], [0.10, 0.30, 0.10], pier_stone, [0.0, 0.0, 0.0], 0.0);
-                push_box_local(out, sf, [tw * 0.34, 0.20, 0.0], [0.10, 0.30, 0.10], pier_stone, [0.0, 0.0, 0.0], 0.0);
+                push_box_local(
+                    out,
+                    sf,
+                    [0.0, 0.34, 0.0],
+                    [tw * 0.76, 0.08, 0.08],
+                    rail,
+                    [0.0, 0.0, 0.0],
+                    0.0,
+                );
+                push_box_local(
+                    out,
+                    sf,
+                    [-tw * 0.34, 0.20, 0.0],
+                    [0.10, 0.30, 0.10],
+                    pier_stone,
+                    [0.0, 0.0, 0.0],
+                    0.0,
+                );
+                push_box_local(
+                    out,
+                    sf,
+                    [tw * 0.34, 0.20, 0.0],
+                    [0.10, 0.30, 0.10],
+                    pier_stone,
+                    [0.0, 0.0, 0.0],
+                    0.0,
+                );
             }
         }
         // Subtle warm bridge lantern cap on corner post (every tile if isolated,
         // or alternate tiles on long bridges for a sleek lit-bridge look).
         if !any_conn || (tile.u + tile.v).is_multiple_of(2) {
-            push_box_local(out, frame, [tw * 0.36, 0.44, tw * 0.36], [0.12, 0.12, 0.12], [1.0, 0.85, 0.40], [1.0, 0.82, 0.35], 0.9);
+            push_box_local(
+                out,
+                frame,
+                [tw * 0.36, 0.44, tw * 0.36],
+                [0.12, 0.12, 0.12],
+                [1.0, 0.85, 0.40],
+                [1.0, 0.82, 0.35],
+                0.9,
+            );
         }
     }
 }
@@ -243,7 +440,8 @@ fn tile_frame(colony: &Colony, tile: TileCoord, lift: f32, offset: Vec3) -> Mat4
     let up = tile_normal(tile);
     let h = colony.world.height(tile);
     let base = crate::voxel::surface_pos_for(tile, h) + up * lift + offset;
-    Mat4::from_translation(base) * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(Vec3::Y, up)))
+    Mat4::from_translation(base)
+        * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(Vec3::Y, up)))
 }
 
 /// Bot surface frame: stands on terrain normally, rides ON TOP of an
@@ -266,7 +464,8 @@ fn bot_frame(
     } else {
         crate::voxel::surface_pos_for(tile, colony.world.height(tile)) + up * lift + offset
     };
-    Mat4::from_translation(base) * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(Vec3::Y, up)))
+    Mat4::from_translation(base)
+        * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(Vec3::Y, up)))
 }
 
 /// M22 Pass B: smooth tile-to-tile GLIDING bot frame. A bot that stepped
@@ -281,10 +480,7 @@ fn bot_visual_frame(
     offset: Vec3,
     roads: &std::collections::HashSet<TileCoord>,
 ) -> Mat4 {
-    if b.prev_tile == b.tile
-        || b.step_t >= 0.999
-        || !colony.is_tile_discovered(b.prev_tile)
-    {
+    if b.prev_tile == b.tile || b.step_t >= 0.999 || !colony.is_tile_discovered(b.prev_tile) {
         return bot_frame(colony, b.tile, 0.45, offset, roads);
     }
     let t = b.step_t.clamp(0.0, 1.0);
@@ -304,8 +500,7 @@ fn bot_visual_frame(
     let p1 = b.tile.normal() * walk_r(b.tile);
     // Interpolated direction + radial height with a gentle walk bob.
     let n = p0.lerp(p1, s).normalize();
-    let r = p0.length() + (p1.length() - p0.length()) * s
-        + 0.06 * (t * std::f32::consts::PI).sin();
+    let r = p0.length() + (p1.length() - p0.length()) * s + 0.06 * (t * std::f32::consts::PI).sin();
     // Tangent frame: up = n, fwd = travel direction projected perpendicular
     // to n (the bot physically turns toward travel), right = fwd x up.
     let travel = p1 - p0;
@@ -358,22 +553,73 @@ fn push_ramp(out: &mut Vec<EInst>, colony: &Colony, tile: TileCoord, offset: Vec
         .clamp(1.25, 2.15);
     // Crisp stone-pavement wedge slab rising toward the high side.
     let wedge = span_frame(lo_pos + diff * 0.35, diff, up, offset);
-    push_box_local(out, wedge, [0.0, 0.06, 0.0], [tw * 0.72, 0.13, len * 0.85], [0.46, 0.48, 0.52], [0.0, 0.0, 0.0], 0.0);
+    push_box_local(
+        out,
+        wedge,
+        [0.0, 0.06, 0.0],
+        [tw * 0.72, 0.13, len * 0.85],
+        [0.46, 0.48, 0.52],
+        [0.0, 0.0, 0.0],
+        0.0,
+    );
     // Raised side curbs along the slope.
     for sx in [-tw * 0.38, tw * 0.38] {
-        push_box_local(out, wedge, [sx, 0.16, 0.0], [0.08, 0.10, len * 0.85], [0.56, 0.58, 0.62], [0.0, 0.0, 0.0], 0.0);
+        push_box_local(
+            out,
+            wedge,
+            [sx, 0.16, 0.0],
+            [0.08, 0.10, len * 0.85],
+            [0.56, 0.58, 0.62],
+            [0.0, 0.0, 0.0],
+            0.0,
+        );
     }
     // Glowing amber-cyan chevron guide strips (two chevrons up the slope).
     for i in 0..2 {
         let z = -len * 0.4 + len * (0.3 + i as f32 * 0.35);
-        push_box_local(out, wedge, [0.0, 0.14, z], [tw * 0.30, 0.035, 0.09], [0.40, 0.85, 0.75], [1.0, 0.65, 0.20], 0.75);
-        push_box_local(out, wedge, [tw * 0.16, 0.14, z + 0.13], [tw * 0.14, 0.035, 0.09], [0.40, 0.85, 0.75], [0.25, 0.92, 0.65], 0.75);
-        push_box_local(out, wedge, [-tw * 0.16, 0.14, z + 0.13], [tw * 0.14, 0.035, 0.09], [0.40, 0.85, 0.75], [0.25, 0.92, 0.65], 0.75);
+        push_box_local(
+            out,
+            wedge,
+            [0.0, 0.14, z],
+            [tw * 0.30, 0.035, 0.09],
+            [0.40, 0.85, 0.75],
+            [1.0, 0.65, 0.20],
+            0.75,
+        );
+        push_box_local(
+            out,
+            wedge,
+            [tw * 0.16, 0.14, z + 0.13],
+            [tw * 0.14, 0.035, 0.09],
+            [0.40, 0.85, 0.75],
+            [0.25, 0.92, 0.65],
+            0.75,
+        );
+        push_box_local(
+            out,
+            wedge,
+            [-tw * 0.16, 0.14, z + 0.13],
+            [tw * 0.14, 0.035, 0.09],
+            [0.40, 0.85, 0.75],
+            [0.25, 0.92, 0.65],
+            0.75,
+        );
     }
     // Landing pad on the high side so the ramp meets the step cleanly.
     let hi_frame = Mat4::from_translation(hi_pos + offset)
-        * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(Vec3::Y, tile_normal(hi_tile))));
-    push_box_local(out, hi_frame, [0.0, 0.04, 0.0], [tw * 0.74, 0.10, tw * 0.74], [0.52, 0.54, 0.58], [0.0, 0.0, 0.0], 0.0);
+        * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(
+            Vec3::Y,
+            tile_normal(hi_tile),
+        )));
+    push_box_local(
+        out,
+        hi_frame,
+        [0.0, 0.04, 0.0],
+        [tw * 0.74, 0.10, tw * 0.74],
+        [0.52, 0.54, 0.58],
+        [0.0, 0.0, 0.0],
+        0.0,
+    );
 }
 
 /// M17 P2: mountain tunnel portals. Each open cliff entrance gets an archway
@@ -391,12 +637,12 @@ fn push_tunnels(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3) {
             continue;
         }
         // A warm ceiling strip makes the real carved bore readable from inside.
-        let interior = Mat4::from_translation(
-            crate::voxel::surface_pos_for(tile, floor_h) + offset,
-        ) * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(
-            Vec3::Y,
-            tile.normal(),
-        )));
+        let interior =
+            Mat4::from_translation(crate::voxel::surface_pos_for(tile, floor_h) + offset)
+                * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(
+                    Vec3::Y,
+                    tile.normal(),
+                )));
         push_box_local(
             out,
             interior,
@@ -468,28 +714,24 @@ fn push_tunnels(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3) {
 
 /// Model-backed tunnel portals. The carved-bore ceiling lantern stays on the
 /// procedural cube pass; only the outer arch role moves to `TunnelArch`.
-fn push_tunnels_models<F>(
-    out: &mut Vec<EInst>,
-    colony: &Colony,
-    offset: Vec3,
-    mut push_model: F,
-) where
+fn push_tunnels_models<F>(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3, mut push_model: F)
+where
     F: FnMut(super::models::ModelId, Mat4),
 {
-    use crate::voxel::step_tile;
     use super::models::ModelId;
+    use crate::voxel::step_tile;
     let dirs: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
     let lantern = [1.0, 0.72, 0.25];
     for (&tile, &floor_h) in &colony.tunnels {
         if !colony.is_tile_discovered(tile) {
             continue;
         }
-        let interior = Mat4::from_translation(
-            crate::voxel::surface_pos_for(tile, floor_h) + offset,
-        ) * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(
-            Vec3::Y,
-            tile.normal(),
-        )));
+        let interior =
+            Mat4::from_translation(crate::voxel::surface_pos_for(tile, floor_h) + offset)
+                * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(
+                    Vec3::Y,
+                    tile.normal(),
+                )));
         push_box_local(
             out,
             interior,
@@ -505,9 +747,7 @@ fn push_tunnels_models<F>(
             if !colony.is_tile_discovered(nb) {
                 continue;
             }
-            if colony.tunnels.contains_key(&nb)
-                || colony.walk_elevation(nb) != Some(floor_h)
-            {
+            if colony.tunnels.contains_key(&nb) || colony.walk_elevation(nb) != Some(floor_h) {
                 continue;
             }
             let tile_pos = crate::voxel::surface_pos_for(tile, floor_h);
@@ -553,12 +793,23 @@ fn push_blueprints(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3, tick: u6
             let target_h = colony.world.height(bp.tile);
             let base = crate::voxel::surface_pos_for(bp.tile, target_h) + offset;
             let frame = Mat4::from_translation(base)
-                * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(Vec3::Y, tile_normal(bp.tile))));
+                * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(
+                    Vec3::Y,
+                    tile_normal(bp.tile),
+                )));
             // 4 slender glowing gold/amber corner scaffolding posts.
             let se = 0.42;
             for sx in [-se, se] {
                 for sz in [-se, se] {
-                    push_box_local(out, frame, [sx, 0.5, sz], [0.06, 1.0, 0.06], col, em, 0.9 * pulse);
+                    push_box_local(
+                        out,
+                        frame,
+                        [sx, 0.5, sz],
+                        [0.06, 1.0, 0.06],
+                        col,
+                        em,
+                        0.9 * pulse,
+                    );
                 }
             }
             // Central rising progress block: height 0.15..0.95 scales with
@@ -567,7 +818,15 @@ fn push_blueprints(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3, tick: u6
             let frac = (bp.progress / bp.kind.work_required()).clamp(0.0, 1.0);
             let h = 0.15 + 0.80 * frac;
             let sig = kind.signature_color();
-            push_box_local(out, frame, [0.0, h * 0.5, 0.0], [0.5, h, 0.5], sig, sig, 0.35 + 0.65 * frac);
+            push_box_local(
+                out,
+                frame,
+                [0.0, h * 0.5, 0.0],
+                [0.5, h, 0.5],
+                sig,
+                sig,
+                0.35 + 0.65 * frac,
+            );
             continue;
         }
         // Ghost frame at the blueprint's target elevation.
@@ -582,16 +841,43 @@ fn push_blueprints(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3, tick: u6
         };
         let base = crate::voxel::surface_pos_for(bp.tile, target_h) + offset;
         let frame = Mat4::from_translation(base)
-            * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(Vec3::Y, tile_normal(bp.tile))));
+            * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(
+                Vec3::Y,
+                tile_normal(bp.tile),
+            )));
         // 4 corner posts + 4 top rails (12 instances per ghost).
         for sx in [-e, e] {
             for sz in [-e, e] {
-                push_box_local(out, frame, [sx, 0.45, sz], [th, 0.95, th], col, em, 0.8 * pulse);
+                push_box_local(
+                    out,
+                    frame,
+                    [sx, 0.45, sz],
+                    [th, 0.95, th],
+                    col,
+                    em,
+                    0.8 * pulse,
+                );
             }
         }
         for a in [-e, e] {
-            push_box_local(out, frame, [0.0, 0.92, a], [2.0 * e, th, th], col, em, 0.8 * pulse);
-            push_box_local(out, frame, [a, 0.92, 0.0], [th, th, 2.0 * e], col, em, 0.8 * pulse);
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.92, a],
+                [2.0 * e, th, th],
+                col,
+                em,
+                0.8 * pulse,
+            );
+            push_box_local(
+                out,
+                frame,
+                [a, 0.92, 0.0],
+                [th, th, 2.0 * e],
+                col,
+                em,
+                0.8 * pulse,
+            );
         }
         // Progress pillar: fills up as bots accumulate work.
         let frac = (bp.progress / bp.kind.work_required()).clamp(0.0, 1.0);
@@ -615,9 +901,19 @@ fn push_blueprints(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3, tick: u6
 }
 
 /// One scaled box instance in the tile frame (local coords: +Y = up).
-fn push_box_local(out: &mut Vec<EInst>, frame: Mat4, local: [f32; 3], scale: [f32; 3], base: [f32; 3], em: [f32; 3], ems: f32) {
+fn push_box_local(
+    out: &mut Vec<EInst>,
+    frame: Mat4,
+    local: [f32; 3],
+    scale: [f32; 3],
+    base: [f32; 3],
+    em: [f32; 3],
+    ems: f32,
+) {
     out.push(EInst {
-        model: frame * Mat4::from_translation(Vec3::from(local)) * Mat4::from_scale(Vec3::from(scale)),
+        model: frame
+            * Mat4::from_translation(Vec3::from(local))
+            * Mat4::from_scale(Vec3::from(scale)),
         color: [base[0], base[1], base[2], 1.0],
         emissive: [em[0] * ems, em[1] * ems, em[2] * ems, 0.0],
     });
@@ -638,26 +934,122 @@ fn push_landmark_instances(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3, 
             LandmarkKind::AncientMonolith => {
                 let amber = [1.0, 0.58, 0.16];
                 let cyan = [0.25, 0.95, 1.0];
-                push_box_local(out, frame, [0.0, 0.10, 0.0], [1.45, 0.20, 1.45], [0.18, 0.20, 0.25], [0.0; 3], 0.0);
-                push_box_local(out, frame, [0.0, 1.05, 0.0], [0.72, 1.90, 0.72], amber, [0.35, 0.16, 0.03], 0.45);
-                push_box_local(out, frame, [0.0, 2.35, 0.0], [0.48, 1.10, 0.48], [1.0, 0.72, 0.24], [0.55, 0.30, 0.06], 0.65);
-                push_box_local(out, frame, [0.0, 3.25, 0.0], [0.11, 5.70, 0.11], cyan, cyan, 1.65 * pulse);
-                push_box_local(out, frame, [0.0, 3.00, 0.0], [0.28, 0.28, 0.28], [0.75, 1.0, 1.0], cyan, 2.0 * pulse);
+                push_box_local(
+                    out,
+                    frame,
+                    [0.0, 0.10, 0.0],
+                    [1.45, 0.20, 1.45],
+                    [0.18, 0.20, 0.25],
+                    [0.0; 3],
+                    0.0,
+                );
+                push_box_local(
+                    out,
+                    frame,
+                    [0.0, 1.05, 0.0],
+                    [0.72, 1.90, 0.72],
+                    amber,
+                    [0.35, 0.16, 0.03],
+                    0.45,
+                );
+                push_box_local(
+                    out,
+                    frame,
+                    [0.0, 2.35, 0.0],
+                    [0.48, 1.10, 0.48],
+                    [1.0, 0.72, 0.24],
+                    [0.55, 0.30, 0.06],
+                    0.65,
+                );
+                push_box_local(
+                    out,
+                    frame,
+                    [0.0, 3.25, 0.0],
+                    [0.11, 5.70, 0.11],
+                    cyan,
+                    cyan,
+                    1.65 * pulse,
+                );
+                push_box_local(
+                    out,
+                    frame,
+                    [0.0, 3.00, 0.0],
+                    [0.28, 0.28, 0.28],
+                    [0.75, 1.0, 1.0],
+                    cyan,
+                    2.0 * pulse,
+                );
             }
             LandmarkKind::GeothermalVent => {
                 let basalt = [0.12, 0.10, 0.13];
                 let magma = [1.0, 0.20, 0.035];
-                push_box_local(out, frame, [0.0, 0.12, 0.0], [1.85, 0.24, 1.85], basalt, [0.0; 3], 0.0);
-                push_box_local(out, frame, [0.0, 0.58, 0.0], [1.30, 0.82, 1.30], [0.18, 0.14, 0.16], [0.0; 3], 0.0);
-                push_box_local(out, frame, [0.0, 1.12, 0.0], [0.78, 0.72, 0.78], basalt, [0.0; 3], 0.0);
-                push_box_local(out, frame, [0.0, 1.48, 0.0], [0.52, 0.34, 0.52], [1.0, 0.48, 0.08], magma, 2.1 * pulse);
-                push_box_local(out, frame, [0.0, 0.28, 0.0], [1.15, 0.08, 1.15], magma, magma, 1.25 * pulse);
-                push_box_local(out, frame, [0.0, 1.90, 0.0], [0.72, 0.18, 0.72], [1.0, 0.32, 0.06], magma, 0.85 * pulse);
+                push_box_local(
+                    out,
+                    frame,
+                    [0.0, 0.12, 0.0],
+                    [1.85, 0.24, 1.85],
+                    basalt,
+                    [0.0; 3],
+                    0.0,
+                );
+                push_box_local(
+                    out,
+                    frame,
+                    [0.0, 0.58, 0.0],
+                    [1.30, 0.82, 1.30],
+                    [0.18, 0.14, 0.16],
+                    [0.0; 3],
+                    0.0,
+                );
+                push_box_local(
+                    out,
+                    frame,
+                    [0.0, 1.12, 0.0],
+                    [0.78, 0.72, 0.78],
+                    basalt,
+                    [0.0; 3],
+                    0.0,
+                );
+                push_box_local(
+                    out,
+                    frame,
+                    [0.0, 1.48, 0.0],
+                    [0.52, 0.34, 0.52],
+                    [1.0, 0.48, 0.08],
+                    magma,
+                    2.1 * pulse,
+                );
+                push_box_local(
+                    out,
+                    frame,
+                    [0.0, 0.28, 0.0],
+                    [1.15, 0.08, 1.15],
+                    magma,
+                    magma,
+                    1.25 * pulse,
+                );
+                push_box_local(
+                    out,
+                    frame,
+                    [0.0, 1.90, 0.0],
+                    [0.72, 0.18, 0.72],
+                    [1.0, 0.32, 0.06],
+                    magma,
+                    0.85 * pulse,
+                );
             }
             LandmarkKind::CrystallineRidge => {
                 let frost = [0.40, 0.88, 1.0];
                 let ice = [0.72, 0.95, 1.0];
-                push_box_local(out, frame, [0.0, 0.10, 0.0], [1.65, 0.20, 1.65], [0.24, 0.38, 0.48], [0.0; 3], 0.0);
+                push_box_local(
+                    out,
+                    frame,
+                    [0.0, 0.10, 0.0],
+                    [1.65, 0.20, 1.65],
+                    [0.24, 0.38, 0.48],
+                    [0.0; 3],
+                    0.0,
+                );
                 let spires: [(f32, f32, f32, f32); 3] = [
                     (-0.52, 0.10, 2.25, -0.24),
                     (0.12, -0.18, 3.05, 0.16),
@@ -667,16 +1059,56 @@ fn push_landmark_instances(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3, 
                     let spire = frame
                         * Mat4::from_translation(Vec3::new(x, 0.0, z))
                         * Mat4::from_rotation_z(tilt);
-                    push_box_local(out, spire, [0.0, h * 0.5, 0.0], [0.34, h, 0.34], frost, [0.10, 0.32, 0.42], 0.55);
-                    push_box_local(out, spire, [0.0, h + 0.12, 0.0], [0.20, 0.24, 0.20], ice, frost, 1.25 * pulse);
+                    push_box_local(
+                        out,
+                        spire,
+                        [0.0, h * 0.5, 0.0],
+                        [0.34, h, 0.34],
+                        frost,
+                        [0.10, 0.32, 0.42],
+                        0.55,
+                    );
+                    push_box_local(
+                        out,
+                        spire,
+                        [0.0, h + 0.12, 0.0],
+                        [0.20, 0.24, 0.20],
+                        ice,
+                        frost,
+                        1.25 * pulse,
+                    );
                 }
             }
             LandmarkKind::TidalBeacon => {
                 let sapphire = [0.06, 0.22, 0.82];
                 let cyan = [0.20, 0.90, 1.0];
-                push_box_local(out, frame, [0.0, 0.12, 0.0], [1.55, 0.24, 1.55], [0.08, 0.16, 0.30], [0.0; 3], 0.0);
-                push_box_local(out, frame, [0.0, 1.65, 0.0], [0.68, 3.10, 0.68], sapphire, [0.02, 0.10, 0.35], 0.65);
-                push_box_local(out, frame, [0.0, 3.35, 0.0], [0.30, 0.30, 0.30], cyan, cyan, 1.8 * pulse);
+                push_box_local(
+                    out,
+                    frame,
+                    [0.0, 0.12, 0.0],
+                    [1.55, 0.24, 1.55],
+                    [0.08, 0.16, 0.30],
+                    [0.0; 3],
+                    0.0,
+                );
+                push_box_local(
+                    out,
+                    frame,
+                    [0.0, 1.65, 0.0],
+                    [0.68, 3.10, 0.68],
+                    sapphire,
+                    [0.02, 0.10, 0.35],
+                    0.65,
+                );
+                push_box_local(
+                    out,
+                    frame,
+                    [0.0, 3.35, 0.0],
+                    [0.30, 0.30, 0.30],
+                    cyan,
+                    cyan,
+                    1.8 * pulse,
+                );
                 for i in 0..8 {
                     let a = i as f32 * std::f32::consts::TAU / 8.0;
                     push_box_local(
@@ -693,18 +1125,58 @@ fn push_landmark_instances(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3, 
             LandmarkKind::HeartwoodGrove => {
                 let emerald = [0.12, 0.62, 0.25];
                 let gold = [1.0, 0.72, 0.20];
-                push_box_local(out, frame, [0.0, 0.12, 0.0], [1.70, 0.24, 1.70], [0.20, 0.16, 0.10], [0.0; 3], 0.0);
-                push_box_local(out, frame, [0.0, 1.55, 0.0], [0.58, 2.90, 0.58], [0.28, 0.20, 0.10], [0.0; 3], 0.0);
-                push_box_local(out, frame, [0.0, 1.45, 0.0], [0.22, 2.35, 0.22], gold, [1.0, 0.52, 0.12], 1.25 * pulse);
+                push_box_local(
+                    out,
+                    frame,
+                    [0.0, 0.12, 0.0],
+                    [1.70, 0.24, 1.70],
+                    [0.20, 0.16, 0.10],
+                    [0.0; 3],
+                    0.0,
+                );
+                push_box_local(
+                    out,
+                    frame,
+                    [0.0, 1.55, 0.0],
+                    [0.58, 2.90, 0.58],
+                    [0.28, 0.20, 0.10],
+                    [0.0; 3],
+                    0.0,
+                );
+                push_box_local(
+                    out,
+                    frame,
+                    [0.0, 1.45, 0.0],
+                    [0.22, 2.35, 0.22],
+                    gold,
+                    [1.0, 0.52, 0.12],
+                    1.25 * pulse,
+                );
                 let canopy: [(f32, f32, [f32; 3]); 3] = [
                     (2.85, 2.85, emerald),
                     (3.45, 2.20, [0.20, 0.72, 0.28]),
                     (4.00, 1.45, gold),
                 ];
                 for (y, width, color) in canopy {
-                    push_box_local(out, frame, [0.0, y, 0.0], [width, 0.48, width], color, [0.08, 0.20, 0.04], 0.35);
+                    push_box_local(
+                        out,
+                        frame,
+                        [0.0, y, 0.0],
+                        [width, 0.48, width],
+                        color,
+                        [0.08, 0.20, 0.04],
+                        0.35,
+                    );
                 }
-                push_box_local(out, frame, [0.0, 4.42, 0.0], [0.32, 0.32, 0.32], gold, gold, 1.1 * pulse);
+                push_box_local(
+                    out,
+                    frame,
+                    [0.0, 4.42, 0.0],
+                    [0.32, 0.32, 0.32],
+                    gold,
+                    gold,
+                    1.1 * pulse,
+                );
             }
         }
     }
@@ -726,7 +1198,8 @@ fn push_energy_arcs(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3) {
         }
         let n0 = tile_normal(from_tile);
         let n1 = tile_normal(to_tile);
-        let p0 = crate::voxel::surface_pos_for(from_tile, colony.world.height(from_tile)) + n0 * 0.9;
+        let p0 =
+            crate::voxel::surface_pos_for(from_tile, colony.world.height(from_tile)) + n0 * 0.9;
         let p1 = crate::voxel::surface_pos_for(to_tile, colony.world.height(to_tile)) + n1 * 0.8;
         let col = if is_charger {
             [0.25, 0.85, 1.0]
@@ -748,7 +1221,15 @@ fn push_energy_arcs(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3) {
                 // Thin glowing rod segment: local +Z along the segment,
                 // cross-section orthogonalized against the outward normal.
                 let sf = span_frame((prev + p) * 0.5, diff, outward, offset);
-                push_box_local(out, sf, [0.0, 0.0, 0.0], [THICKNESS, THICKNESS, seg_len * 1.08], col, col, 1.8);
+                push_box_local(
+                    out,
+                    sf,
+                    [0.0, 0.0, 0.0],
+                    [THICKNESS, THICKNESS, seg_len * 1.08],
+                    col,
+                    col,
+                    1.8,
+                );
             }
             prev = p;
         }
@@ -782,14 +1263,54 @@ fn push_rally_beacon(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3) {
     let pulse = 0.75 + 0.45 * (colony.tick_count as f32 * 0.5).sin();
     let gold = [1.0, 0.82, 0.25];
     // Pulsing glowing gold base ring.
-    push_box_local(out, frame, [0.0, 0.03, 0.0], [1.15, 0.06, 1.15], gold, gold, 1.6 * pulse);
+    push_box_local(
+        out,
+        frame,
+        [0.0, 0.03, 0.0],
+        [1.15, 0.06, 1.15],
+        gold,
+        gold,
+        1.6 * pulse,
+    );
     // Slender metallic pole.
-    push_box_local(out, frame, [0.0, 1.2, 0.0], [0.07, 2.4, 0.07], [0.62, 0.65, 0.70], [0.0, 0.0, 0.0], 0.0);
+    push_box_local(
+        out,
+        frame,
+        [0.0, 1.2, 0.0],
+        [0.07, 2.4, 0.07],
+        [0.62, 0.65, 0.70],
+        [0.0, 0.0, 0.0],
+        0.0,
+    );
     // Bright magenta pennant + gold trim band.
-    push_box_local(out, frame, [0.34, 2.18, 0.0], [0.62, 0.32, 0.03], [1.0, 0.30, 0.85], [1.0, 0.35, 0.9], 0.9);
-    push_box_local(out, frame, [0.30, 1.96, 0.0], [0.52, 0.14, 0.03], gold, gold, 0.7);
+    push_box_local(
+        out,
+        frame,
+        [0.34, 2.18, 0.0],
+        [0.62, 0.32, 0.03],
+        [1.0, 0.30, 0.85],
+        [1.0, 0.35, 0.9],
+        0.9,
+    );
+    push_box_local(
+        out,
+        frame,
+        [0.30, 1.96, 0.0],
+        [0.52, 0.14, 0.03],
+        gold,
+        gold,
+        0.7,
+    );
     // Glowing magenta tip cap.
-    push_box_local(out, frame, [0.0, 2.48, 0.0], [0.13, 0.13, 0.13], [1.0, 0.35, 0.9], [1.0, 0.35, 0.9], 1.2);
+    push_box_local(
+        out,
+        frame,
+        [0.0, 2.48, 0.0],
+        [0.13, 0.13, 0.13],
+        [1.0, 0.35, 0.9],
+        [1.0, 0.35, 0.9],
+        1.2,
+    );
 }
 
 const STEEL: [f32; 3] = [0.5, 0.53, 0.58];
@@ -803,9 +1324,7 @@ fn building_phase(tile: TileCoord) -> f32 {
 /// Furnaces breathe warmly; labs and chargers use a softer cyan beacon pulse.
 fn building_pulse(kind: Building, time: f32, phase: f32) -> f32 {
     match kind {
-        Building::Smelter | Building::AetherRefinery => {
-            0.78 + 0.22 * (time * 3.2 + phase).sin()
-        }
+        Building::Smelter | Building::AetherRefinery => 0.78 + 0.22 * (time * 3.2 + phase).sin(),
         Building::ChargingStation | Building::ResearchLab => {
             0.82 + 0.18 * (time * 2.4 + phase).sin()
         }
@@ -867,21 +1386,47 @@ fn push_chimney_smoke(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3) {
 /// Multi-part building model in the tile frame (local +Y = surface up).
 /// Every building gets >= 3 readable parts and a BOLD signature palette
 /// (M13: sRGB values, linearized in entity.wgsl).
-fn building_visuals(
-    out: &mut Vec<EInst>,
-    frame: Mat4,
-    kind: Building,
-    time: f32,
-    phase: f32,
-) {
+fn building_visuals(out: &mut Vec<EInst>, frame: Mat4, kind: Building, time: f32, phase: f32) {
     let pulse = building_pulse(kind, time, phase);
     match kind {
         Building::ColonyCore => {
             // Deep navy-steel stepped base + vivid electric cyan spire.
-            push_box_local(out, frame, [0.0, 0.2, 0.0], [2.4, 0.4, 2.4], [0.16, 0.24, 0.36], CYAN, 0.0);
-            push_box_local(out, frame, [0.0, 0.55, 0.0], [1.6, 0.3, 1.6], [0.22, 0.30, 0.44], CYAN, 0.0);
-            push_box_local(out, frame, [0.0, 1.9, 0.0], [0.32, 2.6, 0.32], [0.15, 0.88, 1.0], CYAN, 1.0);
-            push_box_local(out, frame, [0.0, 3.3, 0.0], [0.5, 0.25, 0.5], [0.15, 0.88, 1.0], CYAN, 1.2);
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.2, 0.0],
+                [2.4, 0.4, 2.4],
+                [0.16, 0.24, 0.36],
+                CYAN,
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.55, 0.0],
+                [1.6, 0.3, 1.6],
+                [0.22, 0.30, 0.44],
+                CYAN,
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 1.9, 0.0],
+                [0.32, 2.6, 0.32],
+                [0.15, 0.88, 1.0],
+                CYAN,
+                1.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 3.3, 0.0],
+                [0.5, 0.25, 0.5],
+                [0.15, 0.88, 1.0],
+                CYAN,
+                1.2,
+            );
         }
         // ---- M15 satellite city hub: bold emerald-teal + dark slate civic
         // foundation, four amber-gold corner pillars and a tall warm
@@ -890,108 +1435,516 @@ fn building_visuals(
         Building::CityHub => {
             // Wide stepped civic foundation: dark slate base + emerald-teal
             // upper terrace.
-            push_box_local(out, frame, [0.0, 0.175, 0.0], [2.2, 0.35, 2.2], [0.16, 0.20, 0.26], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 0.5, 0.0], [1.5, 0.3, 1.5], [0.08, 0.52, 0.44], [0.0, 0.0, 0.0], 0.0);
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.175, 0.0],
+                [2.2, 0.35, 2.2],
+                [0.16, 0.20, 0.26],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.5, 0.0],
+                [1.5, 0.3, 1.5],
+                [0.08, 0.52, 0.44],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
             // Four corner amber-gold civic pillars.
             for sx in [-0.85f32, 0.85] {
                 for sz in [-0.85f32, 0.85] {
-                    push_box_local(out, frame, [sx, 0.95, sz], [0.18, 0.8, 0.18], [0.85, 0.60, 0.16], [1.0, 0.78, 0.22], 0.35);
+                    push_box_local(
+                        out,
+                        frame,
+                        [sx, 0.95, sz],
+                        [0.18, 0.8, 0.18],
+                        [0.85, 0.60, 0.16],
+                        [1.0, 0.78, 0.22],
+                        0.35,
+                    );
                 }
             }
             // Tall central warm golden-amber spire...
-            push_box_local(out, frame, [0.0, 1.85, 0.0], [0.34, 2.4, 0.34], [0.95, 0.72, 0.22], [1.0, 0.78, 0.22], 0.5);
+            push_box_local(
+                out,
+                frame,
+                [0.0, 1.85, 0.0],
+                [0.34, 2.4, 0.34],
+                [0.95, 0.72, 0.22],
+                [1.0, 0.78, 0.22],
+                0.5,
+            );
             // ...topped by the glowing beacon crown (bright gold x1.2).
-            push_box_local(out, frame, [0.0, 3.25, 0.0], [0.55, 0.3, 0.55], [1.0, 0.78, 0.22], [1.0, 0.78, 0.22], 1.2);
+            push_box_local(
+                out,
+                frame,
+                [0.0, 3.25, 0.0],
+                [0.55, 0.3, 0.55],
+                [1.0, 0.78, 0.22],
+                [1.0, 0.78, 0.22],
+                1.2,
+            );
         }
         // ---- Per-resource storage units (bots deposit carried loot) ----
         Building::WoodStorage => {
             // Rich cedar-oak brown logs + warm amber timber frame.
-            push_box_local(out, frame, [-0.3, 0.22, 0.0], [0.9, 0.4, 0.4], [0.52, 0.28, 0.10], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.35, 0.22, 0.25], [0.8, 0.4, 0.36], [0.62, 0.35, 0.14], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 0.62, -0.2], [0.7, 0.36, 0.36], [0.57, 0.31, 0.12], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 0.95, 0.0], [0.16, 0.16, 0.16], [0.72, 0.48, 0.16], [1.0, 0.75, 0.3], 0.8);
+            push_box_local(
+                out,
+                frame,
+                [-0.3, 0.22, 0.0],
+                [0.9, 0.4, 0.4],
+                [0.52, 0.28, 0.10],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.35, 0.22, 0.25],
+                [0.8, 0.4, 0.36],
+                [0.62, 0.35, 0.14],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.62, -0.2],
+                [0.7, 0.36, 0.36],
+                [0.57, 0.31, 0.12],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.95, 0.0],
+                [0.16, 0.16, 0.16],
+                [0.72, 0.48, 0.16],
+                [1.0, 0.75, 0.3],
+                0.8,
+            );
         }
         Building::StoneStorage => {
             // Cool charcoal-slate stone blocks + steel blue-grey trim.
-            push_box_local(out, frame, [-0.35, 0.28, -0.2], [0.8, 0.55, 0.8], [0.36, 0.40, 0.46], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.4, 0.28, 0.2], [0.7, 0.55, 0.7], [0.48, 0.52, 0.58], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 0.78, 0.0], [0.6, 0.45, 0.6], [0.42, 0.46, 0.52], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 0.35, 0.0], [1.35, 0.06, 1.35], [0.44, 0.50, 0.58], [0.55, 0.65, 0.78], 0.5);
+            push_box_local(
+                out,
+                frame,
+                [-0.35, 0.28, -0.2],
+                [0.8, 0.55, 0.8],
+                [0.36, 0.40, 0.46],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.4, 0.28, 0.2],
+                [0.7, 0.55, 0.7],
+                [0.48, 0.52, 0.58],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.78, 0.0],
+                [0.6, 0.45, 0.6],
+                [0.42, 0.46, 0.52],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.35, 0.0],
+                [1.35, 0.06, 1.35],
+                [0.44, 0.50, 0.58],
+                [0.55, 0.65, 0.78],
+                0.5,
+            );
         }
         Building::OreStorage => {
             // Deep burnt-rust terracotta crates + dark iron hopper +
             // glowing copper-orange ore pile seam.
-            push_box_local(out, frame, [-0.35, 0.26, 0.2], [0.8, 0.5, 0.7], [0.58, 0.22, 0.12], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.38, 0.26, -0.22], [0.72, 0.5, 0.72], [0.62, 0.26, 0.14], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 0.72, 0.0], [0.62, 0.42, 0.62], [0.30, 0.26, 0.26], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 0.3, 0.0], [1.3, 0.06, 1.3], [0.72, 0.36, 0.14], [1.0, 0.5, 0.15], 0.6);
+            push_box_local(
+                out,
+                frame,
+                [-0.35, 0.26, 0.2],
+                [0.8, 0.5, 0.7],
+                [0.58, 0.22, 0.12],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.38, 0.26, -0.22],
+                [0.72, 0.5, 0.72],
+                [0.62, 0.26, 0.14],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.72, 0.0],
+                [0.62, 0.42, 0.62],
+                [0.30, 0.26, 0.26],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.3, 0.0],
+                [1.3, 0.06, 1.3],
+                [0.72, 0.36, 0.14],
+                [1.0, 0.5, 0.15],
+                0.6,
+            );
         }
         Building::CrystalStorage => {
             // Deep midnight-indigo vault + bright electric turquoise crystal
             // core.
-            push_box_local(out, frame, [0.0, 0.3, 0.0], [1.5, 0.6, 1.5], [0.14, 0.18, 0.34], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [-0.45, 0.75, 0.0], [0.14, 0.9, 0.14], STEEL, [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.45, 0.75, 0.0], [0.14, 0.9, 0.14], STEEL, [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 0.85, 0.0], [0.3, 0.6, 0.3], [0.15, 0.95, 1.0], CYAN, 1.1);
-            push_box_local(out, frame, [0.0, 1.35, 0.0], [1.2, 0.1, 1.2], [0.15, 0.95, 1.0], CYAN, 0.7);
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.3, 0.0],
+                [1.5, 0.6, 1.5],
+                [0.14, 0.18, 0.34],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [-0.45, 0.75, 0.0],
+                [0.14, 0.9, 0.14],
+                STEEL,
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.45, 0.75, 0.0],
+                [0.14, 0.9, 0.14],
+                STEEL,
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.85, 0.0],
+                [0.3, 0.6, 0.3],
+                [0.15, 0.95, 1.0],
+                CYAN,
+                1.1,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 1.35, 0.0],
+                [1.2, 0.1, 1.2],
+                [0.15, 0.95, 1.0],
+                CYAN,
+                0.7,
+            );
         }
         // ---- Refiners ----
         Building::Sawmill => {
             // Warm golden-ochre timber walls + FOREST-GREEN pitched roof +
             // gleaming silver circular saw blade.
-            push_box_local(out, frame, [0.0, 0.5, 0.0], [1.5, 1.0, 1.3], [0.66, 0.42, 0.16], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 1.08, 0.0], [1.64, 0.16, 1.44], [0.16, 0.50, 0.22], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.55, 0.62, 0.5], [0.5, 0.5, 0.06], [0.82, 0.85, 0.90], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.55, 0.62, 0.5], [0.14, 0.14, 0.1], [0.9, 0.75, 0.4], [1.0, 0.8, 0.35], 0.7);
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.5, 0.0],
+                [1.5, 1.0, 1.3],
+                [0.66, 0.42, 0.16],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 1.08, 0.0],
+                [1.64, 0.16, 1.44],
+                [0.16, 0.50, 0.22],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.55, 0.62, 0.5],
+                [0.5, 0.5, 0.06],
+                [0.82, 0.85, 0.90],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.55, 0.62, 0.5],
+                [0.14, 0.14, 0.1],
+                [0.9, 0.75, 0.4],
+                [1.0, 0.8, 0.35],
+                0.7,
+            );
         }
         Building::Stonecutter => {
             // Cool steel-blue masonry walls + dark slate roof + pale stone
             // slab & bright cutting disc.
-            push_box_local(out, frame, [0.0, 0.45, 0.0], [1.4, 0.9, 1.2], [0.30, 0.44, 0.58], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 0.98, 0.0], [1.54, 0.14, 1.34], [0.22, 0.26, 0.32], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [-0.5, 0.35, 0.45], [0.42, 0.3, 0.42], [0.62, 0.64, 0.68], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [-0.5, 0.55, 0.45], [0.3, 0.08, 0.3], [0.85, 0.88, 0.92], [0.9, 0.92, 1.0], 0.6);
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.45, 0.0],
+                [1.4, 0.9, 1.2],
+                [0.30, 0.44, 0.58],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.98, 0.0],
+                [1.54, 0.14, 1.34],
+                [0.22, 0.26, 0.32],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [-0.5, 0.35, 0.45],
+                [0.42, 0.3, 0.42],
+                [0.62, 0.64, 0.68],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [-0.5, 0.55, 0.45],
+                [0.3, 0.08, 0.3],
+                [0.85, 0.88, 0.92],
+                [0.9, 0.92, 1.0],
+                0.6,
+            );
         }
         Building::Smelter => {
             // Deep CRIMSON-RED brick furnace + dark charcoal chimney +
             // blazing orange magma hearth with a warm breathing pulse.
-            push_box_local(out, frame, [0.0, 0.55, 0.0], [1.3, 1.1, 1.3], [0.68, 0.18, 0.14], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 0.42, 0.56], [0.55, 0.5, 0.22], [0.30, 0.12, 0.08], [1.0, 0.42, 0.06], 1.6 * pulse);
-            push_box_local(out, frame, [0.35, 1.55, -0.3], [0.3, 1.3, 0.3], [0.20, 0.20, 0.22], [0.0, 0.0, 0.0], 0.0);
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.55, 0.0],
+                [1.3, 1.1, 1.3],
+                [0.68, 0.18, 0.14],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.42, 0.56],
+                [0.55, 0.5, 0.22],
+                [0.30, 0.12, 0.08],
+                [1.0, 0.42, 0.06],
+                1.6 * pulse,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.35, 1.55, -0.3],
+                [0.3, 1.3, 0.3],
+                [0.20, 0.20, 0.22],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
         }
         Building::AetherRefinery => {
             // ROYAL PURPLE / VIOLET reactor tower + warm breathing plasma rings.
-            push_box_local(out, frame, [0.0, 0.4, 0.0], [1.6, 0.8, 1.6], [0.42, 0.18, 0.68], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 1.3, 0.0], [0.7, 1.4, 0.7], [0.30, 0.14, 0.50], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 2.15, 0.0], [0.9, 0.24, 0.9], [0.25, 0.95, 1.0], [1.0, 0.55, 0.16], 1.2 * pulse);
-            push_box_local(out, frame, [0.0, 2.55, 0.0], [0.34, 0.5, 0.34], [0.25, 0.95, 1.0], [1.0, 0.55, 0.16], 1.6 * pulse);
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.4, 0.0],
+                [1.6, 0.8, 1.6],
+                [0.42, 0.18, 0.68],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 1.3, 0.0],
+                [0.7, 1.4, 0.7],
+                [0.30, 0.14, 0.50],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 2.15, 0.0],
+                [0.9, 0.24, 0.9],
+                [0.25, 0.95, 1.0],
+                [1.0, 0.55, 0.16],
+                1.2 * pulse,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 2.55, 0.0],
+                [0.34, 0.5, 0.34],
+                [0.25, 0.95, 1.0],
+                [1.0, 0.55, 0.16],
+                1.6 * pulse,
+            );
         }
         Building::Workshop => {
             // Warm TERRACOTTA-AMBER walls + dark iron roof + glowing gold
             // anvil.
-            push_box_local(out, frame, [0.0, 0.5, 0.0], [1.7, 1.0, 1.5], [0.78, 0.44, 0.14], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 1.06, 0.0], [1.84, 0.14, 1.64], [0.26, 0.28, 0.34], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [-0.35, 0.35, 0.6], [0.45, 0.32, 0.32], [0.30, 0.28, 0.28], [1.0, 0.72, 0.15], 0.9);
-            push_box_local(out, frame, [0.45, 0.75, -0.4], [0.12, 0.9, 0.12], [0.26, 0.28, 0.34], [0.0, 0.0, 0.0], 0.0);
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.5, 0.0],
+                [1.7, 1.0, 1.5],
+                [0.78, 0.44, 0.14],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 1.06, 0.0],
+                [1.84, 0.14, 1.64],
+                [0.26, 0.28, 0.34],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [-0.35, 0.35, 0.6],
+                [0.45, 0.32, 0.32],
+                [0.30, 0.28, 0.28],
+                [1.0, 0.72, 0.15],
+                0.9,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.45, 0.75, -0.4],
+                [0.12, 0.9, 0.12],
+                [0.26, 0.28, 0.34],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
         }
         Building::ResearchLab => {
             // Royal cobalt-blue base + bright white-ivory observatory dome
             // + soft cyan beacon with a gentle breathing pulse.
-            push_box_local(out, frame, [0.0, 0.3, 0.0], [1.8, 0.6, 1.8], [0.18, 0.36, 0.78], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 0.75, 0.0], [1.2, 0.5, 1.2], [0.88, 0.92, 0.98], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 1.12, 0.0], [0.6, 0.4, 0.6], [0.82, 0.87, 0.95], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 1.42, 0.0], [0.18, 0.3, 0.18], [0.5, 0.7, 0.9], CYAN, 1.4 * pulse);
-            push_box_local(out, frame, [0.0, 0.62, 0.0], [1.86, 0.07, 1.86], [0.4, 0.85, 1.0], CYAN, 0.9 * pulse);
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.3, 0.0],
+                [1.8, 0.6, 1.8],
+                [0.18, 0.36, 0.78],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.75, 0.0],
+                [1.2, 0.5, 1.2],
+                [0.88, 0.92, 0.98],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 1.12, 0.0],
+                [0.6, 0.4, 0.6],
+                [0.82, 0.87, 0.95],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 1.42, 0.0],
+                [0.18, 0.3, 0.18],
+                [0.5, 0.7, 0.9],
+                CYAN,
+                1.4 * pulse,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.62, 0.0],
+                [1.86, 0.07, 1.86],
+                [0.4, 0.85, 1.0],
+                CYAN,
+                0.9 * pulse,
+            );
         }
         // ---- M15 P3 energy pad: dark slate capacitor base + glowing
         // cyan-blue charge ring + twin dark-steel pylons
         // bridged by a bright electric-cyan plasma arc.
         Building::ChargingStation => {
-            push_box_local(out, frame, [0.0, 0.14, 0.0], [1.6, 0.28, 1.6], [0.20, 0.23, 0.28], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 0.33, 0.0], [1.2, 0.10, 1.2], [0.25, 0.75, 1.0], [0.25, 0.75, 1.0], 1.3 * pulse);
-            push_box_local(out, frame, [-0.52, 0.85, 0.0], [0.16, 1.1, 0.16], [0.30, 0.33, 0.38], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.52, 0.85, 0.0], [0.16, 1.1, 0.16], [0.30, 0.33, 0.38], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 1.35, 0.0], [1.1, 0.16, 0.16], [0.2, 0.85, 1.0], [0.2, 0.85, 1.0], 1.6 * pulse);
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.14, 0.0],
+                [1.6, 0.28, 1.6],
+                [0.20, 0.23, 0.28],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.33, 0.0],
+                [1.2, 0.10, 1.2],
+                [0.25, 0.75, 1.0],
+                [0.25, 0.75, 1.0],
+                1.3 * pulse,
+            );
+            push_box_local(
+                out,
+                frame,
+                [-0.52, 0.85, 0.0],
+                [0.16, 1.1, 0.16],
+                [0.30, 0.33, 0.38],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.52, 0.85, 0.0],
+                [0.16, 1.1, 0.16],
+                [0.30, 0.33, 0.38],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 1.35, 0.0],
+                [1.1, 0.16, 0.16],
+                [0.2, 0.85, 1.0],
+                [0.2, 0.85, 1.0],
+                1.6 * pulse,
+            );
         }
         // ---- M21 Pass B: Launchpad visuals are routed through
         // `push_starship` (full 4-stage Colony Starship + liftoff anim);
@@ -1000,14 +1953,46 @@ fn building_visuals(
         Building::Road => {
             // Standalone fallback (build_entity_instances routes roads through
             // `push_road_or_bridge` for seamless neighbor connections & bridges).
-            push_box_local(out, frame, [0.0, 0.03, 0.0], [1.2, 0.06, 1.2], [0.50, 0.52, 0.56], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 0.075, 0.0], [1.05, 0.09, 1.05], [0.35, 0.37, 0.41], [0.55, 0.60, 0.68], 0.08);
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.03, 0.0],
+                [1.2, 0.06, 1.2],
+                [0.50, 0.52, 0.56],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.075, 0.0],
+                [1.05, 0.09, 1.05],
+                [0.35, 0.37, 0.41],
+                [0.55, 0.60, 0.68],
+                0.08,
+            );
         }
         // ---- M17 ramp: paved base slab + lighter sloped cap bridging a
         // 1-voxel step (emissive edge so it reads at night).
         Building::Ramp => {
-            push_box_local(out, frame, [0.0, 0.03, 0.0], [1.2, 0.06, 1.2], [0.46, 0.48, 0.52], [0.0, 0.0, 0.0], 0.0);
-            push_box_local(out, frame, [0.0, 0.13, 0.0], [1.0, 0.18, 1.0], [0.60, 0.63, 0.68], [0.78, 0.82, 0.90], 0.12);
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.03, 0.0],
+                [1.2, 0.06, 1.2],
+                [0.46, 0.48, 0.52],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.13, 0.0],
+                [1.0, 0.18, 1.0],
+                [0.60, 0.63, 0.68],
+                [0.78, 0.82, 0.90],
+                0.12,
+            );
         }
     }
 }
@@ -1063,7 +2048,15 @@ fn rocket_stage_geometry(out: &mut Vec<EInst>, frame: Mat4, stage: u8, frac: f32
                 );
             }
             // Dark engine skirt ring.
-            push_box_local(out, frame, [0.0, 0.10, 0.0], [0.64, 0.14, 0.64], [0.30, 0.32, 0.38], [0.0, 0.0, 0.0], 0.0);
+            push_box_local(
+                out,
+                frame,
+                [0.0, 0.10, 0.0],
+                [0.64, 0.14, 0.64],
+                [0.30, 0.32, 0.38],
+                [0.0, 0.0, 0.0],
+                0.0,
+            );
         }
         // ---- Stage 3: Thruster Bells & Aether Drive ----
         3 => {
@@ -1152,7 +2145,13 @@ fn rocket_stage_geometry(out: &mut Vec<EInst>, frame: Mat4, stage: u8, frac: f32
 /// white-cyan Aether plasma core (emissive ~3.5), mid bright gold-orange
 /// flame cone (emissive ~2.6), plus warm smoke/ember cubes billowing near
 /// the blast pad while `lift < 24.0`.
-fn push_liftoff_plume(out: &mut Vec<EInst>, rocket_frame: Mat4, pad_frame: Mat4, t: f32, lift: f32) {
+fn push_liftoff_plume(
+    out: &mut Vec<EInst>,
+    rocket_frame: Mat4,
+    pad_frame: Mat4,
+    t: f32,
+    lift: f32,
+) {
     // A bounded ignition boost makes the moving exhaust visibly punchier.
     let boost = if t > 0.0 { 1.35 } else { 1.0 };
     // Layer 1: inner blinding white-cyan Aether plasma core.
@@ -1219,33 +2218,117 @@ fn push_starship(out: &mut Vec<EInst>, colony: &Colony, tile: TileCoord, offset:
     let pulse = 0.75 + 0.45 * (colony.tick_count as f32 * 0.5).sin();
     // ---- Stage 1: heavy launchpad & lattice gantry (always stays) ----
     // Wide armored dark-steel blast foundation + steel deck plate.
-    push_box_local(out, pad_frame, [0.0, 0.09, 0.0], [2.35, 0.18, 2.35], [0.15, 0.16, 0.20], [0.0, 0.0, 0.0], 0.0);
-    push_box_local(out, pad_frame, [0.0, 0.21, 0.0], [1.92, 0.08, 1.92], [0.24, 0.25, 0.30], [0.0, 0.0, 0.0], 0.0);
+    push_box_local(
+        out,
+        pad_frame,
+        [0.0, 0.09, 0.0],
+        [2.35, 0.18, 2.35],
+        [0.15, 0.16, 0.20],
+        [0.0, 0.0, 0.0],
+        0.0,
+    );
+    push_box_local(
+        out,
+        pad_frame,
+        [0.0, 0.21, 0.0],
+        [1.92, 0.08, 1.92],
+        [0.24, 0.25, 0.30],
+        [0.0, 0.0, 0.0],
+        0.0,
+    );
     // Hazard stripes around the blast deck (alternating orange-red / dark).
     for i in 0..6usize {
         let x = -0.9 + i as f32 * 0.36;
-        let col = if i % 2 == 0 { [0.92, 0.36, 0.16] } else { [0.10, 0.10, 0.12] };
-        push_box_local(out, pad_frame, [x, 0.26, 0.99], [0.20, 0.03, 0.10], col, [0.0, 0.0, 0.0], 0.0);
-        push_box_local(out, pad_frame, [x, 0.26, -0.99], [0.20, 0.03, 0.10], col, [0.0, 0.0, 0.0], 0.0);
+        let col = if i % 2 == 0 {
+            [0.92, 0.36, 0.16]
+        } else {
+            [0.10, 0.10, 0.12]
+        };
+        push_box_local(
+            out,
+            pad_frame,
+            [x, 0.26, 0.99],
+            [0.20, 0.03, 0.10],
+            col,
+            [0.0, 0.0, 0.0],
+            0.0,
+        );
+        push_box_local(
+            out,
+            pad_frame,
+            [x, 0.26, -0.99],
+            [0.20, 0.03, 0.10],
+            col,
+            [0.0, 0.0, 0.0],
+            0.0,
+        );
     }
     // Orange-red lattice gantry rails rising on the +X side (~4.2 tall).
     for sz in [-0.32f32, 0.32] {
-        push_box_local(out, pad_frame, [1.06, 2.1, sz], [0.09, 4.2, 0.09], [0.92, 0.36, 0.16], [0.0, 0.0, 0.0], 0.0);
+        push_box_local(
+            out,
+            pad_frame,
+            [1.06, 2.1, sz],
+            [0.09, 4.2, 0.09],
+            [0.92, 0.36, 0.16],
+            [0.0, 0.0, 0.0],
+            0.0,
+        );
     }
     for y in [0.9f32, 2.0, 3.1, 4.05] {
-        push_box_local(out, pad_frame, [1.06, y, 0.0], [0.07, 0.06, 0.74], STEEL, [0.0, 0.0, 0.0], 0.0);
+        push_box_local(
+            out,
+            pad_frame,
+            [1.06, y, 0.0],
+            [0.07, 0.06, 0.74],
+            STEEL,
+            [0.0, 0.0, 0.0],
+            0.0,
+        );
     }
     // Gantry apex beacon (aerospace orange-red, pulsing).
-    push_box_local(out, pad_frame, [1.06, 4.30, 0.0], [0.14, 0.12, 0.14], [1.0, 0.55, 0.25], [1.0, 0.55, 0.25], 1.6 * pulse);
+    push_box_local(
+        out,
+        pad_frame,
+        [1.06, 4.30, 0.0],
+        [0.14, 0.12, 0.14],
+        [1.0, 0.55, 0.25],
+        [1.0, 0.55, 0.25],
+        1.6 * pulse,
+    );
     // 4 red-amber corner warning lights.
     for sx in [-1.02f32, 1.02] {
         for sz in [-1.02f32, 1.02] {
-            push_box_local(out, pad_frame, [sx, 0.36, sz], [0.08, 0.08, 0.08], [1.0, 0.40, 0.20], [1.0, 0.40, 0.20], 1.2);
+            push_box_local(
+                out,
+                pad_frame,
+                [sx, 0.36, sz],
+                [0.08, 0.08, 0.08],
+                [1.0, 0.40, 0.20],
+                [1.0, 0.40, 0.20],
+                1.2,
+            );
         }
     }
     // Fuel umbilical arm reaching from the gantry to the rocket base.
-    push_box_local(out, pad_frame, [0.62, 1.35, 0.0], [0.95, 0.10, 0.12], STEEL, [0.0, 0.0, 0.0], 0.0);
-    push_box_local(out, pad_frame, [0.24, 1.35, 0.0], [0.14, 0.18, 0.16], [0.20, 0.21, 0.25], [0.0, 0.0, 0.0], 0.0);
+    push_box_local(
+        out,
+        pad_frame,
+        [0.62, 1.35, 0.0],
+        [0.95, 0.10, 0.12],
+        STEEL,
+        [0.0, 0.0, 0.0],
+        0.0,
+    );
+    push_box_local(
+        out,
+        pad_frame,
+        [0.24, 1.35, 0.0],
+        [0.14, 0.18, 0.16],
+        [0.20, 0.21, 0.25],
+        [0.0, 0.0, 0.0],
+        0.0,
+    );
     // ---- Radial acceleration: the starship rises off the gantry ----
     let lift = rocket_lift(colony.launch_anim);
     if lift > 160.0 {
@@ -1274,8 +2357,20 @@ fn push_starship(out: &mut Vec<EInst>, colony: &Colony, tile: TileCoord, offset:
             .iter()
             .enumerate()
             {
-                let col = if i % 2 == 0 { [0.25, 0.95, 1.0] } else { [1.0, 0.82, 0.25] };
-                push_box_local(out, pad_frame, [*sx, 0.62, *sz], [0.06, 0.55, 0.06], col, col, 1.5 * pulse);
+                let col = if i % 2 == 0 {
+                    [0.25, 0.95, 1.0]
+                } else {
+                    [1.0, 0.82, 0.25]
+                };
+                push_box_local(
+                    out,
+                    pad_frame,
+                    [*sx, 0.62, *sz],
+                    [0.06, 0.55, 0.06],
+                    col,
+                    col,
+                    1.5 * pulse,
+                );
             }
             for i in 0..6usize {
                 let a = i as f32 * 1.047; // deterministic shimmer ring
@@ -1307,7 +2402,12 @@ fn carried_look(res: crate::sim::economy::Resource) -> ([f32; 3], [f32; 3], f32,
     use crate::sim::economy::Resource as R;
     const BLOCK: [f32; 3] = [0.34, 0.30, 0.34];
     match res {
-        R::Wood | R::Planks => ([0.62, 0.38, 0.18], [0.8, 0.55, 0.25], 0.35, [0.52, 0.24, 0.24]),
+        R::Wood | R::Planks => (
+            [0.62, 0.38, 0.18],
+            [0.8, 0.55, 0.25],
+            0.35,
+            [0.52, 0.24, 0.24],
+        ),
         R::Stone | R::StoneBrick => ([0.68, 0.72, 0.78], [0.78, 0.82, 0.88], 0.30, BLOCK),
         R::IronOre | R::IronIngot => ([0.86, 0.48, 0.24], [1.0, 0.6, 0.25], 0.40, BLOCK),
         R::AetherCrystal | R::AetherCell => ([0.25, 0.95, 1.0], [0.5, 1.0, 1.0], 1.60, BLOCK),
@@ -1318,10 +2418,10 @@ fn carried_look(res: crate::sim::economy::Resource) -> ([f32; 3], [f32; 3], f32,
 /// Equipped pickaxe head color by tool tier (Tier 0 = bare hands).
 fn pick_head(tier: u8) -> Option<[f32; 3]> {
     match tier {
-        1 => Some([0.5, 0.35, 0.18]), // WoodPick
+        1 => Some([0.5, 0.35, 0.18]),  // WoodPick
         2 => Some([0.55, 0.55, 0.58]), // StonePick
         3 => Some([0.85, 0.88, 0.92]), // IronPick
-        _ => None,                      // BareHands
+        _ => None,                     // BareHands
     }
 }
 
@@ -1364,13 +2464,7 @@ pub fn build_entity_instances(colony: &Colony, offset: Vec3) -> Vec<EInst> {
                 push_starship(&mut insts, colony, p.tile, offset);
             } else {
                 let frame = tile_frame(colony, p.tile, 0.0, offset);
-                building_visuals(
-                    &mut insts,
-                    frame,
-                    p.kind,
-                    time,
-                    building_phase(p.tile),
-                );
+                building_visuals(&mut insts, frame, p.kind, time, building_phase(p.tile));
             }
         }
     }
@@ -1409,7 +2503,11 @@ pub fn build_entity_instances(colony: &Colony, offset: Vec3) -> Vec<EInst> {
         // M15 P3: depleted (stopped) bots get a dark pulsing amber-red visor.
         let depleted = b.is_depleted();
         let (visor, visor_em) = if depleted {
-            let pulse = if colony.tick_count.is_multiple_of(2) { 0.35 } else { 0.15 };
+            let pulse = if colony.tick_count.is_multiple_of(2) {
+                0.35
+            } else {
+                0.15
+            };
             ([1.0, 0.25, 0.12], pulse)
         } else if elder {
             let silver = [0.86, 0.89, 0.94];
@@ -1427,16 +2525,44 @@ pub fn build_entity_instances(colony: &Colony, offset: Vec3) -> Vec<EInst> {
             (visor, 0.9)
         };
         // Body + glowing visor.
-        push_box_local(&mut insts, frame, [0.0, 0.0, 0.0], [w, 0.9, w], body, [0.0, 0.0, 0.0], 0.0);
-        push_box_local(&mut insts, frame, [0.0, 0.32, 0.28], [0.34, 0.16, 0.1], visor, visor, visor_em);
+        push_box_local(
+            &mut insts,
+            frame,
+            [0.0, 0.0, 0.0],
+            [w, 0.9, w],
+            body,
+            [0.0, 0.0, 0.0],
+            0.0,
+        );
+        push_box_local(
+            &mut insts,
+            frame,
+            [0.0, 0.32, 0.28],
+            [0.34, 0.16, 0.1],
+            visor,
+            visor,
+            visor_em,
+        );
         // Backpack (faction-tinted, darker).
         let pack = [body[0] * 0.7, body[1] * 0.7, body[2] * 0.7];
-        push_box_local(&mut insts, frame, [0.0, 0.12, -0.32], [0.34, 0.4, 0.18], pack, [0.0, 0.0, 0.0], 0.0);
+        push_box_local(
+            &mut insts,
+            frame,
+            [0.0, 0.12, -0.32],
+            [0.34, 0.4, 0.18],
+            pack,
+            [0.0, 0.0, 0.0],
+            0.0,
+        );
         // M15: strain crest / shoulder band on top/back in vivid strain
         // color. Well-fed harvesters (energy >= 120, about to reproduce)
         // make the crest emit a subtle warm glow.
         let crest_em = if b.kind.harvests() && b.energy >= 120.0 {
-            [strain_col[0] * 0.85, strain_col[1] * 0.85, strain_col[2] * 0.85]
+            [
+                strain_col[0] * 0.85,
+                strain_col[1] * 0.85,
+                strain_col[2] * 0.85,
+            ]
         } else {
             [0.0, 0.0, 0.0]
         };
@@ -1455,16 +2581,48 @@ pub fn build_entity_instances(colony: &Colony, offset: Vec3) -> Vec<EInst> {
                 // Pickaxe: handle always; head color by equipped tier
                 // (Tier 0 = bare hands: no pickaxe at all).
                 if let Some(head) = pick_head(b.tier) {
-                    push_box_local(&mut insts, frame, [0.36, 0.18, 0.0], [0.06, 0.5, 0.06], [0.42, 0.3, 0.18], [0.0, 0.0, 0.0], 0.0);
-                    push_box_local(&mut insts, frame, [0.36, 0.44, 0.0], [0.28, 0.08, 0.08], head, [0.0, 0.0, 0.0], 0.0);
+                    push_box_local(
+                        &mut insts,
+                        frame,
+                        [0.36, 0.18, 0.0],
+                        [0.06, 0.5, 0.06],
+                        [0.42, 0.3, 0.18],
+                        [0.0, 0.0, 0.0],
+                        0.0,
+                    );
+                    push_box_local(
+                        &mut insts,
+                        frame,
+                        [0.36, 0.44, 0.0],
+                        [0.28, 0.08, 0.08],
+                        head,
+                        [0.0, 0.0, 0.0],
+                        0.0,
+                    );
                 }
             }
             BotKind::Hauler => {
                 // Empty crate (filled crate is drawn below for ANY carrier).
-                push_box_local(&mut insts, frame, [0.0, 0.62, 0.0], [0.4, 0.3, 0.4], [0.55, 0.4, 0.22], [1.0, 0.8, 0.3], 0.0);
+                push_box_local(
+                    &mut insts,
+                    frame,
+                    [0.0, 0.62, 0.0],
+                    [0.4, 0.3, 0.4],
+                    [0.55, 0.4, 0.22],
+                    [1.0, 0.8, 0.3],
+                    0.0,
+                );
             }
             BotKind::Researcher => {
-                push_box_local(&mut insts, frame, [0.34, 0.3, 0.1], [0.2, 0.14, 0.16], [0.4, 0.5, 0.7], CYAN, 0.7);
+                push_box_local(
+                    &mut insts,
+                    frame,
+                    [0.34, 0.3, 0.1],
+                    [0.2, 0.14, 0.16],
+                    [0.4, 0.5, 0.7],
+                    CYAN,
+                    0.7,
+                );
             }
         }
         // Carried resource blocks overhead (ANY bot with loot in hand),
@@ -1495,8 +2653,20 @@ pub fn build_entity_instances(colony: &Colony, offset: Vec3) -> Vec<EInst> {
         // M15 P3: low-battery beacon pip floating above a stopped bot so
         // stranded bots are findable from orbit (need a share or Charger).
         if depleted {
-            let pulse = if colony.tick_count.is_multiple_of(4) { 1.0 } else { 0.5 };
-            push_box_local(&mut insts, frame, [0.0, 1.05, 0.0], [0.14, 0.14, 0.14], [1.0, 0.45, 0.15], [1.0, 0.35, 0.12], 1.4 * pulse);
+            let pulse = if colony.tick_count.is_multiple_of(4) {
+                1.0
+            } else {
+                0.5
+            };
+            push_box_local(
+                &mut insts,
+                frame,
+                [0.0, 1.05, 0.0],
+                [0.14, 0.14, 0.14],
+                [1.0, 0.45, 0.15],
+                [1.0, 0.35, 0.12],
+                1.4 * pulse,
+            );
         }
         // Active mining sparks (bot mid-swing on a node / hammering a
         // blueprint): M19 Pass B — 2 small animated ORBITING spark/dust
@@ -1526,8 +2696,20 @@ pub fn build_entity_instances(colony: &Colony, offset: Vec3) -> Vec<EInst> {
         if let Some(&floor_h) = colony.tunnels.get(&b.tile)
             && floor_h < colony.world.height(b.tile)
         {
-            let pulse = if colony.tick_count.is_multiple_of(2) { 1.0 } else { 0.55 };
-            push_box_local(&mut insts, frame, [0.0, 1.02, 0.0], [0.15, 0.15, 0.15], [0.45, 0.9, 1.0], [1.0, 0.72, 0.25], 1.35 * pulse);
+            let pulse = if colony.tick_count.is_multiple_of(2) {
+                1.0
+            } else {
+                0.55
+            };
+            push_box_local(
+                &mut insts,
+                frame,
+                [0.0, 1.02, 0.0],
+                [0.15, 0.15, 0.15],
+                [0.45, 0.9, 1.0],
+                [1.0, 0.72, 0.25],
+                1.35 * pulse,
+            );
         }
     }
     // 3. Connected stone pavement roads, elevated viaduct bridges (water OR
@@ -1537,7 +2719,9 @@ pub fn build_entity_instances(colony: &Colony, offset: Vec3) -> Vec<EInst> {
             continue;
         }
         match p.kind {
-            Building::Road => push_road_or_bridge(&mut insts, colony, p.tile, offset, &roads, &all_buildings),
+            Building::Road => {
+                push_road_or_bridge(&mut insts, colony, p.tile, offset, &roads, &all_buildings)
+            }
             Building::Ramp => push_ramp(&mut insts, colony, p.tile, offset),
             _ => {}
         }
@@ -1681,16 +2865,8 @@ pub fn build_scene_instances(
                     [0.0; 3],
                 );
             }
-            Block::AetherCore
-                if colony.world.overlay.get(&tile) != Some(&Block::AetherCore) =>
-            {
-                push_model(
-                    &mut models,
-                    ModelId::OreCrystal,
-                    frame,
-                    [1.0; 3],
-                    [0.0; 3],
-                );
+            Block::AetherCore if colony.world.overlay.get(&tile) != Some(&Block::AetherCore) => {
+                push_model(&mut models, ModelId::OreCrystal, frame, [1.0; 3], [0.0; 3]);
             }
             _ => {}
         }
@@ -1723,10 +2899,18 @@ pub fn build_scene_instances(
             * Mat4::from_scale(Vec3::new(sxz, sy, sxz));
         let depleted = b.is_depleted();
         let em = if depleted {
-            let pulse = if colony.tick_count.is_multiple_of(2) { 0.18 } else { 0.05 };
+            let pulse = if colony.tick_count.is_multiple_of(2) {
+                0.18
+            } else {
+                0.05
+            };
             [pulse, 0.02, 0.01]
         } else if b.kind.harvests() && b.energy >= 120.0 {
-            [strain_col[0] * 0.12, strain_col[1] * 0.12, strain_col[2] * 0.12]
+            [
+                strain_col[0] * 0.12,
+                strain_col[1] * 0.12,
+                strain_col[2] * 0.12,
+            ]
         } else {
             [0.0; 3]
         };
@@ -1755,7 +2939,11 @@ pub fn build_scene_instances(
         }
         // Low-battery beacon pip above stopped bots.
         if depleted {
-            let pulse = if colony.tick_count.is_multiple_of(4) { 1.0 } else { 0.5 };
+            let pulse = if colony.tick_count.is_multiple_of(4) {
+                1.0
+            } else {
+                0.5
+            };
             push_box_local(
                 &mut insts,
                 frame,
@@ -1789,7 +2977,11 @@ pub fn build_scene_instances(
         if let Some(&floor_h) = colony.tunnels.get(&b.tile)
             && floor_h < colony.world.height(b.tile)
         {
-            let pulse = if colony.tick_count.is_multiple_of(2) { 1.0 } else { 0.55 };
+            let pulse = if colony.tick_count.is_multiple_of(2) {
+                1.0
+            } else {
+                0.55
+            };
             push_box_local(
                 &mut insts,
                 frame,
@@ -1816,8 +3008,7 @@ pub fn build_scene_instances(
                 let tw = if colony.is_tile_discovered(nb_ref) {
                     (road_deck_pos(colony, nb_ref) - deck).length()
                 } else {
-                    (nb_ref.normal() - up)
-                        .length()
+                    (nb_ref.normal() - up).length()
                         * (crate::voxel::PLANET_R
                             + crate::voxel::SEA_LEVEL as f32 * crate::voxel::LAYER_H)
                 }
@@ -1867,83 +3058,32 @@ fn voyage_model(
     (id, voyage_cube(model, color, emissive))
 }
 
-fn orb_color(theme: PlanetTheme) -> [f32; 3] {
-    match theme {
-        PlanetTheme::Terran => [0.30, 0.72, 0.36],
-        PlanetTheme::Archipelago => [0.12, 0.58, 0.78],
-        PlanetTheme::FrozenAlpine => [0.68, 0.84, 0.98],
-        PlanetTheme::VolcanicIron => [0.82, 0.25, 0.08],
-        PlanetTheme::AetherDesert => [0.92, 0.64, 0.22],
-    }
-}
-
-/// A small voxel-shell orb plus a dotted atmospheric ring. Both are ordinary
-/// cube instances, so the transit scene needs no additional GPU pipeline.
-fn push_voyage_orb(out: &mut Vec<EInst>, center: Vec3, radius: f32, theme: PlanetTheme) {
-    let base = orb_color(theme);
-    let core = Mat4::from_translation(center) * Mat4::from_scale(Vec3::splat(radius * 0.82));
-    out.push(voyage_cube(core, base.map(|c| c * 0.72), [0.02, 0.03, 0.05]));
-
-    for x in -2i32..=2i32 {
-        for y in -2i32..=2i32 {
-            for z in -2i32..=2i32 {
-                let local = Vec3::new(x as f32, y as f32, z as f32) * (radius * 0.34);
-                let d = local.length() / radius;
-                if !(0.42..=1.12).contains(&d) {
-                    continue;
-                }
-                let shade = 0.86 + ((x + y + z) % 3).abs() as f32 * 0.06;
-                let color = base.map(|c| (c * shade).min(1.0));
-                let model = Mat4::from_translation(center + local)
-                    * Mat4::from_scale(Vec3::splat(radius * 0.44));
-                out.push(voyage_cube(model, color, [0.025, 0.035, 0.055]));
-            }
-        }
-    }
-
-    let normal = center.normalize_or(Vec3::Y);
-    let ring_u = normal.cross(Vec3::Z).normalize_or(Vec3::X);
-    let ring_v = normal.cross(ring_u).normalize_or(Vec3::Y);
-    for i in 0..32 {
-        let angle = i as f32 * std::f32::consts::TAU / 32.0;
-        let radial = ring_u * angle.cos() + ring_v * angle.sin();
-        let tangent = -ring_u * angle.sin() + ring_v * angle.cos();
-        let basis = Mat3::from_cols(tangent, normal, radial);
-        let model = Mat4::from_translation(center + radial * (radius * 1.24))
-            * Mat4::from_mat3(basis)
-            * Mat4::from_scale(Vec3::new(radius * 0.24, radius * 0.035, radius * 0.035));
-        let cyan = i % 4 != 0;
-        let color = if cyan { [0.20, 0.85, 1.0] } else { [1.0, 0.72, 0.20] };
-        let emissive = if cyan { [0.20, 1.20, 1.80] } else { [1.40, 0.72, 0.16] };
-        out.push(voyage_cube(model, color, emissive));
-    }
-}
-
-/// Build the galaxy transit scene: two biome orbs, the oriented Starship,
-/// and exactly fourteen samples of its cyan/gold Aether exhaust trail.
+/// Build the galaxy transit scene: only the oriented Starship and exactly
+/// fourteen samples of its cyan/gold Aether exhaust trail. Planets are drawn
+/// separately by the real 3D galaxy renderer.
 pub fn build_transit_instances(
     voyage: &super::voyage::VoyageState,
 ) -> (Vec<EInst>, Vec<(super::models::ModelId, EInst)>) {
     use super::models::ModelId;
-    use super::voyage::{DEST_POS, DEPART_POS, transit_bezier};
 
     let mut out = Vec::new();
-    push_voyage_orb(&mut out, DEPART_POS, 13.0, voyage.from_theme);
-    push_voyage_orb(&mut out, DEST_POS, 15.0, voyage.to_theme);
-
     let t = voyage.act_progress();
-    let (ship_pos, forward) = transit_bezier(t);
+    let (ship_pos, forward) = voyage.transit_pos(t);
     for i in 0..14 {
         let age = i as f32 / 13.0;
         let trail_t = t - (i + 1) as f32 * 0.018;
-        let (trail_pos, trail_forward) = transit_bezier(trail_t);
+        let (trail_pos, trail_forward) = voyage.transit_pos(trail_t);
         let rotation = Quat::from_rotation_arc(Vec3::Y, trail_forward);
         let scale = (0.72 - age * 0.34).max(0.20);
         let model = Mat4::from_translation(trail_pos)
             * Mat4::from_mat3(Mat3::from_quat(rotation))
             * Mat4::from_scale(Vec3::new(scale, scale * 1.8, scale));
         let cyan = i % 3 != 0;
-        let color = if cyan { [0.20, 0.90, 1.0] } else { [1.0, 0.74, 0.22] };
+        let color = if cyan {
+            [0.20, 0.90, 1.0]
+        } else {
+            [1.0, 0.74, 0.22]
+        };
         let glow = (1.0 - age * 0.65) * 1.8;
         let emissive = if cyan {
             [0.15 * glow, 0.85 * glow, 1.20 * glow]
@@ -1957,7 +3097,12 @@ pub fn build_transit_instances(
     let ship = Mat4::from_translation(ship_pos)
         * Mat4::from_mat3(Mat3::from_quat(rotation))
         * Mat4::from_scale(Vec3::splat(3.5));
-    let models = vec![voyage_model(ModelId::StarshipS4, ship, [1.0; 3], [0.08, 0.16, 0.22])];
+    let models = vec![voyage_model(
+        ModelId::StarshipS4,
+        ship,
+        [1.0; 3],
+        [0.08, 0.16, 0.22],
+    )];
     out.truncate(MAX_ENTITIES);
     (out, models)
 }
@@ -1972,7 +3117,8 @@ pub fn build_entry_instances(
     let progress = voyage.act_progress();
     let altitude = 32.0 * (1.0 - progress);
     let up = tile_normal(colony.core_tile);
-    let base = crate::voxel::surface_pos_for(colony.core_tile, colony.world.height(colony.core_tile));
+    let base =
+        crate::voxel::surface_pos_for(colony.core_tile, colony.world.height(colony.core_tile));
     let frame = Mat4::from_translation(base + up * altitude)
         * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(Vec3::Y, up)));
     let ship = frame * Mat4::from_scale(Vec3::splat(1.95));
@@ -1997,7 +3143,11 @@ pub fn build_entry_instances(
             * Mat4::from_translation(local)
             * Mat4::from_scale(Vec3::new(scale, scale * 1.8, scale));
         let cyan = i % 3 != 0;
-        let color = if cyan { [0.25, 0.92, 1.0] } else { [1.0, 0.72, 0.20] };
+        let color = if cyan {
+            [0.25, 0.92, 1.0]
+        } else {
+            [1.0, 0.72, 0.20]
+        };
         let glow = flare * flicker * 1.8;
         let emissive = if cyan {
             [0.15 * glow, 0.85 * glow, 1.20 * glow]
@@ -2012,7 +3162,12 @@ pub fn build_entry_instances(
 /// M20: pulsing cyan-gold ANCHOR ring on the pinned highway start tile
 /// (Tool::Highway first click) — ground ring + 4 golden corner pins so the
 /// player clearly sees where their point-to-point highway begins.
-pub fn build_highway_anchor(colony: &Colony, tile: TileCoord, offset: Vec3, tick: u64) -> Vec<EInst> {
+pub fn build_highway_anchor(
+    colony: &Colony,
+    tile: TileCoord,
+    offset: Vec3,
+    tick: u64,
+) -> Vec<EInst> {
     let mut out: Vec<EInst> = Vec::new();
     if !colony.is_tile_discovered(tile) {
         return out;
@@ -2022,11 +3177,27 @@ pub fn build_highway_anchor(colony: &Colony, tile: TileCoord, offset: Vec3, tick
     let cyan = [0.30, 0.85, 1.0];
     let gold = [1.0, 0.82, 0.25];
     // Pulsing cyan-gold ground ring.
-    push_box_local(&mut out, frame, [0.0, 0.03, 0.0], [1.30, 0.07, 1.30], cyan, cyan, 1.5 * pulse);
+    push_box_local(
+        &mut out,
+        frame,
+        [0.0, 0.03, 0.0],
+        [1.30, 0.07, 1.30],
+        cyan,
+        cyan,
+        1.5 * pulse,
+    );
     // 4 golden corner pins.
     for sx in [-0.55f32, 0.55] {
         for sz in [-0.55f32, 0.55] {
-            push_box_local(&mut out, frame, [sx, 0.30, sz], [0.09, 0.50, 0.09], gold, gold, 1.2 * pulse);
+            push_box_local(
+                &mut out,
+                frame,
+                [sx, 0.30, sz],
+                [0.09, 0.50, 0.09],
+                gold,
+                gold,
+                1.2 * pulse,
+            );
         }
     }
     out.truncate(MAX_ENTITIES);
@@ -2087,9 +3258,9 @@ pub fn build_era_weather(
                 let pos = anchor + t_right * (dx + sway) + t_fwd * dz + up * alt;
                 // Slender diagonal streak: tangent frame tilted ~18 deg.
                 let basis = Mat3::from_cols(t_right, up, t_fwd);
-                let frame =
-                    Mat4::from_translation(pos + offset) * Mat4::from_mat3(basis)
-                        * Mat4::from_rotation_z(0.32);
+                let frame = Mat4::from_translation(pos + offset)
+                    * Mat4::from_mat3(basis)
+                    * Mat4::from_rotation_z(0.32);
                 push_box_local(
                     &mut out,
                     frame,
@@ -2236,7 +3407,12 @@ pub fn build_highway_preview(
 /// M13: bright pulsing GOLDEN corner-bracket ring around the selected
 /// building: ground halo + 4 corner posts + top bracket arms, pulsing with
 /// `tick`. Returns the instance list (empty when no selection).
-pub fn build_selection_ring(colony: &Colony, tile: TileCoord, offset: Vec3, tick: u64) -> Vec<EInst> {
+pub fn build_selection_ring(
+    colony: &Colony,
+    tile: TileCoord,
+    offset: Vec3,
+    tick: u64,
+) -> Vec<EInst> {
     let mut out: Vec<EInst> = Vec::new();
     if !colony.is_tile_discovered(tile) {
         return out;
@@ -2246,13 +3422,45 @@ pub fn build_selection_ring(colony: &Colony, tile: TileCoord, offset: Vec3, tick
     let gold = [1.0, 0.82, 0.25];
     let e = 0.56; // corner offset (half tile + margin)
     // Ground halo ring.
-    push_box_local(&mut out, frame, [0.0, 0.02, 0.0], [1.34, 0.05, 1.34], gold, gold, 0.9 * pulse);
+    push_box_local(
+        &mut out,
+        frame,
+        [0.0, 0.02, 0.0],
+        [1.34, 0.05, 1.34],
+        gold,
+        gold,
+        0.9 * pulse,
+    );
     // Corner posts + bracket arms toward the tile centre.
     for sx in [-e, e] {
         for sz in [-e, e] {
-            push_box_local(&mut out, frame, [sx, 0.30, sz], [0.08, 0.55, 0.08], gold, gold, 1.1 * pulse);
-            push_box_local(&mut out, frame, [sx * 0.5, 0.56, sz], [e, 0.07, 0.07], gold, gold, 1.1 * pulse);
-            push_box_local(&mut out, frame, [sx, 0.56, sz * 0.5], [0.07, 0.07, e], gold, gold, 1.1 * pulse);
+            push_box_local(
+                &mut out,
+                frame,
+                [sx, 0.30, sz],
+                [0.08, 0.55, 0.08],
+                gold,
+                gold,
+                1.1 * pulse,
+            );
+            push_box_local(
+                &mut out,
+                frame,
+                [sx * 0.5, 0.56, sz],
+                [e, 0.07, 0.07],
+                gold,
+                gold,
+                1.1 * pulse,
+            );
+            push_box_local(
+                &mut out,
+                frame,
+                [sx, 0.56, sz * 0.5],
+                [0.07, 0.07, e],
+                gold,
+                gold,
+                1.1 * pulse,
+            );
         }
     }
     out.truncate(MAX_ENTITIES);
@@ -2288,11 +3496,35 @@ pub fn build_beacon_instances(
             FeedKind::Tech => [0.75, 0.5, 1.0],
         };
         // Ground ring (flat wide box).
-        push_box_local(&mut out, frame, [0.0, 0.0, 0.0], [1.7, 0.1, 1.7], col, col, glow * 1.6);
+        push_box_local(
+            &mut out,
+            frame,
+            [0.0, 0.0, 0.0],
+            [1.7, 0.1, 1.7],
+            col,
+            col,
+            glow * 1.6,
+        );
         // Vertical light pillar.
-        push_box_local(&mut out, frame, [0.0, 1.5, 0.0], [0.14, 3.0, 0.14], col, col, glow * 2.0);
+        push_box_local(
+            &mut out,
+            frame,
+            [0.0, 1.5, 0.0],
+            [0.14, 3.0, 0.14],
+            col,
+            col,
+            glow * 2.0,
+        );
         // Bright cap.
-        push_box_local(&mut out, frame, [0.0, 3.1, 0.0], [0.3, 0.3, 0.3], col, col, glow * 2.4);
+        push_box_local(
+            &mut out,
+            frame,
+            [0.0, 3.1, 0.0],
+            [0.3, 0.3, 0.3],
+            col,
+            col,
+            glow * 2.4,
+        );
     }
     out.truncate(MAX_ENTITIES);
     out
@@ -2369,9 +3601,33 @@ pub fn build_fx_instances(
             for a in [-e, e] {
                 for b in [-e, e] {
                     // 4 edges along X, Y, Z at the frame's corners (local).
-                    push_box_local(&mut out, frame, [0.0, a, b], [1.06, th, th], g.color, g.emissive, g.emissive_scale);
-                    push_box_local(&mut out, frame, [a, 0.0, b], [th, 1.06, th], g.color, g.emissive, g.emissive_scale);
-                    push_box_local(&mut out, frame, [a, b, 0.0], [th, th, 1.06], g.color, g.emissive, g.emissive_scale);
+                    push_box_local(
+                        &mut out,
+                        frame,
+                        [0.0, a, b],
+                        [1.06, th, th],
+                        g.color,
+                        g.emissive,
+                        g.emissive_scale,
+                    );
+                    push_box_local(
+                        &mut out,
+                        frame,
+                        [a, 0.0, b],
+                        [th, 1.06, th],
+                        g.color,
+                        g.emissive,
+                        g.emissive_scale,
+                    );
+                    push_box_local(
+                        &mut out,
+                        frame,
+                        [a, b, 0.0],
+                        [th, th, 1.06],
+                        g.color,
+                        g.emissive,
+                        g.emissive_scale,
+                    );
                 }
             }
         }
@@ -2387,9 +3643,9 @@ pub fn build_fx_instances(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sim::buildings::Placed;
-    use crate::sim::bot::Bot;
     use crate::sim::Colony;
+    use crate::sim::bot::Bot;
+    use crate::sim::buildings::Placed;
     use crate::voxel::step_tile;
 
     fn colony_with(kind: Building) -> Colony {
@@ -2400,11 +3656,15 @@ mod tests {
     }
 
     fn emissive_count(insts: &[EInst]) -> usize {
-        insts.iter().filter(|i| i.emissive.iter().any(|&v| v > 0.0)).count()
+        insts
+            .iter()
+            .filter(|i| i.emissive.iter().any(|&v| v > 0.0))
+            .count()
     }
 
     fn max_scale_y(insts: &[EInst]) -> f32 {
-        insts.iter()
+        insts
+            .iter()
             .map(|i| i.model.col(1).truncate().length())
             .fold(0.0f32, f32::max)
     }
@@ -2424,9 +3684,18 @@ mod tests {
 
         let hidden = step_tile(c.core_tile, 30, 0);
         let adjacent = step_tile(hidden, 1, 0);
-        c.buildings.push(Placed { kind: Building::Sawmill, tile: hidden });
-        c.buildings.push(Placed { kind: Building::Road, tile: adjacent });
-        c.buildings.push(Placed { kind: Building::Ramp, tile: step_tile(hidden, 2, 0) });
+        c.buildings.push(Placed {
+            kind: Building::Sawmill,
+            tile: hidden,
+        });
+        c.buildings.push(Placed {
+            kind: Building::Road,
+            tile: adjacent,
+        });
+        c.buildings.push(Placed {
+            kind: Building::Ramp,
+            tile: step_tile(hidden, 2, 0),
+        });
         c.bots.push(Bot::spawn(
             0,
             BotKind::Miner,
@@ -2441,17 +3710,33 @@ mod tests {
             kind: BlueprintKind::Cut { target_h: 6 },
             progress: 1.0,
         });
-        c.world.nodes.push(crate::voxel::SurfaceNode { tile: hidden, kind: Block::Wood });
-        c.tunnels.insert(hidden, c.world.height(hidden).saturating_sub(1));
+        c.world.nodes.push(crate::voxel::SurfaceNode {
+            tile: hidden,
+            kind: Block::Wood,
+        });
+        c.tunnels
+            .insert(hidden, c.world.height(hidden).saturating_sub(1));
         c.energy_arcs.push((hidden, adjacent, true));
         c.set_rally(Some(hidden));
 
         assert!(build_entity_instances(&c, Vec3::ZERO).is_empty());
         let (insts, models) = build_scene_instances(&c, Vec3::ZERO, true);
-        assert!(insts.is_empty(), "fog leaked procedural entities: {}", insts.len());
-        assert!(models.is_empty(), "fog leaked model entities: {}", models.len());
+        assert!(
+            insts.is_empty(),
+            "fog leaked procedural entities: {}",
+            insts.len()
+        );
+        assert!(
+            models.is_empty(),
+            "fog leaked model entities: {}",
+            models.len()
+        );
         assert!(build_selection_ring(&c, hidden, Vec3::ZERO, 100).is_empty());
-        let beacons = [ActionBeacon { tile: hidden, kind: FeedKind::Build, born_tick: 95 }];
+        let beacons = [ActionBeacon {
+            tile: hidden,
+            kind: FeedKind::Build,
+            born_tick: 95,
+        }];
         assert!(build_beacon_instances(&beacons, &c, Vec3::ZERO, 100).is_empty());
     }
 
@@ -2468,12 +3753,14 @@ mod tests {
         let hidden = step_tile(c.core_tile, 30, 0);
 
         assert!(build_highway_anchor(&c, hidden, Vec3::ZERO, 100).is_empty());
-        assert!(build_highway_preview(
-            &c,
-            &[(hidden, BlueprintKind::Road { deck_h: 6 })],
-            Vec3::ZERO,
-        )
-        .is_empty());
+        assert!(
+            build_highway_preview(
+                &c,
+                &[(hidden, BlueprintKind::Road { deck_h: 6 })],
+                Vec3::ZERO,
+            )
+            .is_empty()
+        );
         let ghost = GhostBox {
             cells: vec![hidden],
             color: [1.0; 3],
@@ -2495,7 +3782,10 @@ mod tests {
         c.discovered.fill(255);
 
         let visible = step_tile(c.core_tile, 2, 0);
-        c.buildings.push(Placed { kind: Building::Road, tile: visible });
+        c.buildings.push(Placed {
+            kind: Building::Road,
+            tile: visible,
+        });
         let expected = build_entity_instances(&c, Vec3::ZERO);
 
         let mut fogged = c.clone();
@@ -2511,7 +3801,11 @@ mod tests {
         });
         let actual = build_entity_instances(&fogged, Vec3::ZERO);
 
-        assert_eq!(actual.len(), expected.len(), "hidden entities changed road instance count");
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "hidden entities changed road instance count"
+        );
         for (actual, expected) in actual.iter().zip(&expected) {
             assert_eq!(
                 bytemuck::bytes_of(actual),
@@ -2544,7 +3838,11 @@ mod tests {
         fogged.tunnels.insert(adjacent, 9);
         let actual = build_entity_instances(&fogged, Vec3::ZERO);
 
-        assert_eq!(actual.len(), expected.len(), "hidden tunnel changed visible tunnel instance count");
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "hidden tunnel changed visible tunnel instance count"
+        );
         for (actual, expected) in actual.iter().zip(&expected) {
             assert_eq!(
                 bytemuck::bytes_of(actual),
@@ -2569,7 +3867,10 @@ mod tests {
         let hidden = step_tile(visible, 1, 0);
         c.world.set_height(visible, 7);
         c.world.set_height(hidden, 8);
-        c.buildings.push(Placed { kind: Building::Ramp, tile: visible });
+        c.buildings.push(Placed {
+            kind: Building::Ramp,
+            tile: visible,
+        });
         c.discovered[hidden.index()] = 0;
         let expected = build_entity_instances(&c, Vec3::ZERO);
 
@@ -2577,7 +3878,11 @@ mod tests {
         fogged.world.set_height(hidden, 20);
         let actual = build_entity_instances(&fogged, Vec3::ZERO);
 
-        assert_eq!(actual.len(), expected.len(), "hidden terrain changed ramp instance count");
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "hidden terrain changed ramp instance count"
+        );
         for (actual, expected) in actual.iter().zip(&expected) {
             assert_eq!(
                 bytemuck::bytes_of(actual),
@@ -2604,7 +3909,10 @@ mod tests {
         c.world.set_height(visible, 4);
         c.world.set_height(hidden, 5);
         c.road_decks.insert(visible, 6);
-        c.buildings.push(Placed { kind: Building::Road, tile: visible });
+        c.buildings.push(Placed {
+            kind: Building::Road,
+            tile: visible,
+        });
         c.discovered[hidden.index()] = 0;
         let (expected_insts, expected_models) = build_scene_instances(&c, Vec3::ZERO, true);
 
@@ -2612,14 +3920,32 @@ mod tests {
         fogged.tunnels.insert(hidden, 9);
         let (actual_insts, actual_models) = build_scene_instances(&fogged, Vec3::ZERO, true);
 
-        assert_eq!(actual_insts.len(), expected_insts.len(), "hidden tunnel changed bridge instance count");
+        assert_eq!(
+            actual_insts.len(),
+            expected_insts.len(),
+            "hidden tunnel changed bridge instance count"
+        );
         for (actual, expected) in actual_insts.iter().zip(&expected_insts) {
-            assert_eq!(bytemuck::bytes_of(actual), bytemuck::bytes_of(expected), "hidden tunnel changed visible bridge geometry");
+            assert_eq!(
+                bytemuck::bytes_of(actual),
+                bytemuck::bytes_of(expected),
+                "hidden tunnel changed visible bridge geometry"
+            );
         }
-        assert_eq!(actual_models.len(), expected_models.len(), "hidden tunnel changed bridge model count");
-        for ((actual_id, actual), (expected_id, expected)) in actual_models.iter().zip(&expected_models) {
+        assert_eq!(
+            actual_models.len(),
+            expected_models.len(),
+            "hidden tunnel changed bridge model count"
+        );
+        for ((actual_id, actual), (expected_id, expected)) in
+            actual_models.iter().zip(&expected_models)
+        {
             assert_eq!(actual_id, expected_id);
-            assert_eq!(bytemuck::bytes_of(actual), bytemuck::bytes_of(expected), "hidden tunnel changed visible bridge model");
+            assert_eq!(
+                bytemuck::bytes_of(actual),
+                bytemuck::bytes_of(expected),
+                "hidden tunnel changed visible bridge model"
+            );
         }
     }
 
@@ -2657,7 +3983,11 @@ mod tests {
         settled.bots[0].step_t = 1.0;
         let expected = build_entity_instances(&settled, Vec3::ZERO);
 
-        assert_eq!(actual.len(), expected.len(), "hidden previous tile changed bot instance count");
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "hidden previous tile changed bot instance count"
+        );
         for (actual, expected) in actual.iter().zip(&expected) {
             assert_eq!(
                 bytemuck::bytes_of(actual),
@@ -2680,7 +4010,11 @@ mod tests {
     fn cityhub_has_upright_spire() {
         let insts = build_entity_instances(&colony_with(Building::CityHub), Vec3::ZERO);
         // Golden spire + beacon crown stand >= 1.5 units above the base.
-        assert!(max_scale_y(&insts) >= 1.5, "spire missing: {}", max_scale_y(&insts));
+        assert!(
+            max_scale_y(&insts) >= 1.5,
+            "spire missing: {}",
+            max_scale_y(&insts)
+        );
     }
 
     /// M11: every entity frame stands perpendicular to the sphere surface —
@@ -2710,7 +4044,10 @@ mod tests {
     fn starship_stages_and_liftoff_plume_emit_ascending_instances() {
         let mut c = Colony::new(7);
         let pad = step_tile(c.core_tile, 6, 0);
-        c.buildings.push(Placed { kind: Building::Launchpad, tile: pad });
+        c.buildings.push(Placed {
+            kind: Building::Launchpad,
+            tile: pad,
+        });
         let up = tile_normal(pad);
         let base = crate::voxel::surface_pos_for(pad, c.world.height(pad));
         // Radial height of an instance translation above the pad surface.
@@ -2735,8 +4072,15 @@ mod tests {
         c.starship_stage = 4;
         let seated = build_entity_instances(&c, Vec3::ZERO);
         let n4 = seated.len();
-        assert!(n1 < n2 && n2 < n3 && n3 < n4, "stage counts {n1} {n2} {n3} {n4}");
-        assert_eq!(high(&seated), 0, "seated rocket stays under the gantry line");
+        assert!(
+            n1 < n2 && n2 < n3 && n3 < n4,
+            "stage counts {n1} {n2} {n3} {n4}"
+        );
+        assert_eq!(
+            high(&seated),
+            0,
+            "seated rocket stays under the gantry line"
+        );
         assert!(!hdr(&seated), "seated rocket must not emit the plume");
         // Liftoff at t = 2.0: lift = 0.45*4*3.8 + 0.55*2 = 7.94 along the
         // tile normal; the HDR plume + ascending stack blaze above it.
@@ -2757,13 +4101,9 @@ mod tests {
     #[test]
     fn bots_have_visor_pack_and_tool() {
         let mut c = Colony::new(7);
-        for (i, kind) in [
-            BotKind::Miner,
-            BotKind::Hauler,
-            BotKind::Researcher,
-        ]
-        .iter()
-        .enumerate()
+        for (i, kind) in [BotKind::Miner, BotKind::Hauler, BotKind::Researcher]
+            .iter()
+            .enumerate()
         {
             c.bots.push(Bot::spawn(
                 i as u32,
@@ -2847,15 +4187,24 @@ mod tests {
                 .all(|(a, b)| (a - b).abs() < 1e-3)
         };
         assert_eq!(
-            insts(&mk(1.0, 3, 0, 600)).iter().filter(|i| is_cargo(i)).count(),
+            insts(&mk(1.0, 3, 0, 600))
+                .iter()
+                .filter(|i| is_cargo(i))
+                .count(),
             3
         );
         assert_eq!(
-            insts(&mk(1.0, 2, 0, 600)).iter().filter(|i| is_cargo(i)).count(),
+            insts(&mk(1.0, 2, 0, 600))
+                .iter()
+                .filter(|i| is_cargo(i))
+                .count(),
             2
         );
         assert_eq!(
-            insts(&mk(1.0, 0, 0, 600)).iter().filter(|i| is_cargo(i)).count(),
+            insts(&mk(1.0, 0, 0, 600))
+                .iter()
+                .filter(|i| is_cargo(i))
+                .count(),
             0
         );
         // Elder visor: silvered AND faded vs a young bot's vivid kind color.
@@ -2868,14 +4217,20 @@ mod tests {
         };
         let young = brightest(&mk(1.0, 0, 0, 600));
         let elder = brightest(&mk(1.0, 0, 500, 600));
-        assert!(young > 0.0 && elder < young, "elder visor not faded: {elder} vs {young}");
+        assert!(
+            young > 0.0 && elder < young,
+            "elder visor not faded: {elder} vs {young}"
+        );
         // The elder visor desaturates toward grey-silver; the young one does
         // not (Hauler visor is faction-cyan blended, clearly redder/darker).
         let silvered = |c: &Colony| {
-            insts(c).iter().filter(|i| i.emissive.iter().any(|&v| v > 0.0)).any(|i| {
-                let (r, g, b) = (i.color[0], i.color[1], i.color[2]);
-                r > 0.6 && (r - g).abs() < 0.20 && (g - b).abs() < 0.20
-            })
+            insts(c)
+                .iter()
+                .filter(|i| i.emissive.iter().any(|&v| v > 0.0))
+                .any(|i| {
+                    let (r, g, b) = (i.color[0], i.color[1], i.color[2]);
+                    r > 0.6 && (r - g).abs() < 0.20 && (g - b).abs() < 0.20
+                })
         };
         assert!(silvered(&mk(1.0, 0, 500, 600)), "elder visor not silvered");
         assert!(!silvered(&mk(1.0, 0, 0, 600)), "young visor already silver");
@@ -2886,8 +4241,16 @@ mod tests {
         let c = Colony::new(11);
         let tile = step_tile(c.core_tile, 3, 0);
         let beacons = vec![
-            ActionBeacon { tile, kind: FeedKind::Build, born_tick: 95 },
-            ActionBeacon { tile, kind: FeedKind::Road, born_tick: 10 }, // expired
+            ActionBeacon {
+                tile,
+                kind: FeedKind::Build,
+                born_tick: 95,
+            },
+            ActionBeacon {
+                tile,
+                kind: FeedKind::Road,
+                born_tick: 10,
+            }, // expired
         ];
         let insts = build_beacon_instances(&beacons, &c, Vec3::ZERO, 100);
         // Live beacon: ring + pillar + cap = 3 instances; expired: 0.
@@ -2904,8 +4267,15 @@ mod tests {
         let insts = build_entity_instances(&c, Vec3::ZERO);
         // The navy base platform must stay deep navy-steel: blue-dominant,
         // barely touched by the cyan faction accent.
-        let base = insts.iter().find(|i| i.emissive[3] == 0.0 && i.color[2] > i.color[0]).expect("base part");
-        assert!(base.color[0] < 0.22, "navy base washed out: {:?}", base.color);
+        let base = insts
+            .iter()
+            .find(|i| i.emissive[3] == 0.0 && i.color[2] > i.color[0])
+            .expect("base part");
+        assert!(
+            base.color[0] < 0.22,
+            "navy base washed out: {:?}",
+            base.color
+        );
         // The electric cyan spire glows.
         assert!(insts.iter().any(|i| i.emissive[2] > 0.9));
     }
@@ -2916,7 +4286,10 @@ mod tests {
         let c = colony_with(Building::ColonyCore);
         let ring = build_selection_ring(&c, c.core_tile, Vec3::ZERO, 100);
         assert!(ring.len() >= 8, "ring parts: {}", ring.len());
-        assert!(ring.iter().all(|i| i.color[0] > 0.9 && i.color[1] > 0.7 && i.color[2] < 0.4));
+        assert!(
+            ring.iter()
+                .all(|i| i.color[0] > 0.9 && i.color[1] > 0.7 && i.color[2] < 0.4)
+        );
         assert!(ring.iter().all(|i| i.emissive.iter().any(|&v| v > 0.0)));
     }
 
@@ -2936,7 +4309,10 @@ mod tests {
         c.world.set_height(t1, 2);
         c.world.set_height(t2, 2);
         for t in [t0, t1, t2] {
-            c.buildings.push(Placed { kind: Building::Road, tile: t });
+            c.buildings.push(Placed {
+                kind: Building::Road,
+                tile: t,
+            });
         }
         let insts = build_entity_instances(&c, Vec3::ZERO);
         // No yellow cross stripes anywhere on dry pavement.
@@ -2951,7 +4327,10 @@ mod tests {
             .iter()
             .map(|i| i.model.col(3).truncate().length())
             .fold(0.0f32, f32::max);
-        assert!(bridge_top_r > water_r + 0.3, "bridge not elevated above water");
+        assert!(
+            bridge_top_r > water_r + 0.3,
+            "bridge not elevated above water"
+        );
         // A bot standing on the water bridge rides ABOVE the water surface.
         c.bots.push(Bot::spawn(
             99,
@@ -2974,7 +4353,10 @@ mod tests {
         let with_bot = build_entity_instances(&c, Vec3::ZERO);
         // Bots are emitted before roads now, so the bot's body sits at index 0.
         let bot_r = with_bot[0].model.col(3).truncate().length();
-        assert!(bot_r > water_r + 0.5, "bot not walking on elevated bridge: {bot_r} vs {water_r}");
+        assert!(
+            bot_r > water_r + 0.5,
+            "bot not walking on elevated bridge: {bot_r} vs {water_r}"
+        );
     }
 
     /// M17 P2: valley viaducts, sloped ramps, tunnel portals + queued
@@ -3000,13 +4382,25 @@ mod tests {
         c.world.set_height(tun, 12); // mountain
         c.world.set_height(tun_exit, 9); // cliff entrance side
         c.world.carve_tunnel(tun, 9);
-        c.buildings.push(Placed { kind: Building::Road, tile: t0 });
-        c.buildings.push(Placed { kind: Building::Road, tile: t1 });
-        c.buildings.push(Placed { kind: Building::Road, tile: t2 });
+        c.buildings.push(Placed {
+            kind: Building::Road,
+            tile: t0,
+        });
+        c.buildings.push(Placed {
+            kind: Building::Road,
+            tile: t1,
+        });
+        c.buildings.push(Placed {
+            kind: Building::Road,
+            tile: t2,
+        });
         c.road_decks.insert(t0, crate::voxel::SEA_LEVEL + 1);
         c.road_decks.insert(t1, crate::voxel::SEA_LEVEL);
         c.road_decks.insert(t2, 6); // valley deck above the h=4 floor
-        c.buildings.push(Placed { kind: Building::Ramp, tile: ramp });
+        c.buildings.push(Placed {
+            kind: Building::Ramp,
+            tile: ramp,
+        });
         c.tunnels.insert(tun, 9); // floor matches the cliff-side walk elevation
         c.blueprints.push(Blueprint {
             tile: t0,
@@ -3028,7 +4422,10 @@ mod tests {
         // Every emitted instance is finite (no NaN geometry anywhere).
         for i in &insts {
             for col in 0..4 {
-                assert!(i.model.col(col).as_ref().iter().all(|v| v.is_finite()), "non-finite instance");
+                assert!(
+                    i.model.col(col).as_ref().iter().all(|v| v.is_finite()),
+                    "non-finite instance"
+                );
             }
         }
         // Multi-part emission: viaduct decks + ramp wedge + portal archway
@@ -3040,12 +4437,23 @@ mod tests {
             .iter()
             .map(|i| i.model.col(3).truncate().length())
             .fold(0.0f32, f32::max);
-        assert!(deck_r > valley_r + 1.0, "valley viaduct not elevated: {deck_r}");
+        assert!(
+            deck_r > valley_r + 1.0,
+            "valley viaduct not elevated: {deck_r}"
+        );
         // Tunnel portal lantern glows warm amber at the keystone.
-        assert!(insts.iter().any(|i| i.emissive[0] > 1.0 && i.emissive[1] > 0.6 && i.emissive[2] < 0.45));
+        assert!(
+            insts
+                .iter()
+                .any(|i| i.emissive[0] > 1.0 && i.emissive[1] > 0.6 && i.emissive[2] < 0.45)
+        );
         // Ghost frames are colour-coded (Cut orange / Tunnel violet).
-        let has_cut = insts.iter().any(|i| (i.color[0] - 1.0).abs() < 0.01 && (i.color[1] - 0.55).abs() < 0.01);
-        let has_tunnel = insts.iter().any(|i| (i.color[0] - 0.78).abs() < 0.01 && (i.color[2] - 1.0).abs() < 0.01);
+        let has_cut = insts
+            .iter()
+            .any(|i| (i.color[0] - 1.0).abs() < 0.01 && (i.color[1] - 0.55).abs() < 0.01);
+        let has_tunnel = insts
+            .iter()
+            .any(|i| (i.color[0] - 0.78).abs() < 0.01 && (i.color[2] - 1.0).abs() < 0.01);
         assert!(has_cut && has_tunnel, "ghost colours missing");
     }
 
@@ -3062,7 +4470,9 @@ mod tests {
         let site = step_tile(c.core_tile, 3, 0);
         c.blueprints.push(Blueprint {
             tile: site,
-            kind: BlueprintKind::Build { kind: Building::Sawmill },
+            kind: BlueprintKind::Build {
+                kind: Building::Sawmill,
+            },
             progress: 0.0,
         });
         // 4 slender glowing gold/amber corner scaffolding posts.
@@ -3139,11 +4549,18 @@ mod tests {
         c.energy_arcs.push((t_dst, t_src, false));
         c.set_rally(Some(rally));
         let insts = build_entity_instances(&c, Vec3::ZERO);
-        assert!(insts.len() > base, "M19 FX added no instances: {base} -> {}", insts.len());
+        assert!(
+            insts.len() > base,
+            "M19 FX added no instances: {base} -> {}",
+            insts.len()
+        );
         // Every emitted transform is finite (no NaN geometry anywhere).
         for i in &insts {
             for col in 0..4 {
-                assert!(i.model.col(col).as_ref().iter().all(|v| v.is_finite()), "non-finite instance");
+                assert!(
+                    i.model.col(col).as_ref().iter().all(|v| v.is_finite()),
+                    "non-finite instance"
+                );
             }
         }
         let emissive = |i: &EInst| i.emissive.iter().copied().fold(0.0f32, f32::max);
@@ -3151,14 +4568,23 @@ mod tests {
         const WOOD: [f32; 3] = [0.62, 0.38, 0.18];
         let cargo: Vec<&EInst> = insts
             .iter()
-            .filter(|i| i.color.iter().take(3).zip(WOOD).all(|(a, b)| (a - b).abs() < 1e-3))
+            .filter(|i| {
+                i.color
+                    .iter()
+                    .take(3)
+                    .zip(WOOD)
+                    .all(|(a, b)| (a - b).abs() < 1e-3)
+            })
             .collect();
         assert_eq!(cargo.len(), 3, "wood cargo blocks: {}", cargo.len());
         let cargo_h = cargo
             .iter()
             .map(|i| i.model.col(1).truncate().length())
             .fold(0.0f32, f32::max);
-        assert!(cargo_h > 0.24 * 1.10, "amt>=2 cargo not scaled up: {cargo_h}");
+        assert!(
+            cargo_h > 0.24 * 1.10,
+            "amt>=2 cargo not scaled up: {cargo_h}"
+        );
         // Energy arcs: emissive 1.8 cyan-blue charger + emerald-gold share.
         assert!(
             insts.iter().any(|i| (i.color[0] - 0.25).abs() < 0.01
@@ -3167,9 +4593,9 @@ mod tests {
             "charger arc glow missing"
         );
         assert!(
-            insts.iter().any(|i| (i.color[1] - 1.0).abs() < 0.01
-                && i.color[0] < 0.4
-                && emissive(i) > 1.7),
+            insts
+                .iter()
+                .any(|i| (i.color[1] - 1.0).abs() < 0.01 && i.color[0] < 0.4 && emissive(i) > 1.7),
             "teammate share arc glow missing"
         );
         // Mining sparks: bright golden-amber glow (non-zero emissive).
@@ -3189,7 +4615,9 @@ mod tests {
             "rally gold ring missing"
         );
         assert!(
-            insts.iter().any(|i| i.color[0] > 0.95 && i.color[1] < 0.4 && i.color[2] > 0.75),
+            insts
+                .iter()
+                .any(|i| i.color[0] > 0.95 && i.color[1] < 0.4 && i.color[2] > 0.75),
             "magenta pennant missing"
         );
     }
@@ -3230,9 +4658,8 @@ mod tests {
         let roads = std::collections::HashSet::new();
         let frame = bot_visual_frame(&c, &c.bots[0], Vec3::ZERO, &roads);
         let pos = frame.col(3).truncate();
-        let r_of = |tile: TileCoord| {
-            crate::voxel::surface_pos_for(tile, c.world.height(tile)).length()
-        };
+        let r_of =
+            |tile: TileCoord| crate::voxel::surface_pos_for(tile, c.world.height(tile)).length();
         let p0 = a.normal() * r_of(a);
         let p1 = b_tile.normal() * r_of(b_tile);
         let mid = (p0 + p1) * 0.5;
@@ -3244,7 +4671,10 @@ mod tests {
             "glide not between endpoints: {d_mid} {d0} {d1}"
         );
         for col in 0..4 {
-            assert!(frame.col(col).as_ref().iter().all(|v| v.is_finite()), "non-finite glide frame");
+            assert!(
+                frame.col(col).as_ref().iter().all(|v| v.is_finite()),
+                "non-finite glide frame"
+            );
         }
         // Era weather: BloomRain / DeepFrost / SolarFlare emit finite
         // particles; deep-space zoom (cam_dist > 140) skips them entirely.
@@ -3277,7 +4707,13 @@ mod tests {
         const ASH: [f32; 3] = [0.52, 0.46, 0.42];
         let ash = insts
             .iter()
-            .filter(|i| i.color.iter().take(3).zip(ASH).all(|(a, b)| (a - b).abs() < 1e-3))
+            .filter(|i| {
+                i.color
+                    .iter()
+                    .take(3)
+                    .zip(ASH)
+                    .all(|(a, b)| (a - b).abs() < 1e-3)
+            })
             .count();
         assert_eq!(ash, 3, "smelter puffs: {ash}");
         assert!(

@@ -4,8 +4,8 @@
 
 use bytemuck::{Pod, Zeroable};
 
-pub const GLOBE_RINGS: usize = 32;
-pub const GLOBE_SEGS: usize = 64;
+pub const GLOBE_RINGS: usize = 48;
+pub const GLOBE_SEGS: usize = 96;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -80,11 +80,7 @@ mod tests {
                 (p(0)[1] + p(1)[1] + p(2)[1]) / 3.0,
                 (p(0)[2] + p(1)[2] + p(2)[2]) / 3.0,
             ];
-            let dot: f32 = cross
-                .iter()
-                .zip(centroid)
-                .map(|(a, b)| a * b)
-                .sum();
+            let dot: f32 = cross.iter().zip(centroid).map(|(a, b)| a * b).sum();
             // Pole-cap triangles are degenerate (zero area): skip them.
             let area2: f32 = cross.iter().map(|c| c * c).sum();
             if area2 < 1e-12 {
@@ -93,5 +89,4 @@ mod tests {
             assert!(dot > 0.0, "CW triangle: dot {dot}");
         }
     }
-
 }

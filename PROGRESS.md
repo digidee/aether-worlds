@@ -803,3 +803,16 @@ GPU/runtime modes were not run while the local LLM service was active.
   `--soak-space --max-ticks 4800 --threads 16` **13/16 LAUNCHED (all 5/5 biomes)**
   with Archipelago 101 @ 1903 (84 roads), VolcanicIron 303 @ 1813, Terran 42 @ 1683,
   FrozenAlpine 202 @ 2078, AetherDesert 404 @ 3483. Pushed to `origin/main`.
+
+
+## Milestone 25 — Real 3D Planet & Galaxy Renderer, Interactive Galaxy Mode & Starship Destination Picker — DONE
+
+- **Real 3D Planet & Star-System Renderer** (`src/render/galaxy.rs`, `src/shaders/galaxy_planet.wgsl`, `src/shaders/orbit_line.wgsl`, `src/shaders/background.wgsl`, `src/render/globe.rs`, `src/render/pipelines.rs`, `src/render/mod.rs`):
+  - Upgraded UV sphere geometry to `48×96` and added an instanced `galaxy_planet` WGSL pipeline + `32`-body storage buffer rendering a blazing convective-plasma central star and 7 high-res 3D shaded biome planets (biome continents, Blinn-Phong specular oceans, polar caps, drifting clouds with surface shadows, glowing VolcanicIron lava fissures & AetherDesert crystal basins, colonized night-side city lights, real central-star lighting, and atmospheric Fresnel rim glow).
+  - Upgraded `background.wgsl` with crisp pinpoint multi-layer spectral stars and a tilted deep-space spiral galaxy / Milky Way band; added translucent 3D `LineList` orbital rings + selection/current equatorial rings (`orbit_line.wgsl`).
+  - Removed the placeholder blocky voxel cubes (`push_voyage_orb`) from `src/render/entities.rs`; Act 2 Starship transit now flies `starship_s4.glb` + its glowing cyan/gold ion exhaust trail across the real 3D star system between the departing and destination planets.
+- **Interactive Galaxy Mode & Destination Picker** (`src/main.rs`, `src/render/hud.rs`, `src/render/voyage.rs`):
+  - Zoom out past orbit (`DIST_MAX`), press `G`, or click `[Galaxy]` in the top bar to enter 3D Galaxy Mode (`Esc` / `G` / zoom in on current planet / `[Return to Surface]` returns).
+  - Click any planet (or select from the System Planets roster) to focus it and inspect a floating **Planet Survey Card** (biome, modifier summary, ocean %, Iron/Crystal richness, hazards, Dynasty Relic name/bonus + unlock status).
+  - When Starship Stage 4 is ready (or from the Victory modal), click `[Choose Destination in Galaxy]` and `[Launch & Colonize]` on any candidate world to fly the Starship across the real 3D star system and land on that exact planet, updating colonized status across the Dynasty.
+- **Gates**: `cargo clippy --all-targets -- -D warnings` 0 warnings; `cargo test --release` **303 passed, 0 failed, 1 ignored**; `cargo build --release` clean; `--render-test` **8/8 PNGs PASS** including visually verified `screenshots/galaxy_view.png` (mean 0.136, std 0.115) and `screenshots/voyage_transit.png` (mean 0.239, std 0.228). Pushed to `origin/main`.

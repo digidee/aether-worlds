@@ -7,7 +7,6 @@
 
 use crate::voxel::mesher::MeshVertex;
 
-
 pub struct ScenePipelines {
     pub voxel: wgpu::RenderPipeline,
     pub water: wgpu::RenderPipeline,
@@ -36,6 +35,36 @@ pub struct ScenePipelines {
     pub fog_shell_uniform_buf: wgpu::Buffer,
     /// uniform@0 + discovery atlas@1 + sampler@2 for the shadow pass.
     pub shadow_bg: wgpu::BindGroup,
+    // ---- Phase 1: real 3D galaxy bodies and orbital lines ----
+    pub galaxy_planet: wgpu::RenderPipeline,
+    pub galaxy_bg: wgpu::BindGroup,
+    pub galaxy_global_buf: wgpu::Buffer,
+    pub galaxy_bodies_buf: wgpu::Buffer,
+    pub orbit_line: wgpu::RenderPipeline,
+    pub orbit_bg: wgpu::BindGroup,
+    pub orbit_global_buf: wgpu::Buffer,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GalaxyGlobal {
+    pub view_proj: glam::Mat4,
+    pub cam_pos: [f32; 4],
+    pub sun_pos_time: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GalaxyBody {
+    pub center_radius: [f32; 4],
+    pub params: [f32; 4],
+    pub tint: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct OrbitGlobal {
+    pub view_proj: glam::Mat4,
 }
 
 fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
@@ -207,11 +236,13 @@ pub fn create(
                          frag: bool| {
         let desc = wgpu::RenderPipelineDescriptor {
             label: None,
-            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: None,
-                bind_group_layouts: layouts,
-                immediate_size: 0,
-            })),
+            layout: Some(
+                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: None,
+                    bind_group_layouts: layouts,
+                    immediate_size: 0,
+                }),
+            ),
             vertex: wgpu::VertexState {
                 module,
                 entry_point: Some("vs_main"),
@@ -355,11 +386,13 @@ pub fn create(
     let halo = {
         let desc = wgpu::RenderPipelineDescriptor {
             label: None,
-            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: None,
-                bind_group_layouts: &[Some(&halo_bgl)],
-                immediate_size: 0,
-            })),
+            layout: Some(
+                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: None,
+                    bind_group_layouts: &[Some(&halo_bgl)],
+                    immediate_size: 0,
+                }),
+            ),
             vertex: wgpu::VertexState {
                 module: &halo_src,
                 entry_point: Some("vs_main"),
@@ -422,11 +455,13 @@ pub fn create(
     let clouds = {
         let desc = wgpu::RenderPipelineDescriptor {
             label: None,
-            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: None,
-                bind_group_layouts: &[Some(&cloud_bgl)],
-                immediate_size: 0,
-            })),
+            layout: Some(
+                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: None,
+                    bind_group_layouts: &[Some(&cloud_bgl)],
+                    immediate_size: 0,
+                }),
+            ),
             vertex: wgpu::VertexState {
                 module: &cloud_src,
                 entry_point: Some("vs_main"),
@@ -467,11 +502,13 @@ pub fn create(
     let fog_shell = {
         let desc = wgpu::RenderPipelineDescriptor {
             label: Some("fog-backing-shell"),
-            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("fog-shell-layout"),
-                bind_group_layouts: &[Some(&cloud_bgl)],
-                immediate_size: 0,
-            })),
+            layout: Some(
+                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("fog-shell-layout"),
+                    bind_group_layouts: &[Some(&cloud_bgl)],
+                    immediate_size: 0,
+                }),
+            ),
             vertex: wgpu::VertexState {
                 module: &fog_src,
                 entry_point: Some("vs_main"),
@@ -522,6 +559,168 @@ pub fn create(
         }],
     });
 
+    // Phase 1: one uniform + one read-only storage binding for all bodies.
+    let galaxy_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("galaxy-bgl"),
+        entries: &[
+            uniform_entry(0),
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let galaxy_global_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("galaxy-global"),
+        size: std::mem::size_of::<GalaxyGlobal>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let galaxy_bodies_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("galaxy-bodies"),
+        size: (32 * std::mem::size_of::<GalaxyBody>()) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let galaxy_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("galaxy-bg"),
+        layout: &galaxy_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: galaxy_global_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: galaxy_bodies_buf.as_entire_binding(),
+            },
+        ],
+    });
+    let galaxy_src =
+        device.create_shader_module(wgpu::include_wgsl!("../shaders/galaxy_planet.wgsl"));
+    let galaxy_planet = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("galaxy-planet"),
+        layout: Some(
+            &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("galaxy-layout"),
+                bind_group_layouts: &[Some(&galaxy_bgl)],
+                immediate_size: 0,
+            }),
+        ),
+        vertex: wgpu::VertexState {
+            module: &galaxy_src,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[Some(globe_vertex_layout.clone())],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: Some(wgpu::Face::Back),
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth_fmt,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &galaxy_src,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &frag_targets_opaque,
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let orbit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("orbit-bgl"),
+        entries: &[uniform_entry(0)],
+    });
+    let orbit_global_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("orbit-global"),
+        size: std::mem::size_of::<OrbitGlobal>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let orbit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("orbit-bg"),
+        layout: &orbit_bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: orbit_global_buf.as_entire_binding(),
+        }],
+    });
+    let orbit_layout = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<crate::render::galaxy::OrbitVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 12,
+                shader_location: 1,
+            },
+        ],
+    };
+    let orbit_src = device.create_shader_module(wgpu::include_wgsl!("../shaders/orbit_line.wgsl"));
+    let orbit_line = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("orbit-line"),
+        layout: Some(
+            &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("orbit-layout"),
+                bind_group_layouts: &[Some(&orbit_bgl)],
+                immediate_size: 0,
+            }),
+        ),
+        vertex: wgpu::VertexState {
+            module: &orbit_src,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[Some(orbit_layout)],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::LineList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth_fmt,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &orbit_src,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: alpha_blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
     ScenePipelines {
         voxel,
         water,
@@ -541,5 +740,12 @@ pub fn create(
         fog_shell_bg,
         fog_shell_uniform_buf,
         shadow_bg,
+        galaxy_planet,
+        galaxy_bg,
+        galaxy_global_buf,
+        galaxy_bodies_buf,
+        orbit_line,
+        orbit_bg,
+        orbit_global_buf,
     }
 }
