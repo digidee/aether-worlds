@@ -402,7 +402,13 @@ impl Renderer {
                 .iter()
                 .position(|candidate| *candidate == planet.theme)
                 .unwrap_or(0) as f32;
-            let surveyed_a = if planet.surveyed { 1.0 } else { 0.0 };
+            let surveyed_a = if !planet.surveyed {
+                0.0
+            } else if planet.colonized {
+                planet.explored_frac.clamp(0.04, 1.0)
+            } else {
+                1.0
+            };
             let tint = match planet.theme {
                 crate::voxel::PlanetTheme::Terran => [0.20, 0.52, 1.0, surveyed_a],
                 crate::voxel::PlanetTheme::Archipelago => [0.12, 0.85, 0.78, surveyed_a],
@@ -780,23 +786,23 @@ impl Renderer {
                 camera::smoothstepf(200.0, 360.0, cam.dist)
             };
             sun = sun.lerp(star_dir, sys_light).normalize_or(star_dir);
-            if viewed_uncharted {
-                night = 0.0;
-            }
+            night *= 1.0 - sys_light;
         }
         let eye = cam.eye();
         let space = camera::space_alpha(cam.dist);
-        // Altitude shells: cloud + rim halo fade in with altitude (DIST_MAX
-        // 260 = full planet view in orbit).
+        // Altitude shells: cloud + rim halo fade in for low orbit (80..230),
+        // then fade back out smoothly at high altitude (360..580) so galaxy
+        // zoom handoff has zero cloud/halo pop.
+        let high_fade = 1.0 - camera::smoothstepf(360.0, 580.0, cam.dist);
         let cloud_a = if viewed_uncharted {
             0.0
         } else {
-            camera::smoothstepf(80.0, 180.0, cam.dist)
+            camera::smoothstepf(80.0, 180.0, cam.dist) * high_fade
         };
         let halo_a = if viewed_uncharted {
             0.0
         } else {
-            camera::smoothstepf(120.0, 230.0, cam.dist)
+            camera::smoothstepf(120.0, 230.0, cam.dist) * high_fade
         };
 
         // The voxel world IS the 360° planet (cube_to_sphere around the
@@ -830,7 +836,13 @@ impl Renderer {
                     .iter()
                     .position(|candidate| *candidate == planet.theme)
                     .unwrap_or(0) as f32;
-                let surveyed_a = if planet.surveyed { 1.0 } else { 0.0 };
+                let surveyed_a = if !planet.surveyed {
+                0.0
+            } else if planet.colonized {
+                planet.explored_frac.clamp(0.04, 1.0)
+            } else {
+                1.0
+            };
                 let tint = match planet.theme {
                     crate::voxel::PlanetTheme::Terran => [0.20, 0.52, 1.0, surveyed_a],
                     crate::voxel::PlanetTheme::Archipelago => [0.12, 0.85, 0.78, surveyed_a],

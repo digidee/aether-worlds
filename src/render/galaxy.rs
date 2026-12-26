@@ -63,6 +63,7 @@ pub struct GalaxyPlanet {
     pub hazards: String,
     pub colonized: bool,
     pub surveyed: bool,
+    pub explored_frac: f32,
     pub is_current: bool,
     pub owner: Faction,
 }
@@ -156,6 +157,7 @@ fn candidate(base_seed: u64, id: usize, theme: PlanetTheme, radius: f32) -> Gala
         hazards: hazards.to_string(),
         colonized: false,
         surveyed: false,
+        explored_frac: 0.0,
         is_current: false,
         owner: Faction::Neutral,
     }
@@ -175,6 +177,7 @@ impl GalaxySystem {
         current.orbit_inclination = rng.range(-0.025, 0.025);
         current.colonized = true;
         current.surveyed = true;
+        current.explored_frac = 0.10;
         current.is_current = true;
         current.owner = Faction::Player;
 

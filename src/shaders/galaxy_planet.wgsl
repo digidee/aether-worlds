@@ -186,28 +186,55 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     let day = smoothstep(-0.055, 0.075, ndotl_raw);
     let diffuse = max(ndotl_raw, 0.0);
 
-    // Uncharted planets (tint.w < 0.5) are shrouded in a 3D lit swirling cloud
-    // globe matching fog.wgsl so they stay mysterious until an Observer Probe
-    // scans them and transition seamlessly on zoom-in.
-    if i.tint.w < 0.5 {
+    // Fog-of-war shrouded cloud globe matching fog.wgsl identically for
+    // uncharted worlds (tint.w < 0.01) and partially explored colonies
+    // (0.01 <= tint.w < 0.99).
+    var shroud_col = vec3<f32>(0.0);
+    if i.tint.w < 0.99 {
         let drift = vec3<f32>(time * 0.012, 0.0, -time * 0.008);
         let swirl = fbm(n * 3.8 + drift);
         let detail = fbm(n * 8.2 - drift * 1.4);
         let cloud_band = smoothstep(0.32, 0.76, swirl * 0.72 + detail * 0.28);
-        let day_base = vec3<f32>(0.13, 0.24, 0.38);
-        let day_cloud = vec3<f32>(0.36, 0.48, 0.62);
-        let night_base = vec3<f32>(0.018, 0.032, 0.068);
+        var day_base = vec3<f32>(0.13, 0.24, 0.38);
+        var day_cloud = vec3<f32>(0.36, 0.48, 0.62);
+        var night_base = vec3<f32>(0.018, 0.032, 0.068);
+        var rim_col = vec3<f32>(0.24, 0.58, 0.98);
+        if i.tint.w >= 0.01 {
+            if theme >= 0.5 && theme < 1.5 {
+                day_base = vec3<f32>(0.07, 0.26, 0.40);
+                day_cloud = vec3<f32>(0.30, 0.54, 0.64);
+                night_base = vec3<f32>(0.012, 0.036, 0.072);
+                rim_col = vec3<f32>(0.16, 0.76, 0.92);
+            } else if theme >= 1.5 && theme < 2.5 {
+                day_base = vec3<f32>(0.16, 0.28, 0.44);
+                day_cloud = vec3<f32>(0.48, 0.58, 0.72);
+                night_base = vec3<f32>(0.016, 0.036, 0.085);
+                rim_col = vec3<f32>(0.42, 0.75, 1.0);
+            } else if theme >= 2.5 && theme < 3.5 {
+                day_base = vec3<f32>(0.20, 0.09, 0.06);
+                day_cloud = vec3<f32>(0.44, 0.20, 0.11);
+                night_base = vec3<f32>(0.055, 0.018, 0.014);
+                rim_col = vec3<f32>(1.0, 0.36, 0.12);
+            } else if theme >= 3.5 {
+                day_base = vec3<f32>(0.28, 0.19, 0.10);
+                day_cloud = vec3<f32>(0.54, 0.38, 0.20);
+                night_base = vec3<f32>(0.038, 0.026, 0.048);
+                rim_col = vec3<f32>(0.92, 0.62, 0.24);
+            }
+        }
         let day_lit = smoothstep(-0.18, 0.25, ndotl_raw);
         let lit_surface = mix(day_base, day_cloud, cloud_band) * (0.28 + 0.95 * diffuse);
         let dark_surface = night_base * (0.75 + 0.55 * cloud_band);
-        var ucol = mix(dark_surface, lit_surface, day_lit);
+        shroud_col = mix(dark_surface, lit_surface, day_lit);
         let term = exp(-pow(ndotl_raw * 5.0, 2.0));
-        ucol = ucol + vec3<f32>(0.85, 0.40, 0.14) * term * 0.22;
-        ucol = ucol + vec3<f32>(0.24, 0.58, 0.98) * fresnel * (0.18 + 0.52 * day_lit);
-        if i.params.w > 0.5 {
-            ucol = ucol + vec3<f32>(1.0, 0.85, 0.35) * fresnel * 0.55;
+        shroud_col = shroud_col + vec3<f32>(0.85, 0.40, 0.14) * term * 0.22;
+        shroud_col = shroud_col + rim_col * fresnel * (0.18 + 0.52 * day_lit);
+        if i.tint.w < 0.01 {
+            if i.params.w > 0.5 {
+                shroud_col = shroud_col + vec3<f32>(1.0, 0.85, 0.35) * fresnel * 0.55;
+            }
+            return vec4<f32>(shroud_col, 1.0);
         }
-        return vec4<f32>(ucol, 1.0);
     }
 
     let surface = terrain(theme, n, p);
@@ -245,6 +272,11 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
         let city_noise = fbm(rotate_y(n, -angle) * 38.0);
         let cities = smoothstep(0.64, 0.79, city_noise) * (1.0 - day);
         color = color + mix(vec3<f32>(1.0, 0.52, 0.12), vec3<f32>(0.20, 0.90, 1.0), detail_mask(p)) * cities * 1.8;
+    }
+    if i.tint.w < 0.99 {
+        let cap_y = mix(0.90, -1.05, i.tint.w);
+        let explored = smoothstep(cap_y - 0.05, cap_y + 0.05, n.y);
+        color = mix(shroud_col, color, explored);
     }
     color = color + vec3<f32>(1.0, 0.72, 0.22) * fresnel * i.params.w * 0.48;
     return vec4<f32>(color, 1.0);

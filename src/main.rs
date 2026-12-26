@@ -320,6 +320,18 @@ impl App {
         }
         let time = render::scene_time(&self.colony);
         let old_tick_count = self.colony.tick_count;
+        if let Some(cur_p) = self.galaxy.planets.get_mut(self.galaxy.viewed_planet_idx)
+            && cur_p.colonized
+            && !self.colony.discovered.is_empty()
+        {
+            let known = self
+                .colony
+                .discovered
+                .iter()
+                .filter(|&&d| d >= sim::DISCOVERED_KNOWN_THRESHOLD)
+                .count();
+            cur_p.explored_frac = known as f32 / self.colony.discovered.len() as f32;
+        }
         // Record the target planet's exact world offset BEFORE shifting the
         // unified origin so the camera handoff has zero jump.
         let target_offset = self.galaxy.unified_planet_pos(target_idx, time);
