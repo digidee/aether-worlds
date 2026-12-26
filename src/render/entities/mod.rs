@@ -2394,6 +2394,173 @@ fn push_meteor_instances(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3) {
     }
 }
 
+/// M52: ascending lanterns and radial milestone sparks in tile-local space.
+fn push_celebration_instances(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3) {
+    for burst in &colony.celebrations {
+        if !colony.is_tile_discovered(burst.tile) {
+            continue;
+        }
+        let frame = tile_frame(colony, burst.tile, 0.0, offset);
+        if burst.age < 0.35 {
+            let u = burst.age / 0.35;
+            let lantern_y = 1.2 + u * 7.0;
+            for segment in 0..5 {
+                let fade = 1.0 - segment as f32 / 5.0;
+                push_box_local(
+                    out,
+                    frame,
+                    [0.0, (lantern_y - 0.42 * (segment + 1) as f32).max(1.2), 0.0],
+                    [0.18 - segment as f32 * 0.02; 3],
+                    [1.0, 0.72, 0.24],
+                    [1.0, 0.62, 0.16],
+                    1.5 * fade,
+                );
+            }
+            push_box_local(
+                out,
+                frame,
+                [0.0, lantern_y, 0.0],
+                [0.48, 0.62, 0.48],
+                [1.0, 0.82, 0.35],
+                burst.color,
+                1.8,
+            );
+        } else {
+            let u = ((burst.age - 0.35) / 0.65).clamp(0.0, 1.0);
+            let fade = (1.0 - u).powi(2);
+            let height = 8.2 - u * u * 1.8;
+            for spark in 0..12 {
+                let angle = spark as f32 * std::f32::consts::TAU / 12.0;
+                let color = if spark % 2 == 0 {
+                    burst.color
+                } else {
+                    [1.0, 0.88, 0.45]
+                };
+                push_box_local(
+                    out,
+                    frame,
+                    [
+                        angle.cos() * u * 3.6,
+                        height,
+                        angle.sin() * u * 3.6,
+                    ],
+                    [0.18; 3],
+                    color,
+                    color,
+                    2.2 * fade,
+                );
+            }
+        }
+    }
+}
+
+/// M52: the Age V orbital habitat, unlocked by Orbital Rocketry.
+fn push_orbital_station(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3, sat_t: f32) {
+    if !colony
+        .tech
+        .researched
+        .contains(&crate::sim::tech::Tech::OrbitalRocketry)
+    {
+        return;
+    }
+    let orbit_angle = sat_t * 0.055 + 0.85;
+    let dir = Vec3::new(
+        orbit_angle.cos() * 0.78,
+        0.62,
+        orbit_angle.sin() * 0.78,
+    )
+    .normalize();
+    let tangent = Vec3::new(
+        -orbit_angle.sin() * 0.78,
+        0.0,
+        orbit_angle.cos() * 0.78,
+    )
+    .normalize();
+    let right = dir.cross(tangent).normalize_or(Vec3::Z);
+    let frame = Mat4::from_translation(dir * (crate::voxel::PLANET_R + 17.5) + offset)
+        * Mat4::from_mat3(Mat3::from_cols(right, dir, tangent));
+    let spin = sat_t * 0.35;
+    let ring_frame = frame * Mat4::from_rotation_y(spin);
+    let hull = [0.82, 0.88, 0.96];
+    let cyan = [0.25, 0.92, 1.0];
+
+    push_box_local(
+        out,
+        frame,
+        [0.0; 3],
+        [1.05, 0.95, 1.35],
+        [0.78, 0.86, 0.96],
+        [0.0; 3],
+        0.0,
+    );
+    for segment in 0..8 {
+        let angle = segment as f32 * std::f32::consts::TAU / 8.0;
+        push_box_local(
+            out,
+            ring_frame,
+            [angle.cos() * 0.74, 0.0, angle.sin() * 0.74],
+            [0.16, 0.20, 0.42],
+            cyan,
+            cyan,
+            1.6,
+        );
+    }
+
+    let radius = 3.2;
+    let segment_len = std::f32::consts::TAU * radius / 12.0;
+    for segment in 0..12 {
+        let angle = segment as f32 * std::f32::consts::TAU / 12.0;
+        let segment_frame = ring_frame
+            * Mat4::from_translation(Vec3::new(angle.cos() * radius, 0.0, angle.sin() * radius))
+            * Mat4::from_rotation_y(-angle);
+        push_box_local(
+            out,
+            segment_frame,
+            [0.0; 3],
+            [0.38, 0.32, segment_len],
+            hull,
+            cyan,
+            0.45,
+        );
+    }
+    for spoke in 0..4 {
+        let angle = spoke as f32 * std::f32::consts::FRAC_PI_2;
+        let spoke_frame = ring_frame
+            * Mat4::from_translation(Vec3::new(angle.cos() * 1.85, 0.0, angle.sin() * 1.85))
+            * Mat4::from_rotation_y(-angle);
+        push_box_local(
+            out,
+            spoke_frame,
+            [0.0; 3],
+            [2.65, 0.12, 0.12],
+            hull,
+            cyan,
+            0.25,
+        );
+    }
+    for side in [-1.0, 1.0] {
+        push_box_local(
+            out,
+            frame,
+            [side * 5.2, 0.0, 0.0],
+            [2.6, 0.08, 1.1],
+            [0.95, 0.72, 0.22],
+            [0.95, 0.72, 0.22],
+            0.30,
+        );
+    }
+    let uplink = 0.65 + 0.25 * (sat_t * 4.0).sin();
+    push_box_local(
+        out,
+        frame,
+        [0.0, -1.25, 0.0],
+        [0.12, 2.1, 0.12],
+        [0.20, 0.85, 0.78],
+        [0.20, 0.92, 0.82],
+        uplink,
+    );
+}
+
 fn push_energy_arch(
     out: &mut Vec<EInst>,
     frame: Mat4,
@@ -2920,6 +3087,8 @@ pub fn build_scene_instances(
     use super::models::ModelId;
     if !use_models {
         let mut insts = build_entity_instances(colony, offset);
+        push_celebration_instances(&mut insts, colony, offset);
+        push_orbital_station(&mut insts, colony, offset, super::scene_time(colony));
         push_night_accents(&mut insts, colony, offset);
         push_hazard_shield_domes(&mut insts, colony, offset, super::scene_time(colony));
         return (insts, Vec::new());
@@ -2927,6 +3096,8 @@ pub fn build_scene_instances(
     let mut insts: Vec<EInst> = Vec::new();
     let mut models: Vec<(ModelId, EInst)> = Vec::new();
     push_meteor_instances(&mut insts, colony, offset);
+    push_celebration_instances(&mut insts, colony, offset);
+    push_orbital_station(&mut insts, colony, offset, super::scene_time(colony));
     push_night_accents(&mut insts, colony, offset);
     let time = super::scene_time(colony);
     let roads: std::collections::HashSet<TileCoord> =
@@ -5640,5 +5811,33 @@ mod tests {
         .0;
         let procedural_base = build_scene_instances(&make_colony(1, 1.0, 1.0, 1), Vec3::ZERO, false).0;
         assert!(procedural.len() > procedural_base.len());
+    }
+
+    #[test]
+    fn celebration_fireworks_and_orbital_station_emit_finite_instances() {
+        let mut c = Colony::new(52);
+        c.discovered.fill(255);
+        let (base_insts, _) = build_scene_instances(&c, Vec3::ZERO, true);
+
+        // Ascent phase firework
+        c.spawn_celebration(c.core_tile, [0.45, 0.92, 1.0]);
+        let (ascent_insts, _) = build_scene_instances(&c, Vec3::ZERO, true);
+        assert!(ascent_insts.len() > base_insts.len());
+
+        // Bloom phase firework (12 radial sparks)
+        c.celebrations[0].age = 0.55;
+        let (bloom_insts, _) = build_scene_instances(&c, Vec3::ZERO, true);
+        assert!(bloom_insts.len() >= base_insts.len() + 12);
+
+        // Age V Orbital Space Station unlocks with OrbitalRocketry
+        c.celebrations.clear();
+        c.tech.researched.push(crate::sim::tech::Tech::OrbitalRocketry);
+        let (station_insts, _) = build_scene_instances(&c, Vec3::ZERO, true);
+        assert!(station_insts.len() >= base_insts.len() + 20);
+        assert!(station_insts.iter().all(|instance| {
+            (0..4).all(|col| instance.model.col(col).as_ref().iter().all(|v| v.is_finite()))
+                && instance.color.iter().all(|v| v.is_finite())
+                && instance.emissive.iter().all(|v| v.is_finite())
+        }));
     }
 }

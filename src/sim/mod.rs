@@ -84,6 +84,14 @@ pub struct MeteorImpact {
     pub ore: Block,
 }
 
+/// M52 runtime-only milestone celebration firework burst (not saved).
+#[derive(Clone, Debug)]
+pub struct CelebrationBurst {
+    pub tile: TileCoord,
+    pub age: f32,
+    pub color: [f32; 3],
+}
+
 /// M42 interactive ancient vault decision; never serializes or blocks ticks.
 #[derive(Clone, Debug)]
 pub struct GodDilemma {
@@ -778,6 +786,8 @@ pub struct Colony {
     pub drop_pods: Vec<DropPod>,
     /// M42 transient meteor showers and interactive vault decisions (not saved).
     pub meteors: Vec<MeteorImpact>,
+    /// M52 transient milestone fireworks (not saved).
+    pub celebrations: Vec<CelebrationBurst>,
     pub active_dilemma: Option<GodDilemma>,
     /// Runtime-only total count of meteors that reached impact.
     pub meteor_impacts_total: u32,
@@ -1126,6 +1136,7 @@ impl Colony {
             god_vfx: Vec::new(),
             drop_pods: Vec::new(),
             meteors: Vec::new(),
+            celebrations: Vec::new(),
             active_dilemma: None,
             meteor_impacts_total: 0,
             discovery_toasts: Vec::new(),
@@ -1399,7 +1410,7 @@ impl Colony {
                 });
             if face_discovered {
                 self.explored_faces_rewarded |= bit;
-                self.tech.add_science(35);
+                self.add_research_science(35);
                 self.discovery_toasts.push(format!(
                     "NEW HEMISPHERE CHARTED ({face:?})! +35 Science"
                 ));
@@ -1423,8 +1434,9 @@ impl Colony {
         for idx in newly_discovered {
             self.discovered_landmarks_mask |= 1u32 << idx;
             let reward = 40;
-            self.tech.add_science(reward);
+            self.add_research_science(reward);
             let lm = self.world.landmarks[idx];
+            self.spawn_celebration(lm.tile, [1.0, 0.45, 0.95]);
             self.discovery_toasts.push(format!(
                 "LANDMARK DISCOVERED: {:?} (+{} Science)",
                 lm.kind, reward
@@ -1460,7 +1472,7 @@ impl Colony {
             while self.explored_milestones_rewarded < milestone {
                 self.explored_milestones_rewarded += 1;
                 if self.explored_milestones_rewarded >= 2 {
-                    self.tech.add_science(25);
+                    self.add_research_science(25);
                 }
             }
         }
@@ -2564,13 +2576,30 @@ impl Colony {
             gain
         };
         if gain > 0 {
-            self.tech.add_science(gain);
+            self.add_research_science(gain);
         }
     }
 
     /// Current guided quest, using the colony's monotonic progress cursor.
     pub fn current_quest(&self) -> quests::QuestInfo {
         quests::current_quest(self)
+    }
+
+    pub fn spawn_celebration(&mut self, tile: TileCoord, color: [f32; 3]) {
+        if self.celebrations.len() == 6 {
+            self.celebrations.remove(0);
+        }
+        self.celebrations.push(CelebrationBurst {
+            tile,
+            age: 0.0,
+            color,
+        });
+    }
+
+    fn add_research_science(&mut self, amount: u32) {
+        for _ in self.tech.add_science(amount) {
+            self.spawn_celebration(self.core_tile, [0.45, 0.92, 1.0]);
+        }
     }
 
     pub fn spawn_drop_pod(
@@ -2596,7 +2625,7 @@ impl Colony {
             .ok_or_else(|| "No active Ancient Vault dilemma".to_string())?;
         match choice {
             0 => {
-                self.tech.add_science(120);
+                self.add_research_science(120);
                 Ok("Ancient Vault: +120 Science".to_string())
             }
             1 => {
@@ -2753,6 +2782,10 @@ impl Colony {
     }
 
     pub fn tick(&mut self) {
+        for celebration in &mut self.celebrations {
+            celebration.age += 0.06;
+        }
+        self.celebrations.retain(|c| c.age < 1.0);
         self.god_vfx.retain(|(_, _, cast_tick)| {
             self.tick_count.saturating_sub(*cast_tick) <= 36
         });
@@ -3778,6 +3811,22 @@ mod tests {
         colony.discovered.fill(255);
         colony.stockpile.add(Resource::AetherCell, 12);
         colony
+    }
+
+    #[test]
+    fn celebration_bursts_cap_and_expire() {
+        let mut c = Colony::new(52);
+        c.bots.clear();
+        c.world.landmarks.clear();
+        for index in 0..8 {
+            c.spawn_celebration(c.core_tile, [index as f32, 0.5, 1.0]);
+        }
+        assert_eq!(c.celebrations.len(), 6);
+        assert_eq!(c.celebrations[0].color[0], 2.0);
+        for _ in 0..17 {
+            c.tick();
+        }
+        assert!(c.celebrations.is_empty());
     }
 
     #[test]
