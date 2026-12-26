@@ -61,9 +61,9 @@ fn fbm_cloud(p: vec3<f32>) -> f32 {
     var s = 0.0;
     var a = 0.5;
     var q = p;
-    for (var k = 0; k < 4; k = k + 1) {
+    for (var k = 0; k < 5; k = k + 1) {
         s = s + a * fnoise(q);
-        q = q * 2.05 + vec3<f32>(9.3, 4.7, 13.1);
+        q = q * 2.07 + vec3<f32>(13.1, 7.7, 19.3);
         a = a * 0.5;
     }
     return s;
@@ -83,7 +83,7 @@ fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
     let ndl_raw = dot(nrm, sun);
     let day_lit = smoothstep(-0.18, 0.25, ndl_raw) * (1.0 - night * 0.82);
     let diffuse = max(ndl_raw, 0.0) * (1.0 - night * 0.85);
-    let fresnel = pow(1.0 - max(dot(nrm, view_dir), 0.0), 2.8);
+    let fresnel = pow(1.0 - max(dot(nrm, view_dir), 0.0), 3.0);
 
     // Swirling planetary cloud/mist bands over the unexplored surface.
     let drift = vec3<f32>(time * 0.012, 0.0, -time * 0.008);

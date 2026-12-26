@@ -756,7 +756,8 @@ impl Renderer {
         self.post.ensure(size);
 
         let aspect = size[0] as f32 / size[1].max(1) as f32;
-        let (sun, night, planetary_light) = match sun_mode {
+        let time = scene_time(colony);
+        let (mut sun, mut night, planetary_light) = match sun_mode {
             hud::SunMode::Orbit => {
                 let sun = camera::planetary_sun_dir(colony.sim_seconds, Colony::DAY_SECONDS as f32);
                 let local_night = camera::smoothstepf(0.18, -0.18, cam.focus_dir.dot(sun));
@@ -765,18 +766,43 @@ impl Renderer {
             hud::SunMode::Day => (cam.sun_dir(), 0.0, false),
             hud::SunMode::Night => (-cam.focus_dir, 1.0, false),
         };
+        let viewed_uncharted = unified_system
+            .is_some_and(|s| !s.planets[s.viewed_planet_idx].surveyed);
+        if !transit
+            && (viewed_uncharted || cam.dist >= 200.0)
+            && let Some(system) = unified_system
+        {
+            let anchor = system.planet_pos(system.viewed_planet_idx, time);
+            let star_dir = (-anchor).normalize_or(sun);
+            let sys_light = if viewed_uncharted {
+                1.0
+            } else {
+                camera::smoothstepf(200.0, 360.0, cam.dist)
+            };
+            sun = sun.lerp(star_dir, sys_light).normalize_or(star_dir);
+            if viewed_uncharted {
+                night = 0.0;
+            }
+        }
         let eye = cam.eye();
         let space = camera::space_alpha(cam.dist);
         // Altitude shells: cloud + rim halo fade in with altitude (DIST_MAX
         // 260 = full planet view in orbit).
-        let cloud_a = camera::smoothstepf(80.0, 180.0, cam.dist);
-        let halo_a = camera::smoothstepf(120.0, 230.0, cam.dist);
+        let cloud_a = if viewed_uncharted {
+            0.0
+        } else {
+            camera::smoothstepf(80.0, 180.0, cam.dist)
+        };
+        let halo_a = if viewed_uncharted {
+            0.0
+        } else {
+            camera::smoothstepf(120.0, 230.0, cam.dist)
+        };
 
         // The voxel world IS the 360° planet (cube_to_sphere around the
         // origin) — planet centre = Vec3::ZERO; curve.x = 0 keeps the
         // (legacy) shader warp fully disabled.
         let curve = [0.0, 0.0, 0.0, 0.0];
-        let time = scene_time(colony);
 
         let mut unified_bodies = Vec::new();
         let mut unified_orbit_vertices = Vec::new();
@@ -1281,11 +1307,12 @@ impl Renderer {
                     .any(|d| *d < crate::sim::DISCOVERED_KNOWN_THRESHOLD)
             {
                 let fog_r = PLANET_R + (crate::voxel::SEA_LEVEL as f32 + 1.0) * crate::voxel::LAYER_H;
+                let fog_theme = if viewed_uncharted { -1.0 } else { theme_id };
                 let fu = HaloUniforms {
                     view_proj: cam.view_proj(aspect),
                     center: [0.0, 0.0, 0.0, fog_r],
                     sun_dir: [sun.x, sun.y, sun.z, 1.0],
-                    params: [1.0, night, time, theme_id],
+                    params: [1.0, night, time, fog_theme],
                     cam_pos: [eye.x, eye.y, eye.z, 1.0],
                 };
                 self.queue
