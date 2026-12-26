@@ -635,6 +635,9 @@ pub struct HudState {
     /// admire the 360° planet, gliding bots, weather & liftoff unobstructed;
     /// a tiny corner pill stays visible ("Cinema Mode — F1 to show HUD").
     pub cinema_mode: bool,
+    /// Phase 4: active voyage caption. When set, normal HUD panels are
+    /// replaced by a single opaque cinema caption bar.
+    pub voyage_caption: Option<String>,
     // ---- M20 manual highway planner + modular autonomy ----
     /// Pinned highway start tile (Tool::Highway; None = awaiting first click).
     pub highway_start: Option<TileCoord>,
@@ -710,6 +713,30 @@ pub fn draw(
     cam_focus_dir: glam::Vec3,
 ) {
     ctx.root_ui(|ui| {
+    // Phase 4 voyage cinema: hide every normal panel and keep only the
+    // current act caption plus the skip hint.
+    if let Some(caption) = st.voyage_caption.as_deref() {
+        egui::Area::new(egui::Id::unique("voyage_caption"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -24.0))
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                egui::Frame::default()
+                    .fill(Color32::from_rgba_unmultiplied(8, 12, 20, 255))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(90, 150, 190)))
+                    .corner_radius(6.0)
+                    .inner_margin(12.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("{caption}  [Space / Esc] Skip"))
+                                .color(Color32::from_rgb(225, 238, 248))
+                                .size(14.0)
+                                .strong(),
+                        );
+                    });
+            });
+        return;
+    }
     // ---- M22 Pass B: Cinema / Photo Mode (F1) — skip EVERY HUD panel and
     // render only a tiny, ultra-subtle corner pill so the player can admire
     // the full 360° voxel planet, gliding bots, weather & Starship liftoff. ----
@@ -5331,6 +5358,7 @@ impl Default for HudState {
             load_request: false,
             cycle_era_request: false,
             cinema_mode: false,
+            voyage_caption: None,
             highway_start: None,
             highway_preview: Vec::new(),
             auto_build: true,

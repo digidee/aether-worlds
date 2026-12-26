@@ -19,7 +19,7 @@ mod audio;
 use std::collections::HashSet;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use glam::Vec3;
+use glam::{FloatExt, Vec3};
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalPosition, PhysicalPosition},
@@ -118,6 +118,10 @@ struct App {
     pending_spark: Option<TileCoord>,
     /// M11 pulsing 3D action beacons (spawned on every executed action).
     beacons: Vec<ActionBeacon>,
+    /// Phase 4 interactive voyage; direct colony deployment remains available
+    /// to deterministic headless callers.
+    voyage: Option<render::voyage::VoyageState>,
+    voyage_start_dist: f32,
     // ---- Milestone 3: audio + event SFX bookkeeping ----
     audio: audio::AudioEngine,
     prev_wood_chopped: u32,
@@ -159,6 +163,8 @@ impl App {
             size: [1280, 720],
             pending_spark: None,
             beacons: Vec::new(),
+            voyage: None,
+            voyage_start_dist: 48.0,
             audio: audio::AudioEngine::new(),
             prev_wood_chopped: 0,
             prev_mineral_mined: 0,
@@ -538,6 +544,119 @@ impl App {
         self.note_action(&res, prefix);
     }
 
+    /// Immediate deployment used by deterministic callers and by the voyage
+    /// swap. Keep this as the single place that resets renderer/HUD caches.
+    fn deploy_to_new_planet_now(&mut self, seed: u64, target_theme: PlanetTheme) {
+        let crew = self.colony.starship_crew.clone();
+        let founder_gen = crew
+            .iter()
+            .map(|&(_, g, _)| g)
+            .max()
+            .unwrap_or(1)
+            .saturating_add(1);
+        let next_idx = self.colony.planet_index + 1;
+        self.colony = self.colony.deploy_to_new_planet(seed, target_theme);
+        self.hud = HudState::default();
+        self.beacons.clear();
+        self.rebuild_renderer();
+        self.cam = OrbitCamera::default();
+        self.prev_wood_chopped = 0;
+        self.prev_mineral_mined = 0;
+        self.prev_hammer_taps = 0;
+        self.prev_energy_shares = 0;
+        self.prev_buildings = 0;
+        self.prev_tech = 0;
+        self.prev_mastery = false;
+        self.hud.feed.insert(
+            0,
+            sim::actions::FeedEntry {
+                tick: 0,
+                kind: FeedKind::Bot,
+                label: format!(
+                    "[BOT] Deployed {} evolved Gen-{founder_gen} champion founders onto Planet #{next_idx} ({})!",
+                    crew.len(),
+                    target_theme.name()
+                ),
+                tile: Some(self.colony.core_tile),
+            },
+        );
+        self.hud.feed.truncate(6);
+        println!(
+            "[app] deployed Gen-{founder_gen} champion founders to Planet #{next_idx} {} seed {seed}",
+            target_theme.name()
+        );
+    }
+
+    /// Advance the real-time cutscene. Taking the state out first lets the
+    /// Entry swap rebuild the renderer without holding a borrow on self.
+    fn update_voyage(&mut self, dt: f32) {
+        let Some(mut voyage) = self.voyage.take() else { return };
+        voyage.elapsed += dt;
+
+        if voyage.act() == render::voyage::VoyageAct::Entry && !voyage.swapped_colony {
+            self.deploy_to_new_planet_now(voyage.next_seed, voyage.to_theme);
+            voyage.swapped_colony = true;
+            self.cam = OrbitCamera {
+                focus_dir: tile_normal(self.colony.core_tile),
+                ..Default::default()
+            };
+        }
+
+        match voyage.act() {
+            render::voyage::VoyageAct::Ascent => {
+                let p = voyage.act_progress();
+                let eased = p * p * (3.0 - 2.0 * p);
+                self.cam.dist = self.voyage_start_dist.lerp(250.0, eased);
+                self.cam.zoom_target = None;
+                self.cam.focus_target = None;
+                if let Some(t) = self.colony.launch_anim.as_mut() {
+                    *t += dt;
+                } else {
+                    self.colony.launch_anim = Some(dt);
+                }
+            }
+            render::voyage::VoyageAct::Transit => {
+                self.cam.dist = 250.0;
+                self.cam.zoom_target = None;
+                self.cam.focus_target = None;
+            }
+            render::voyage::VoyageAct::Entry => {
+                let p = voyage.act_progress();
+                let eased = p * p * (3.0 - 2.0 * p);
+                self.cam.dist = 240.0f32.lerp(48.0, eased);
+                self.cam.zoom_target = None;
+                self.cam.focus_target = None;
+            }
+        }
+        self.hud.follow_ai = false;
+        self.hud.voyage_caption = Some(voyage.caption());
+        if voyage.finished() {
+            self.cam.dist = 48.0;
+            self.hud.voyage_caption = None;
+            self.voyage = None;
+        } else {
+            self.voyage = Some(voyage);
+        }
+    }
+
+    /// Space/Esc skips directly to the landed colony, performing the same
+    /// deployment and cache reset if Entry has not happened yet.
+    fn skip_voyage(&mut self) {
+        let Some(voyage) = self.voyage.take() else { return };
+        if !voyage.swapped_colony {
+            self.deploy_to_new_planet_now(voyage.next_seed, voyage.to_theme);
+            self.cam = OrbitCamera {
+                focus_dir: tile_normal(self.colony.core_tile),
+                ..Default::default()
+            };
+        }
+        self.cam.dist = 48.0;
+        self.cam.zoom_target = None;
+        self.cam.focus_target = None;
+        self.hud.follow_ai = false;
+        self.hud.voyage_caption = None;
+    }
+
     fn frame(&mut self) {
         // Scale factor before any &mut self work (window borrow would clash).
         let ppp = self
@@ -563,7 +682,7 @@ impl App {
         // M21 Pass B: REAL-time liftoff animation clock (dt is real
         // seconds — never frozen by pause / 1000x sim speed) + the
         // automatic mission-complete modal ~3.2s after ignition (once).
-        if let Some(t) = self.colony.launch_anim.as_mut() {
+        if self.voyage.is_none() && let Some(t) = self.colony.launch_anim.as_mut() {
             *t += dt;
             if *t >= 3.2 && !self.hud.victory_modal_shown {
                 self.hud.victory_modal_open = true;
@@ -754,53 +873,28 @@ impl App {
         }
         // M21 Pass B: DEPLOY the champion crew to a brand-new planet!
         if std::mem::take(&mut self.hud.deploy_new_planet_request) {
-            let crew = self.colony.starship_crew.clone();
-            let founder_gen = crew
-                .iter()
-                .map(|&(_, g, _)| g)
-                .max()
-                .unwrap_or(1)
-                .saturating_add(1);
             let seed = random_seed();
             // M22: destination biome (chosen in the victory modal, or
-            // Auto = deterministic fresh biome from the seed) + the
-            // cross-planet expedition counter increments.
+            // Auto = deterministic fresh biome from the seed).
             let target_theme = self
                 .hud
                 .next_planet_theme
                 .unwrap_or_else(|| PlanetTheme::next_for_seed(seed, self.colony.world.theme));
+            let from_theme = self.colony.world.theme;
             let next_idx = self.colony.planet_index + 1;
-            self.colony = self.colony.deploy_to_new_planet(seed, target_theme);
-            self.hud = HudState::default();
-            self.beacons.clear();
-            self.rebuild_renderer();
-            self.cam = OrbitCamera::default();
-            self.prev_wood_chopped = 0;
-            self.prev_mineral_mined = 0;
-            self.prev_hammer_taps = 0;
-            self.prev_energy_shares = 0;
-            self.prev_buildings = 0;
-            self.prev_tech = 0;
-            self.prev_mastery = false;
-            self.hud.feed.insert(
-                0,
-                sim::actions::FeedEntry {
-                    tick: 0,
-                    kind: FeedKind::Bot,
-                    label: format!(
-                        "[BOT] Deployed {} evolved Gen-{founder_gen} champion founders onto Planet #{next_idx} ({})!",
-                        crew.len(),
-                        target_theme.name()
-                    ),
-                    tile: Some(self.colony.core_tile),
-                },
+            self.voyage_start_dist = self.cam.dist;
+            let voyage = render::voyage::VoyageState::new(
+                from_theme,
+                target_theme,
+                seed,
+                next_idx,
             );
-            self.hud.feed.truncate(6);
-            println!(
-                "[app] deployed Gen-{founder_gen} champion founders to Planet #{next_idx} {} seed {seed}",
-                target_theme.name()
-            );
+            self.hud.victory_modal_open = false;
+            self.hud.victory_modal_shown = true;
+            self.hud.voyage_caption = Some(voyage.caption());
+            self.voyage = Some(voyage);
         }
+        self.update_voyage(dt);
         if let Some(sp) = std::mem::take(&mut self.hud.favor_species_request) {
             self.colony.toggle_favor_species(&sp);
             let favored = self.colony.favored_species.as_deref() == Some(sp.as_str());
@@ -1082,6 +1176,7 @@ impl App {
             self.hud.fog_of_war,
             &view,
             fb,
+            self.voyage.as_ref(),
             Some((jobs, desc)),
         );
         gpu.queue.present(st);
@@ -1142,6 +1237,18 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 let pressed = key.state == ElementState::Pressed;
+                let voyage_skip_key = matches!(
+                    key.physical_key,
+                    PhysicalKey::Code(KeyCode::Space) | PhysicalKey::Code(KeyCode::Escape)
+                );
+                if self.voyage.is_some() && voyage_skip_key {
+                    if pressed {
+                        self.skip_voyage();
+                    } else {
+                        self.keys_held.remove(&key.physical_key);
+                    }
+                    return;
+                }
                 if key.physical_key == PhysicalKey::Code(KeyCode::Escape) && pressed {
                     // M16 P2 Esc chain: close cinema/map/overlay dialogs first,
                     // then cancel a highway start, clear selection + reset the
@@ -1579,7 +1686,7 @@ fn render_test() {
             ..Default::default()
         };
         let view = color.create_view(&wgpu::TextureViewDescriptor::default());
-        renderer.render(&mut colony, &cam, 0.0, render::hud::SunMode::Day, true, &view, size, None);
+        renderer.render(&mut colony, &cam, 0.0, render::hud::SunMode::Day, true, &view, size, None, None);
         renderer.readback_copy(&color, &staging, size);
 
         // Map + stats + PNG.
@@ -1706,7 +1813,7 @@ fn save_hud_frame(
         pixels_per_point: ppp,
     };
     let view = color.create_view(&wgpu::TextureViewDescriptor::default());
-    renderer.render(colony, cam, _night, st.effective_sun_mode(), st.fog_of_war, &view, size, Some((jobs, desc)));
+    renderer.render(colony, cam, _night, st.effective_sun_mode(), st.fog_of_war, &view, size, None, Some((jobs, desc)));
     renderer.readback_copy(color, staging, size);
 
     staging

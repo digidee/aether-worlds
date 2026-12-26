@@ -53,6 +53,7 @@ struct VSOut {
     @location(1) nrm      : vec3<f32>,
     @location(2) emissive : vec3<f32>,
     @location(3) wpos     : vec3<f32>,
+    @location(4) space    : f32,
 };
 
 // M11: NO wrap — entity model matrices already place every part on the
@@ -75,6 +76,7 @@ fn vs_main(@builtin(instance_index) ii : u32, i : VSIn) -> VSOut {
     // visors, crystals, furnaces, and lanterns emit true colored HDR bloom.
     o.emissive = e.emissive.rgb + i.color * i.emissive;
     o.wpos = wp;
+    o.space = e.emissive.a;
     return o;
 }
 
@@ -203,9 +205,22 @@ fn fs_main(i : VSOut) -> @location(0) vec4<f32> {
     let sun_elev = dot(up, sun);
     let view_dir = normalize(g.cam_pos.xyz - i.wpos);
     let ndl = max(dot(n, sun), 0.0);
-    let fog_vis = sample_fog_vis(i.wpos);
-    if (fog_vis < 128.0 / 255.0) {
-        discard;
+    var fog_vis = 1.0;
+    if (i.space < 0.5) {
+        fog_vis = sample_fog_vis(i.wpos);
+        if (fog_vis < 128.0 / 255.0) {
+            discard;
+        }
+    }
+    if (i.space > 0.5) {
+        // Galaxy-frame objects are not planet-local fog/cloud geometry.
+        // Keep the existing entity pipeline, but use space lighting and HDR
+        // emission so orbs, trails, and the Starship read against the stars.
+        let space_fresnel = pow(1.0 - max(dot(n, view_dir), 0.0), 3.0);
+        let space_col = i.color * (0.42 + 0.68 * ndl)
+            + i.emissive * 1.35
+            + vec3<f32>(0.16, 0.28, 0.52) * space_fresnel * 0.10;
+        return vec4<f32>(space_col, g.params.x);
     }
     var local_night = g.params.y;
     var twilight = 0.0;

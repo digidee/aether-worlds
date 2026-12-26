@@ -19,6 +19,7 @@ pub mod hud;
 pub mod models;
 pub mod pipelines;
 pub mod post;
+pub mod voyage;
 
 use bytemuck::{Pod, Zeroable, cast_slice};
 use glam::{Mat4, Vec3};
@@ -35,6 +36,7 @@ use entities::{
 };
 use globe::uv_sphere_mesh;
 use pipelines::ScenePipelines;
+use voyage::{VoyageAct, VoyageState};
 
 /// Scene clock (cloud drift, sky, sparks): colony ticks at 60 Hz sim time.
 pub fn scene_time(colony: &Colony) -> f32 {
@@ -362,8 +364,10 @@ impl Renderer {
         fog_enabled: bool,
         color_view: &wgpu::TextureView,
         size: [u32; 2],
+        voyage: Option<&VoyageState>,
         egui_jobs: Option<(Vec<egui::epaint::ClippedPrimitive>, egui_wgpu::ScreenDescriptor)>,
     ) {
+        let transit = voyage.is_some_and(|v| v.act() == VoyageAct::Transit);
         self.chunk_cache
             .sync_known(&mut colony.world, &colony.discovered);
         self.post.ensure(size);
@@ -484,8 +488,26 @@ impl Renderer {
 
         // ---- Entities (upright on the 360° sphere: Blender .glb + FX cubes) ----
         let use_models = self.model_lib.is_some();
-        let (mut insts, mut model_list) =
-            entities::build_scene_instances(colony, Vec3::ZERO, use_models);
+        let (mut insts, mut model_list) = if transit {
+            (Vec::new(), Vec::new())
+        } else {
+            entities::build_scene_instances(colony, Vec3::ZERO, use_models)
+        };
+        if let Some(v) = voyage {
+            match v.act() {
+                VoyageAct::Transit => {
+                    let (transit_insts, transit_models) = entities::build_transit_instances(v);
+                    insts.extend(transit_insts);
+                    model_list.extend(transit_models);
+                }
+                VoyageAct::Entry => {
+                    let (entry_insts, entry_models) = entities::build_entry_instances(colony, v);
+                    insts.extend(entry_insts);
+                    model_list.extend(entry_models);
+                }
+                VoyageAct::Ascent => {}
+            }
+        }
         // Group model instances by ModelId so each asset draws in 1 instanced call.
         self.model_batches.clear();
         if let Some(lib) = self.model_lib.as_ref()
@@ -522,6 +544,7 @@ impl Renderer {
                 self.queue.write_buffer(&lib.inst_buf, 0, cast_slice(&packed));
             }
         }
+        if voyage.is_none() {
         // M13: golden pulsing selection ring around the selected building.
         if let Some(sel) = self.selection {
             insts.extend(build_selection_ring(colony, sel, Vec3::ZERO, colony.tick_count));
@@ -562,6 +585,7 @@ impl Renderer {
                 Vec3::ZERO,
             ));
         }
+        }
         insts.truncate(entities::MAX_ENTITIES);
         self.entity_count = insts.len();
         if !insts.is_empty() {
@@ -587,7 +611,7 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
 
         // ---- Shadow pass (depth-only, 2048² ortho) ----
-        {
+        if !transit {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow"),
                 color_attachments: &[],
@@ -658,7 +682,7 @@ impl Renderer {
 
             // ---- Atmospheric Fresnel rim halo (golden terminator; altitude-
             // gated so close-up surface views stay clean) ----
-            if halo_a > 0.01 {
+            if !transit && halo_a > 0.01 {
                 let hu = HaloUniforms {
                     view_proj: cam.view_proj(aspect),
                     center: [0.0, 0.0, 0.0, PLANET_R * 1.06],
@@ -677,7 +701,9 @@ impl Renderer {
             // Opaque fog backing: hidden terrain/entities are discarded in
             // their shaders, leaving this shell visible instead of a hole.
             // No depth write: surveyed terrain drawn afterwards replaces it.
-            if colony.discovered.iter().any(|d| *d < crate::sim::DISCOVERED_KNOWN_THRESHOLD) {
+            if !transit
+                && colony.discovered.iter().any(|d| *d < crate::sim::DISCOVERED_KNOWN_THRESHOLD)
+            {
                 let fu = HaloUniforms {
                     view_proj: cam.view_proj(aspect),
                     center: [0.0, 0.0, 0.0, PLANET_R + 6.0 * 16.0 + 2.0],
@@ -697,10 +723,12 @@ impl Renderer {
             {
                 rp.set_pipeline(&self.pipes.voxel);
                 rp.set_bind_group(0, &self.pipes.scene_bg, &[]);
-                for c in self.chunk_cache.iter() {
-                    rp.set_vertex_buffer(0, c.vbuf.slice(..));
-                    rp.set_index_buffer(c.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                    rp.draw_indexed(0..c.icount, 0, 0..1);
+                if !transit {
+                    for c in self.chunk_cache.iter() {
+                        rp.set_vertex_buffer(0, c.vbuf.slice(..));
+                        rp.set_index_buffer(c.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                        rp.draw_indexed(0..c.icount, 0, 0..1);
+                    }
                 }
                 // Instanced entities (bots + buildings, surface-oriented).
                 if self.entity_count > 0 {
@@ -776,18 +804,20 @@ impl Renderer {
                 // the flat sea-level plane is gone — water wraps the sphere).
                 rp.set_pipeline(&self.pipes.water);
                 rp.set_bind_group(0, &self.pipes.water_bg, &[]);
-                for c in self.chunk_cache.iter() {
-                    if let (Some(v), Some(i)) = (c.wv.as_ref(), c.wi.as_ref()) {
-                        rp.set_vertex_buffer(0, v.slice(..));
-                        rp.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
-                        rp.draw_indexed(0..c.wicount, 0, 0..1);
+                if !transit {
+                    for c in self.chunk_cache.iter() {
+                        if let (Some(v), Some(i)) = (c.wv.as_ref(), c.wi.as_ref()) {
+                            rp.set_vertex_buffer(0, v.slice(..));
+                            rp.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
+                            rp.draw_indexed(0..c.wicount, 0, 0..1);
+                        }
                     }
                 }
             }
 
             // ---- Drifting cloud shell (altitude-gated; clouds.wgsl fades
             // it in with camera distance) ----
-            if cloud_a > 0.01 {
+            if !transit && cloud_a > 0.01 {
                 let cu = HaloUniforms {
                     view_proj: cam.view_proj(aspect),
                     center: [0.0, 0.0, 0.0, PLANET_R * 1.09],

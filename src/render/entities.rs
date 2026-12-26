@@ -20,7 +20,7 @@ use crate::sim::{Colony, bot::BotKind};
 use crate::sim::bot::Bot;
 use crate::voxel::block::Block;
 use crate::voxel::mesher::MeshVertex;
-use crate::voxel::{TileCoord, tile_normal};
+use crate::voxel::{PlanetTheme, TileCoord, tile_normal};
 
 pub const MAX_ENTITIES: usize = 32_768;
 pub const CUBE_INDICES: u32 = 36; // 6 faces * 2 tris
@@ -1758,6 +1758,168 @@ pub fn build_scene_instances(
     push_rally_beacon(&mut insts, colony, offset);
     insts.truncate(MAX_ENTITIES);
     (insts, models)
+}
+
+/// Voyage instances use the existing entity pipeline. `emissive.a` is a
+/// renderer flag for deep-space visuals: it bypasses planet-local fog and
+/// terrain contact shading while retaining the same draw calls.
+fn voyage_cube(model: Mat4, color: [f32; 3], emissive: [f32; 3]) -> EInst {
+    EInst {
+        model,
+        color: [color[0], color[1], color[2], 1.0],
+        emissive: [emissive[0], emissive[1], emissive[2], 1.0],
+    }
+}
+
+fn voyage_model(
+    id: super::models::ModelId,
+    model: Mat4,
+    color: [f32; 3],
+    emissive: [f32; 3],
+) -> (super::models::ModelId, EInst) {
+    (id, voyage_cube(model, color, emissive))
+}
+
+fn orb_color(theme: PlanetTheme) -> [f32; 3] {
+    match theme {
+        PlanetTheme::Terran => [0.30, 0.72, 0.36],
+        PlanetTheme::Archipelago => [0.12, 0.58, 0.78],
+        PlanetTheme::FrozenAlpine => [0.68, 0.84, 0.98],
+        PlanetTheme::VolcanicIron => [0.82, 0.25, 0.08],
+        PlanetTheme::AetherDesert => [0.92, 0.64, 0.22],
+    }
+}
+
+/// A small voxel-shell orb plus a dotted atmospheric ring. Both are ordinary
+/// cube instances, so the transit scene needs no additional GPU pipeline.
+fn push_voyage_orb(out: &mut Vec<EInst>, center: Vec3, radius: f32, theme: PlanetTheme) {
+    let base = orb_color(theme);
+    let core = Mat4::from_translation(center) * Mat4::from_scale(Vec3::splat(radius * 0.82));
+    out.push(voyage_cube(core, base.map(|c| c * 0.72), [0.02, 0.03, 0.05]));
+
+    for x in -2i32..=2i32 {
+        for y in -2i32..=2i32 {
+            for z in -2i32..=2i32 {
+                let local = Vec3::new(x as f32, y as f32, z as f32) * (radius * 0.34);
+                let d = local.length() / radius;
+                if !(0.42..=1.12).contains(&d) {
+                    continue;
+                }
+                let shade = 0.86 + ((x + y + z) % 3).abs() as f32 * 0.06;
+                let color = base.map(|c| (c * shade).min(1.0));
+                let model = Mat4::from_translation(center + local)
+                    * Mat4::from_scale(Vec3::splat(radius * 0.44));
+                out.push(voyage_cube(model, color, [0.025, 0.035, 0.055]));
+            }
+        }
+    }
+
+    let normal = center.normalize_or(Vec3::Y);
+    let ring_u = normal.cross(Vec3::Z).normalize_or(Vec3::X);
+    let ring_v = normal.cross(ring_u).normalize_or(Vec3::Y);
+    for i in 0..32 {
+        let angle = i as f32 * std::f32::consts::TAU / 32.0;
+        let radial = ring_u * angle.cos() + ring_v * angle.sin();
+        let tangent = -ring_u * angle.sin() + ring_v * angle.cos();
+        let basis = Mat3::from_cols(tangent, normal, radial);
+        let model = Mat4::from_translation(center + radial * (radius * 1.24))
+            * Mat4::from_mat3(basis)
+            * Mat4::from_scale(Vec3::new(radius * 0.24, radius * 0.035, radius * 0.035));
+        let cyan = i % 4 != 0;
+        let color = if cyan { [0.20, 0.85, 1.0] } else { [1.0, 0.72, 0.20] };
+        let emissive = if cyan { [0.20, 1.20, 1.80] } else { [1.40, 0.72, 0.16] };
+        out.push(voyage_cube(model, color, emissive));
+    }
+}
+
+/// Build the galaxy transit scene: two biome orbs, the oriented Starship,
+/// and exactly fourteen samples of its cyan/gold Aether exhaust trail.
+pub fn build_transit_instances(
+    voyage: &super::voyage::VoyageState,
+) -> (Vec<EInst>, Vec<(super::models::ModelId, EInst)>) {
+    use super::models::ModelId;
+    use super::voyage::{DEST_POS, DEPART_POS, transit_bezier};
+
+    let mut out = Vec::new();
+    push_voyage_orb(&mut out, DEPART_POS, 13.0, voyage.from_theme);
+    push_voyage_orb(&mut out, DEST_POS, 15.0, voyage.to_theme);
+
+    let t = voyage.act_progress();
+    let (ship_pos, forward) = transit_bezier(t);
+    for i in 0..14 {
+        let age = i as f32 / 13.0;
+        let trail_t = t - (i + 1) as f32 * 0.018;
+        let (trail_pos, trail_forward) = transit_bezier(trail_t);
+        let rotation = Quat::from_rotation_arc(Vec3::Y, trail_forward);
+        let scale = (0.72 - age * 0.34).max(0.20);
+        let model = Mat4::from_translation(trail_pos)
+            * Mat4::from_mat3(Mat3::from_quat(rotation))
+            * Mat4::from_scale(Vec3::new(scale, scale * 1.8, scale));
+        let cyan = i % 3 != 0;
+        let color = if cyan { [0.20, 0.90, 1.0] } else { [1.0, 0.74, 0.22] };
+        let glow = (1.0 - age * 0.65) * 1.8;
+        let emissive = if cyan {
+            [0.15 * glow, 0.85 * glow, 1.20 * glow]
+        } else {
+            [1.20 * glow, 0.62 * glow, 0.12 * glow]
+        };
+        out.push(voyage_cube(model, color, emissive));
+    }
+
+    let rotation = Quat::from_rotation_arc(Vec3::Y, forward);
+    let ship = Mat4::from_translation(ship_pos)
+        * Mat4::from_mat3(Mat3::from_quat(rotation))
+        * Mat4::from_scale(Vec3::splat(3.5));
+    let models = vec![voyage_model(ModelId::StarshipS4, ship, [1.0; 3], [0.08, 0.16, 0.22])];
+    out.truncate(MAX_ENTITIES);
+    (out, models)
+}
+
+/// Build the descending Starship and its retro-thruster flare for Entry.
+pub fn build_entry_instances(
+    colony: &Colony,
+    voyage: &super::voyage::VoyageState,
+) -> (Vec<EInst>, Vec<(super::models::ModelId, EInst)>) {
+    use super::models::ModelId;
+
+    let progress = voyage.act_progress();
+    let altitude = 32.0 * (1.0 - progress);
+    let up = tile_normal(colony.core_tile);
+    let base = crate::voxel::surface_pos_for(colony.core_tile, colony.world.height(colony.core_tile));
+    let frame = Mat4::from_translation(base + up * altitude)
+        * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(Vec3::Y, up)));
+    let ship = frame * Mat4::from_scale(Vec3::splat(1.95));
+    let models = vec![voyage_model(
+        ModelId::StarshipS4,
+        ship,
+        [1.0; 3],
+        [0.08, 0.16, 0.22],
+    )];
+
+    let mut out = Vec::new();
+    let flare = 0.25 + (1.0 - progress) * 0.75;
+    for i in 0..6 {
+        let flicker = 0.82 + 0.18 * (voyage.elapsed * 37.0 + i as f32 * 1.7).sin();
+        let local = Vec3::new(
+            if i % 2 == 0 { -0.22 } else { 0.22 },
+            -0.48 - (i / 2) as f32 * 0.34,
+            if i % 3 == 0 { -0.18 } else { 0.18 },
+        );
+        let scale = (0.30 + (i % 2) as f32 * 0.08) * flare;
+        let model = frame
+            * Mat4::from_translation(local)
+            * Mat4::from_scale(Vec3::new(scale, scale * 1.8, scale));
+        let cyan = i % 3 != 0;
+        let color = if cyan { [0.25, 0.92, 1.0] } else { [1.0, 0.72, 0.20] };
+        let glow = flare * flicker * 1.8;
+        let emissive = if cyan {
+            [0.15 * glow, 0.85 * glow, 1.20 * glow]
+        } else {
+            [1.20 * glow, 0.62 * glow, 0.12 * glow]
+        };
+        out.push(voyage_cube(model, color, emissive));
+    }
+    (out, models)
 }
 
 /// M20: pulsing cyan-gold ANCHOR ring on the pinned highway start tile
