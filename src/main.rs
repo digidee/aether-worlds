@@ -149,6 +149,9 @@ struct App {
     prev_meteor_impacts: u32,
     prev_dyson_nodes: u32,
     prev_dilemma_active: bool,
+    prev_underground_overrides: usize,
+    prev_mine_shafts: usize,
+    prev_completed_core_tunnels: usize,
     // ---- Milestone 22 Pass B: live highway hover preview ----
     /// Hovered tile while the Highway tool is active (preview endpoint).
     hovered_tile: Option<TileCoord>,
@@ -212,6 +215,9 @@ impl App {
             prev_meteor_impacts: 0,
             prev_dyson_nodes: 0,
             prev_dilemma_active: false,
+            prev_underground_overrides: 0,
+            prev_mine_shafts: 0,
+            prev_completed_core_tunnels: 0,
             hovered_tile: None,
             highway_preview_key: None,
             highway_preview: Vec::new(),
@@ -280,6 +286,19 @@ impl App {
         self.prev_energy_shares = self.colony.energy_shares_total;
         self.prev_buildings = self.colony.buildings.len();
         self.prev_tech = self.colony.tech.researched.len();
+        self.prev_underground_overrides = self.colony.world.underground.overrides.len();
+        self.prev_mine_shafts = self
+            .colony
+            .buildings
+            .iter()
+            .filter(|b| b.kind == Building::MineShaft)
+            .count();
+        self.prev_completed_core_tunnels = self
+            .colony
+            .core_tunnels
+            .iter()
+            .filter(|tunnel| tunnel.complete)
+            .count();
         self.sync_discovery_audio_tracking();
         self.cam.glide_to_dir(tile_normal(self.colony.core_tile));
         self.hud.follow_ai = false;
@@ -800,7 +819,7 @@ impl App {
                     (Some(b), Some(a)) => {
                         match self.colony.queue_core_tunnel(a, b) {
                             Ok(_) => {
-                                self.audio.trigger(audio::Sfx::TechUnlock);
+                                self.audio.trigger(audio::Sfx::CoreBoreSurge);
                                 self.note_action(
                                     &ActionResult {
                                         executed: true,
@@ -1559,9 +1578,13 @@ impl App {
             self.hud.follow_ai = false;
         }
         // Sync multi-mode cutaway state and remesh tunnel chunks when needed.
-        if self.colony.world.cutaway_mode != self.hud.cutaway_mode
+        let cutaway_changed = self.colony.world.cutaway_mode != self.hud.cutaway_mode;
+        if cutaway_changed
             || self.colony.world.tunnel_cutaway != self.hud.cutaway_mode.is_active()
         {
+            if cutaway_changed {
+                self.audio.trigger(audio::Sfx::CutawaySweep);
+            }
             self.colony.world.cutaway_mode = self.hud.cutaway_mode;
             self.hud.tunnel_cutaway = self.hud.cutaway_mode.is_active();
             let prev = self.colony.world.tunnel_cutaway;
@@ -2010,8 +2033,15 @@ impl App {
         }
         // ---- Audio: scene adaptation + event SFX + HUD sync ----
         let space = render::camera::space_alpha(self.cam.dist);
-        let scene = if space > 0.5 {
+        let in_galaxy_view = self.galaxy_mode
+            || self
+                .voyage
+                .as_ref()
+                .is_some_and(|v| v.act() == render::voyage::VoyageAct::Transit);
+        let scene = if space > 0.5 || in_galaxy_view {
             audio::Scene::Space
+        } else if self.colony.world.cutaway_mode.is_active() {
+            audio::Scene::Underground
         } else {
             audio::Scene::SurfaceDay
         };
@@ -2039,13 +2069,7 @@ impl App {
             charger_level * work_prox
         };
         self.audio.set_charger_hum(charger_hum);
-        self.audio.set_space_mode(
-            self.galaxy_mode
-                || self
-                    .voyage
-                    .as_ref()
-                    .is_some_and(|v| v.act() == render::voyage::VoyageAct::Transit),
-        );
+        self.audio.set_space_mode(in_galaxy_view);
         let biome_id = PlanetTheme::ALL
             .iter()
             .position(|&t| t == self.colony.world.theme)
@@ -2068,7 +2092,11 @@ impl App {
             .colony
             .energy_shares_total
             .saturating_sub(self.prev_energy_shares);
-        let work_cue = if new_wood > 0 {
+        let underground_overrides = self.colony.world.underground.overrides.len();
+        let new_underground = underground_overrides.saturating_sub(self.prev_underground_overrides);
+        let work_cue = if new_underground > 0 {
+            Some(audio::Sfx::DeepDrill)
+        } else if new_wood > 0 {
             Some(audio::Sfx::WoodChop)
         } else if new_minerals > 0 {
             Some(audio::Sfx::PickClink)
@@ -2090,6 +2118,7 @@ impl App {
         self.prev_mineral_mined = self.colony.mineral_mined_total;
         self.prev_hammer_taps = self.colony.hammer_taps_total;
         self.prev_energy_shares = self.colony.energy_shares_total;
+        self.prev_underground_overrides = underground_overrides;
         for msg in std::mem::take(&mut self.colony.discovery_toasts) {
             self.hud.active_toast = Some((msg, 4.5));
             self.audio.play_discovery_chime();
@@ -2113,6 +2142,26 @@ impl App {
         self.audio.set_altitude_frac(
             ((self.cam.dist - 24.0) / (260.0 - 24.0)).clamp(0.0, 1.0),
         );
+        let mine_shafts = self
+            .colony
+            .buildings
+            .iter()
+            .filter(|b| b.kind == Building::MineShaft)
+            .count();
+        if mine_shafts > self.prev_mine_shafts {
+            self.audio.trigger(audio::Sfx::ShaftLift);
+        }
+        self.prev_mine_shafts = mine_shafts;
+        let completed_core_tunnels = self
+            .colony
+            .core_tunnels
+            .iter()
+            .filter(|tunnel| tunnel.complete)
+            .count();
+        if completed_core_tunnels > self.prev_completed_core_tunnels {
+            self.audio.trigger(audio::Sfx::CoreBoreSurge);
+        }
+        self.prev_completed_core_tunnels = completed_core_tunnels;
         if self.colony.buildings.len() > self.prev_buildings {
             self.audio.trigger(audio::Sfx::BuildThud);
             self.prev_buildings = self.colony.buildings.len();

@@ -57,6 +57,10 @@ pub enum Sfx {
     GeneSplice,
     DysonChime,
     VaultAwaken,
+    DeepDrill,
+    ShaftLift,
+    CoreBoreSurge,
+    CutawaySweep,
 }
 
 impl Sfx {
@@ -77,6 +81,10 @@ impl Sfx {
             Sfx::GeneSplice => 12,
             Sfx::DysonChime => 13,
             Sfx::VaultAwaken => 14,
+            Sfx::DeepDrill => 15,
+            Sfx::ShaftLift => 16,
+            Sfx::CoreBoreSurge => 17,
+            Sfx::CutawaySweep => 18,
         }
     }
 
@@ -96,6 +104,10 @@ impl Sfx {
             12 => Sfx::GeneSplice,
             13 => Sfx::DysonChime,
             14 => Sfx::VaultAwaken,
+            15 => Sfx::DeepDrill,
+            16 => Sfx::ShaftLift,
+            17 => Sfx::CoreBoreSurge,
+            18 => Sfx::CutawaySweep,
             _ => Sfx::MineClink,
         }
     }
@@ -116,13 +128,21 @@ impl Sfx {
             Sfx::GeneSplice => 1.4,
             Sfx::DysonChime => 1.8,
             Sfx::VaultAwaken => 2.0,
+            Sfx::DeepDrill => 0.18,
+            Sfx::ShaftLift => 0.35,
+            Sfx::CoreBoreSurge => 1.2,
+            Sfx::CutawaySweep => 0.28,
         }
     }
 
     fn is_work_cue(self) -> bool {
         matches!(
             self,
-            Sfx::WoodChop | Sfx::PickClink | Sfx::HammerTap | Sfx::EnergyShare
+            Sfx::WoodChop
+                | Sfx::PickClink
+                | Sfx::HammerTap
+                | Sfx::EnergyShare
+                | Sfx::DeepDrill
         )
     }
 }
@@ -262,7 +282,7 @@ struct DspState {
     altitude_smooth: f32,
     reverb: Schroeder,
     // Independent event voices; a voice is never shared by two cues.
-    voices: [SfxVoice; 15],
+    voices: [SfxVoice; 19],
     work_proximity: f32,
     charger_hum: f32,
     charger_t: f32,
@@ -300,7 +320,7 @@ impl DspState {
             altitude_frac: 0.0,
             altitude_smooth: 0.0,
             reverb: Schroeder::new(sr),
-            voices: [SfxVoice::default(); 15],
+            voices: [SfxVoice::default(); 19],
             work_proximity: 1.0,
             charger_hum: 0.0,
             charger_t: 0.0,
@@ -499,6 +519,58 @@ impl DspState {
                 let crystal = (t * 880.0 * TAU).sin() * 0.035
                     + (t * 1320.0 * TAU).sin() * 0.022;
                 (fifth + crystal) * swell
+            }
+            Sfx::DeepDrill => {
+                let p = (t / s.duration()).clamp(0.0, 1.0);
+                let attack = (t / 0.003).clamp(0.0, 1.0);
+                let modulation = 0.68 + 0.32 * (t * 23.0 * TAU).sin();
+                let rotary = (t * 110.0 * TAU).sin()
+                    + 0.45 * (t * 220.0 * TAU).sin();
+                let rumble = rotary * modulation * env_decay(t, 0.12) * 0.12;
+                let grit = white * env_decay(t, 0.012) * 0.16
+                    + (t * 1730.0 * TAU).sin() * env_decay(t, 0.008) * 0.04;
+                (rumble + grit) * attack * (1.0 - p).max(0.0)
+            }
+            Sfx::ShaftLift => {
+                let p = (t / s.duration()).clamp(0.0, 1.0);
+                let phase = TAU * (330.0 * t + 0.5 * (165.0 / s.duration()) * t * t);
+                let bell = (phase.sin() + 0.28 * (phase * 2.0).sin()
+                    + 0.12 * (phase * 3.0).sin())
+                    * env_decay(t, 0.32)
+                    * (t / 0.008).clamp(0.0, 1.0)
+                    * 0.085;
+                let whir = ((t * 95.0 * TAU).sin() + white * 0.3)
+                    * (p * std::f32::consts::PI).sin()
+                    * 0.025;
+                bell * (1.0 - p).max(0.0) + whir
+            }
+            Sfx::CoreBoreSurge => {
+                let p = (t / s.duration()).clamp(0.0, 1.0);
+                let tail = (1.0 - p).max(0.0);
+                let sub = ((t * 65.0 * TAU).sin() * 0.18
+                    + (t * 130.0 * TAU).sin() * 0.07)
+                    * (t / 0.08).clamp(0.0, 1.0)
+                    * tail;
+                let mut crystal = 0.0;
+                for (k, f) in [261.63f32, 329.63, 392.0, 523.25].iter().enumerate() {
+                    let start = 0.32 + k as f32 * 0.06;
+                    if t >= start {
+                        let tt = t - start;
+                        crystal += (tt * f * TAU).sin()
+                            * (tt / 0.02).clamp(0.0, 1.0)
+                            * env_decay(tt, 0.60)
+                            * tail
+                            * 0.055;
+                    }
+                }
+                sub + crystal
+            }
+            Sfx::CutawaySweep => {
+                let p = (t / s.duration()).clamp(0.0, 1.0);
+                let phase = TAU
+                    * (880.0 * t + 0.5 * (-620.0 / s.duration()) * t * t);
+                let holo = phase.sin() + 0.22 * (phase * 2.0).sin();
+                (holo * 0.11 + white * 0.025) * (p * std::f32::consts::PI).sin()
             }
         }
     }
@@ -1070,6 +1142,29 @@ mod tests {
             engine.events.lock().unwrap().contains(&Sfx::DiscoveryChime),
             "public discovery chime did not queue its DSP voice"
         );
+    }
+
+    #[test]
+    fn deep_mining_and_cutaway_sfx_are_finite_and_bounded() {
+        let sample_rate = 8_000.0f32;
+        for cue in [
+            Sfx::DeepDrill,
+            Sfx::ShaftLift,
+            Sfx::CoreBoreSurge,
+            Sfx::CutawaySweep,
+        ] {
+            let mut dsp = DspState::new(sample_rate);
+            let frames = (cue.duration() * sample_rate) as usize;
+            let mut audible = false;
+            for i in 0..frames {
+                let sample = dsp.sfx_sample(cue, i as f32 / sample_rate);
+                assert!(sample.is_finite(), "{cue:?} produced a non-finite sample");
+                assert!(sample.abs() <= 1.0, "{cue:?} exceeded full scale");
+                audible |= sample.abs() > 0.0001;
+            }
+            assert!(audible, "{cue:?} was silent");
+            assert_eq!(dsp.sfx_sample(cue, cue.duration()), 0.0);
+        }
     }
 
     #[test]
