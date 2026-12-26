@@ -318,6 +318,11 @@ impl App {
         {
             return;
         }
+        let time = render::scene_time(&self.colony);
+        let old_tick_count = self.colony.tick_count;
+        // Record the target planet's exact world offset BEFORE shifting the
+        // unified origin so the camera handoff has zero jump.
+        let target_offset = self.galaxy.unified_planet_pos(target_idx, time);
         let target = self.galaxy.planets[target_idx].clone();
         if !target.colonized {
             if self.stashed_home_colony.is_none() {
@@ -329,6 +334,7 @@ impl App {
             let mut preview = Colony::new_themed(target.seed, target.theme);
             preview.buildings.clear();
             preview.bots.clear();
+            preview.tick_count = old_tick_count;
             preview.discovered.fill(if target.surveyed { 255 } else { 0 });
             preview.fog_dirty = true;
             preview.sync_dynasty_from(&self.colony);
@@ -363,8 +369,10 @@ impl App {
         if target.colonized {
             self.hud.inspecting_planet = None;
         }
-        self.cam.system_offset = Vec3::ZERO;
-        self.cam.system_offset_target = None;
+        // Shift system_offset by -target_offset so the camera stays at the
+        // exact same world point and smoothly finishes gliding to Vec3::ZERO.
+        self.cam.system_offset -= target_offset;
+        self.cam.system_offset_target = Some(Vec3::ZERO);
         self.hud.selected_bot = None;
         self.hud.selected_tile = None;
         self.beacons.clear();

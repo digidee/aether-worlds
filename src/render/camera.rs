@@ -304,10 +304,11 @@ impl OrbitCamera {
     /// Per-frame animation: exponential lerp of zoom + focus-slerp targets.
     pub fn tick(&mut self, dt: f32) {
         let k = 1.0 - (-dt * 3.2).exp();
+        let k_sys = 1.0 - (-dt * 6.5).exp();
         if let Some(target) = self.system_offset_target {
-            self.system_offset = self.system_offset.lerp(target, k);
+            self.system_offset = self.system_offset.lerp(target, k_sys);
         } else if self.dist < 260.0 {
-            self.system_offset = self.system_offset.lerp(Vec3::ZERO, k);
+            self.system_offset = self.system_offset.lerp(Vec3::ZERO, k_sys);
         }
         if let Some(t) = self.zoom_target {
             self.dist += (t - self.dist) * k;

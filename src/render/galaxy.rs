@@ -374,8 +374,7 @@ impl GalaxySystem {
     }
 
     pub fn unified_scale(&self) -> f32 {
-        (crate::voxel::PLANET_R + crate::voxel::SEA_LEVEL as f32 * crate::voxel::LAYER_H)
-            / self.planets[self.viewed_planet_idx].planet_radius.max(1.0)
+        (crate::voxel::PLANET_R + crate::voxel::SEA_LEVEL as f32 * crate::voxel::LAYER_H) / 12.5
     }
 
     pub fn unified_world_pos(&self, galaxy_pos: Vec3, time: f32) -> Vec3 {
