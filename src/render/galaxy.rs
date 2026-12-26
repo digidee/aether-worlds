@@ -8,7 +8,7 @@ use crate::voxel::PlanetTheme;
 const ORBIT_SEGMENTS: usize = 96;
 const PICK_ASSIST: f32 = 1.45;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Faction {
     Player,
     Neutral,
@@ -45,7 +45,7 @@ impl Faction {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GalaxyPlanet {
     #[allow(dead_code)]
     pub id: usize,
@@ -68,7 +68,7 @@ pub struct GalaxyPlanet {
     pub owner: Faction,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ObserverProbe {
     pub from_idx: usize,
     pub to_idx: usize,
@@ -87,7 +87,7 @@ pub struct FreighterShip {
     pub resource_name: &'static str,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GalaxySystem {
     pub star_name: String,
     pub star_radius: f32,

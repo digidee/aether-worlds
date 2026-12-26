@@ -120,6 +120,35 @@ pub fn build_galaxy_empire_instances(
         ));
     }
 
+    if dyson_nodes >= Colony::DYSON_MAX_NODES {
+        let radius = system.star_radius * 2.55;
+        let pulse = 1.65 + 0.65 * (time * 2.7).sin();
+        for segment in 0..16 {
+            let angle = segment as f32 * std::f32::consts::TAU / 16.0 + time * 0.08;
+            let (sin_a, cos_a) = angle.sin_cos();
+            let pos = Vec3::new(radius * cos_a, 0.0, radius * sin_a);
+            let frame = Mat4::from_translation(pos)
+                * Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2 - angle)
+                * Mat4::from_rotation_z(0.16);
+            let cyan = segment % 2 == 0;
+            let color = if cyan {
+                [0.18, 0.88, 1.0]
+            } else {
+                [0.82, 0.24, 1.0]
+            };
+            out.push(voyage_cube(
+                frame * Mat4::from_scale(Vec3::new(12.0, 2.2, 2.8)),
+                color,
+                [color[0] * pulse, color[1] * pulse, color[2] * pulse],
+            ));
+            out.push(voyage_cube(
+                frame * Mat4::from_scale(Vec3::new(7.0, 3.0, 3.0)),
+                [0.92, 0.55, 1.0],
+                [pulse, 0.42 * pulse, 1.45 * pulse],
+            ));
+        }
+    }
+
     for (pos, forward) in system.probe_positions(time) {
         let fwd = forward.normalize_or(Vec3::Z);
         let radial = pos.normalize_or(Vec3::Y);

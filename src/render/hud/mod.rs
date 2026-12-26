@@ -520,6 +520,8 @@ pub struct HudState {
     pub colonize_galaxy_planet_request: Option<usize>,
     pub travel_to_galaxy_planet_request: Option<usize>,
     pub build_dyson_node_request: bool,
+    pub build_warp_gate_request: bool,
+    pub warp_next_sector_request: bool,
     pub toggle_rivals_request: bool,
     pub sign_pact_request: Option<crate::render::galaxy::Faction>,
     pub annex_planet_request: Option<usize>,
@@ -579,13 +581,13 @@ impl RightHudLayout {
         let col2_w = 240.0;
         let col2_x = hud_rect.left() + gap;
 
-        let globe_h = (avail_h * 0.30).clamp(176.0, 260.0);
+        let globe_h = (avail_h * 0.28).clamp(164.0, 250.0);
         let globe_y = bottom_y - globe_h;
 
-        // Right column: CIV SCORE above GLOBE MAP with clean non-overlapping gap.
-        let civ_outer_h = (globe_y - gap - top_y).clamp(160.0, 620.0);
-        let civ_total_h = (civ_outer_h - 54.0).max(110.0);
-        let civ_scroll_max_h = (civ_outer_h - 144.0).max(52.0);
+        // Right column: CIV SCORE above GLOBE MAP with generous non-overlapping gap.
+        let civ_outer_h = (globe_y - gap * 2.0 - top_y).clamp(150.0, 620.0);
+        let civ_total_h = (civ_outer_h - 60.0).max(100.0);
+        let civ_scroll_max_h = (civ_outer_h - 150.0).max(48.0);
 
         // Left column: BOT ROSTER below CITIES (reserving ~210px for CITIES).
         let cities_reserved_h = (avail_h * 0.30).clamp(170.0, 212.0);
@@ -971,15 +973,20 @@ fn all_edge_resize_handles<R>(
         }
     }
     if !any_dragging {
-        // Resolve overlap after title-bar dragging or OS window resize so HUD
-        // windows can never sit on top of one another.
-        let resolved =
-            resolve_no_overlap(rect, id, None, &st.live_window_rects, min_size, bounds);
-        let moved_to_avoid = (resolved.min - rect.min).length_sq() > 1.0;
-        if moved_to_avoid {
-            st.window_rects.insert(id, resolved);
-            st.live_window_rects.insert(id, resolved);
-            st.resize_pos_dirty.insert(id);
+        if ir.response.dragged() {
+            // Resolve overlap only when the user drags a window via title bar
+            // (never shove default startup layout windows on frame 1).
+            let resolved =
+                resolve_no_overlap(rect, id, None, &st.live_window_rects, min_size, bounds);
+            if (resolved.min - rect.min).length_sq() > 1.0 {
+                st.window_rects.insert(id, resolved);
+                st.live_window_rects.insert(id, resolved);
+                st.resize_pos_dirty.insert(id);
+            } else if let Some(saved) = st.window_rects.get_mut(&id) {
+                let size = saved.size();
+                saved.min = rect.min;
+                saved.max = rect.min + size;
+            }
         } else if let Some(saved) = st.window_rects.get_mut(&id)
             && (saved.min - rect.min).length_sq() > 0.5
         {
@@ -5907,6 +5914,8 @@ impl Default for HudState {
             colonize_galaxy_planet_request: None,
             travel_to_galaxy_planet_request: None,
             build_dyson_node_request: false,
+            build_warp_gate_request: false,
+            warp_next_sector_request: false,
             toggle_rivals_request: false,
             sign_pact_request: None,
             annex_planet_request: None,

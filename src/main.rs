@@ -1233,6 +1233,53 @@ impl App {
                 }
             }
         }
+        if std::mem::take(&mut self.hud.build_warp_gate_request) {
+            match self.colony.build_warp_gate() {
+                Ok(()) => {
+                    self.audio.trigger(audio::Sfx::TechUnlock);
+                    self.hud.active_toast = Some((
+                        "AETHER WARP GATE ONLINE -- Ready for Sector Jump!".to_string(),
+                        4.5,
+                    ));
+                }
+                Err(reason) => self.hud.build_reason = Some(reason),
+            }
+        }
+        if std::mem::take(&mut self.hud.warp_next_sector_request) {
+            if self.colony.warp_gate_built {
+                let crew = self.colony.top_champion_crew();
+                let next_sector = self.colony.sector_index.saturating_add(1);
+                self.colony.sector_index = next_sector;
+                self.colony.dyson_nodes = 0;
+                self.colony.warp_gate_built = false;
+                let mut arrived = sim::Colony::new_with_seed_crew_themed(
+                    random_seed(),
+                    self.colony.world.theme,
+                    self.colony.planet_index,
+                    &crew,
+                );
+                arrived.sync_dynasty_from(&self.colony);
+                arrived.dyson_nodes = 0;
+                arrived.warp_gate_built = false;
+                let message = format!("WARP JUMP COMPLETE: Arrived in Sector #{next_sector}!");
+                self.adopt_colony(arrived, message.clone());
+                let star_names = [
+                    "Aether Sun",
+                    "Lyra Forge",
+                    "Hyperion Reach",
+                    "Vega Crown",
+                    "Orion Spire",
+                ];
+                self.galaxy.star_name = star_names
+                    [(next_sector.saturating_sub(1) as usize) % star_names.len()]
+                    .to_string();
+                self.galaxy_cam.selected_planet = Some(self.galaxy.viewed_planet_idx);
+                self.audio.trigger(audio::Sfx::RocketLaunch);
+                self.hud.active_toast = Some((message, 4.5));
+            } else {
+                self.hud.build_reason = Some("Build an Aether Warp Gate first".to_string());
+            }
+        }
         if let Some(target_idx) = std::mem::take(&mut self.hud.travel_to_galaxy_planet_request)
             && target_idx != self.galaxy.current_planet_idx()
             && self
@@ -1650,21 +1697,32 @@ impl App {
         if std::mem::take(&mut self.hud.save_request) {
             let path = sim::save::default_save_path();
             match sim::save::save_colony(&self.colony, &path) {
-                Ok(()) => self.note_action(
-                    &ActionResult {
-                        executed: true,
-                        label: "Saved world to saves/colony_save.json".to_string(),
-                        tile: Some(self.colony.core_tile),
-                        feed: Some(FeedKind::Build),
-                    },
-                    "[Manual]",
-                ),
+                Ok(()) => {
+                    let _ = sim::save::save_galaxy_system(&self.galaxy, &path);
+                    self.note_action(
+                        &ActionResult {
+                            executed: true,
+                            label: "Saved world & star system to saves/colony_save.json"
+                                .to_string(),
+                            tile: Some(self.colony.core_tile),
+                            feed: Some(FeedKind::Build),
+                        },
+                        "[Manual]",
+                    );
+                }
                 Err(e) => self.hud.build_reason = Some(format!("Save failed: {e}")),
             }
         }
         if std::mem::take(&mut self.hud.load_request) {
-            match sim::save::load_colony(&sim::save::default_save_path()) {
-                Ok(loaded) => self.adopt_colony(loaded, "Loaded saved colony!".to_string()),
+            let path = sim::save::default_save_path();
+            match sim::save::load_colony(&path) {
+                Ok(loaded) => {
+                    self.adopt_colony(loaded, "Loaded saved colony!".to_string());
+                    if let Ok(sys) = sim::save::load_galaxy_system(&path) {
+                        self.galaxy_cam.selected_planet = Some(sys.viewed_planet_idx);
+                        self.galaxy = sys;
+                    }
+                }
                 Err(e) => {
                     self.hud.build_reason = Some(format!("Load failed: {e}"));
                     println!("[app] load failed: {e}");
@@ -1674,22 +1732,30 @@ impl App {
         if let Some(slot) = std::mem::take(&mut self.hud.save_slot_request) {
             let path = sim::save::slot_save_path(slot);
             match sim::save::save_colony(&self.colony, &path) {
-                Ok(()) => self.note_action(
-                    &ActionResult {
-                        executed: true,
-                        label: format!("Saved dynasty slot {slot}"),
-                        tile: Some(self.colony.core_tile),
-                        feed: Some(FeedKind::Build),
-                    },
-                    "[Manual]",
-                ),
+                Ok(()) => {
+                    let _ = sim::save::save_galaxy_system(&self.galaxy, &path);
+                    self.note_action(
+                        &ActionResult {
+                            executed: true,
+                            label: format!("Saved dynasty slot {slot} (with star system)"),
+                            tile: Some(self.colony.core_tile),
+                            feed: Some(FeedKind::Build),
+                        },
+                        "[Manual]",
+                    );
+                }
                 Err(e) => self.hud.build_reason = Some(format!("Save failed: {e}")),
             }
         }
         if let Some(slot) = std::mem::take(&mut self.hud.load_slot_request) {
-            match sim::save::load_colony(&sim::save::slot_save_path(slot)) {
+            let path = sim::save::slot_save_path(slot);
+            match sim::save::load_colony(&path) {
                 Ok(loaded) => {
                     self.adopt_colony(loaded, format!("Loaded dynasty slot {slot}!"));
+                    if let Ok(sys) = sim::save::load_galaxy_system(&path) {
+                        self.galaxy_cam.selected_planet = Some(sys.viewed_planet_idx);
+                        self.galaxy = sys;
+                    }
                 }
                 Err(e) => {
                     self.hud.build_reason = Some(format!("Load failed: {e}"));

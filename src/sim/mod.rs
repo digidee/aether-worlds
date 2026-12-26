@@ -745,6 +745,10 @@ pub struct Colony {
     pub dyson_nodes: u32,
     /// Biome-unique materials extracted by refineries and delivered by freighters.
     pub exotics: [u32; 5],
+    /// Current interstellar sector; legacy colonies begin in sector #1.
+    pub sector_index: u32,
+    /// Completed Aether Warp Gate available for the next sector jump.
+    pub warp_gate_built: bool,
     /// Cached O(1) connected-component ID per tile (`0` = unreachable, `1..=K`
     /// = flat-connected continent/highway component), recomputed only when
     /// `(sculpt_epoch, road_count, tunnel_count, city_count)` changes so bots
@@ -781,6 +785,40 @@ impl Colony {
 
     pub fn dyson_speed_bonus(&self) -> f32 {
         1.0 + (self.dyson_nodes.min(Self::DYSON_MAX_NODES) as f32) * 0.05
+    }
+
+    pub fn sector_legacy_mult(&self) -> f32 {
+        1.0 + 0.15 * self.sector_index.saturating_sub(1) as f32
+    }
+
+    pub fn can_build_warp_gate(&self) -> Result<(), String> {
+        if self.warp_gate_built {
+            return Err("Aether Warp Gate already online".to_string());
+        }
+        let exotic_toll = self.exotics.iter().all(|&n| n >= 1);
+        if self.dyson_nodes < Self::DYSON_MAX_NODES && !exotic_toll {
+            return Err("Complete the Dyson Sphere or hold 1 of each exotic".to_string());
+        }
+        let regular_toll = self.stockpile.has(Resource::IronIngot, 12)
+            && self.stockpile.has(Resource::AetherCell, 8);
+        if !exotic_toll && !regular_toll {
+            return Err("Need 12 IronIngot + 8 AetherCell or 1 of each exotic".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn build_warp_gate(&mut self) -> Result<(), String> {
+        self.can_build_warp_gate()?;
+        if self.exotics.iter().all(|&n| n >= 1) {
+            for count in &mut self.exotics {
+                *count -= 1;
+            }
+        } else {
+            self.stockpile.remove(Resource::IronIngot, 12);
+            self.stockpile.remove(Resource::AetherCell, 8);
+        }
+        self.warp_gate_built = true;
+        Ok(())
     }
 
     pub fn exotic_index(theme: PlanetTheme) -> usize {
@@ -891,6 +929,8 @@ impl Colony {
         self.dynasty = other.dynasty.clone();
         self.dyson_nodes = other.dyson_nodes;
         self.exotics = other.exotics;
+        self.sector_index = other.sector_index;
+        self.warp_gate_built = other.warp_gate_built;
         self.planet_index = other.planet_index;
     }
 
@@ -999,6 +1039,8 @@ impl Colony {
             planet_history: Vec::new(),
             dyson_nodes: 0,
             exotics: [0; 5],
+            sector_index: 1,
+            warp_gate_built: false,
             reachable: Vec::new(),
             reachable_sig: (u64::MAX, usize::MAX, usize::MAX, usize::MAX),
             god_power_ready_tick: [0; 4],
@@ -1759,6 +1801,8 @@ impl Colony {
         col.planet_history = planet_history;
         col.dyson_nodes = self.dyson_nodes;
         col.exotics = self.exotics;
+        col.sector_index = self.sector_index;
+        col.warp_gate_built = self.warp_gate_built;
         col.selection_pressure = self.selection_pressure;
         let has_cryo_cells = col.has_relic(PlanetTheme::FrozenAlpine);
         for bot in &mut col.bots {
@@ -5914,6 +5958,25 @@ mod tests {
         assert_eq!(legacy.dynasty, DynastyRecord::default());
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(legacy_path);
+    }
+
+    #[test]
+    fn warp_gate_construction_and_sector_legacy_bonus() {
+        let mut c = Colony::new(45);
+        assert_eq!(c.sector_index, 1);
+        assert!(!c.warp_gate_built);
+        assert!((c.sector_legacy_mult() - 1.0).abs() < 1e-5);
+        assert!(c.can_build_warp_gate().is_err());
+
+        // Unlock via all 5 Biome Exotics and build the Warp Gate.
+        c.exotics = [1, 1, 1, 1, 1];
+        assert!(c.can_build_warp_gate().is_ok());
+        c.build_warp_gate().expect("build warp gate");
+        assert!(c.warp_gate_built);
+        assert_eq!(c.total_exotics(), 0);
+
+        c.sector_index = 3;
+        assert!((c.sector_legacy_mult() - 1.30).abs() < 1e-5);
     }
 
     #[test]

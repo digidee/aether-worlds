@@ -19,7 +19,11 @@ pub(super) fn galaxy_hud(
             {
                 st.toggle_galaxy_request = true;
             }
-            ui.label(RichText::new(format!("{} System", system.star_name)).color(OV_CYAN));
+            ui.label(RichText::new(format!(
+                "Sector #{} -- {}",
+                colony.sector_index, system.star_name
+            ))
+            .color(OV_CYAN));
             if toggle_btn(
                 ui,
                 system.rivals_enabled,
@@ -333,6 +337,29 @@ pub(super) fn galaxy_hud(
                     if let Err(reason) = dyson_build {
                         ui.label(RichText::new(reason).color(OV_AMBER));
                     }
+                }
+                if colony.warp_gate_built {
+                    if ui
+                        .button(RichText::new(format!(
+                            "[WARP TO SECTOR #{}]",
+                            colony.sector_index.saturating_add(1)
+                        ))
+                        .strong()
+                        .color(Color32::from_rgb(255, 80, 220)))
+                        .clicked()
+                    {
+                        st.warp_next_sector_request = true;
+                    }
+                } else if (colony.dyson_nodes >= Colony::DYSON_MAX_NODES
+                    || colony.exotics.iter().all(|&n| n >= 1))
+                    && ui
+                        .add_enabled(
+                            colony.can_build_warp_gate().is_ok(),
+                            egui::Button::new("[Build Aether Warp Gate]"),
+                        )
+                        .clicked()
+                {
+                    st.build_warp_gate_request = true;
                 }
             });
         });

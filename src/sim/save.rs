@@ -173,10 +173,19 @@ pub struct ColonySnapshot {
     pub dyson_nodes: u32,
     #[serde(default)]
     pub exotics: [u32; 5],
+    #[serde(default = "default_sector_index")]
+    pub sector_index: u32,
+    #[serde(default)]
+    pub warp_gate_built: bool,
 }
 
 /// M22: legacy snapshots (pre-expedition) boot at Planet #1.
 fn default_planet_index() -> u32 {
+    1
+}
+
+/// M45: legacy snapshots boot in the original star sector.
+fn default_sector_index() -> u32 {
     1
 }
 
@@ -240,6 +249,8 @@ impl ColonySnapshot {
             planet_history: colony.planet_history.clone(),
             dyson_nodes: colony.dyson_nodes,
             exotics: colony.exotics,
+            sector_index: colony.sector_index,
+            warp_gate_built: colony.warp_gate_built,
         }
     }
 }
@@ -257,6 +268,43 @@ pub fn save_colony(colony: &Colony, path: &Path) -> Result<(), String> {
     std::fs::write(&tmp, json.as_bytes()).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Sidecar save path for the full star-system state paired with a colony.
+pub fn galaxy_path_for(colony_path: &Path) -> std::path::PathBuf {
+    if colony_path.extension().is_some_and(|extension| extension == "json") {
+        colony_path.with_extension("galaxy.json")
+    } else {
+        let mut path = colony_path.as_os_str().to_os_string();
+        path.push(".galaxy.json");
+        path.into()
+    }
+}
+
+/// Atomically persist the complete interstellar system beside a colony save.
+pub fn save_galaxy_system(
+    system: &crate::render::galaxy::GalaxySystem,
+    colony_path: &Path,
+) -> Result<(), String> {
+    let path = galaxy_path_for(colony_path);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(system).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("galaxy.json.tmp");
+    std::fs::write(&tmp, json.as_bytes()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn load_galaxy_system(
+    colony_path: &Path,
+) -> Result<crate::render::galaxy::GalaxySystem, String> {
+    let path = galaxy_path_for(colony_path);
+    let json =
+        std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    serde_json::from_str(&json).map_err(|e| format!("parse {}: {e}", path.display()))
 }
 
 /// Read a snapshot + reconstruct the `World` and `Colony` EXACTLY:
@@ -369,6 +417,8 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         planet_history: snap.planet_history,
         dyson_nodes: snap.dyson_nodes,
         exotics: snap.exotics,
+        sector_index: snap.sector_index,
+        warp_gate_built: snap.warp_gate_built,
         god_power_ready_tick: [0; 4],
         god_vfx: Vec::new(),
         // M30 orbital deliveries are transient and never serialized.
@@ -415,6 +465,24 @@ mod tests {
 
     fn temp_path(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("aether_m19_save_{tag}_{}.json", std::process::id()))
+    }
+
+    #[test]
+    fn galaxy_system_save_load_roundtrip() {
+        let mut sys = crate::render::galaxy::GalaxySystem::generate(
+            45,
+            PlanetTheme::Terran,
+            &[PlanetTheme::Terran],
+        );
+        sys.planets[1].surveyed = true;
+        sys.star_name = "Lyra Forge".to_string();
+        let scratch = temp_path("m45_gal");
+        save_galaxy_system(&sys, &scratch).expect("save galaxy");
+        let loaded = load_galaxy_system(&scratch).expect("load galaxy");
+        assert_eq!(loaded.star_name, "Lyra Forge");
+        assert_eq!(loaded.planets.len(), sys.planets.len());
+        assert!(loaded.planets[1].surveyed);
+        let _ = std::fs::remove_file(galaxy_path_for(&scratch));
     }
 
     #[test]
