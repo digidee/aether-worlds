@@ -171,6 +171,9 @@ pub struct Renderer {
     pub galaxy_selected_planet: Option<usize>,
     /// M49: strain pinned in the Evolution Lab, highlighted on bots and map.
     pub pinned_strain: Option<String>,
+    pub last_entities_ms: f32,
+    pub last_entity_count: usize,
+    pub last_model_count: usize,
 }
 
 impl Renderer {
@@ -382,6 +385,9 @@ impl Renderer {
             logistics_overlay: false,
             galaxy_selected_planet: None,
             pinned_strain: None,
+            last_entities_ms: 0.0,
+            last_entity_count: 0,
+            last_model_count: 0,
         };
         // Dark theme: bright text on dark panels stays readable over any scene.
         r.egui_ctx.set_visuals(egui::Visuals::dark());
@@ -1083,6 +1089,7 @@ impl Renderer {
         }
 
         // ---- Entities (upright on the 360° sphere: Blender .glb + FX cubes) ----
+        let t_ent = std::time::Instant::now();
         let use_models = self.model_lib.is_some();
         let (mut insts, mut model_list) = if transit {
             (Vec::new(), Vec::new())
@@ -1235,6 +1242,9 @@ impl Renderer {
             self.queue
                 .write_buffer(&self.inst_buf, 0, cast_slice(&insts));
         }
+        self.last_entities_ms = t_ent.elapsed().as_secs_f32() * 1000.0;
+        self.last_entity_count = self.entity_count;
+        self.last_model_count = self.packed.len();
 
         // ---- Clear color: continuous atmosphere <-> deep-space blend ----
         let lerp_c = |a: wgpu::Color, b: wgpu::Color, t: f32| wgpu::Color {

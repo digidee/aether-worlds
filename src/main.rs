@@ -116,6 +116,8 @@ struct App {
     modifiers: ModifiersState,
     sim_tick_acc: f64,
     last_frame: Instant,
+    pending_sim_ms: f32,
+    pending_sim_ticks: u32,
     size: [u32; 2],
     /// Harvest spark queued on a tile (consumed by the next frame).
     pending_spark: Option<TileCoord>,
@@ -184,6 +186,8 @@ impl App {
             modifiers: ModifiersState::default(),
             sim_tick_acc: 0.0,
             last_frame: Instant::now(),
+            pending_sim_ms: 0.0,
+            pending_sim_ticks: 0,
             size: [1280, 720],
             pending_spark: None,
             beacons: Vec::new(),
@@ -1037,6 +1041,7 @@ impl App {
             .map(|w| w.scale_factor() as f32)
             .unwrap_or(1.0);
         let now = Instant::now();
+        let raw_frame_ms = now.duration_since(self.last_frame).as_secs_f32() * 1000.0;
         let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
         if let Some((_, rem)) = self.hud.active_toast.as_mut() {
@@ -2199,6 +2204,7 @@ impl App {
             ..Default::default()
         };
         self.hud.galaxy_mode = self.galaxy_mode;
+        let hud_start = Instant::now();
         renderer.egui_ctx.begin_pass(raw);
         render::hud::draw(
             &renderer.egui_ctx,
@@ -2232,6 +2238,7 @@ impl App {
             }
         }
         let jobs = renderer.egui_ctx.tessellate(out.shapes, ppp);
+        let hud_ms = hud_start.elapsed().as_secs_f32() * 1000.0;
 
         // ---- render + present ----
         let surface = gpu.surface.as_ref().expect("surface");
@@ -2273,6 +2280,7 @@ impl App {
             None
         };
         renderer.galaxy_selected_planet = self.galaxy_cam.selected_planet;
+        let render_start = Instant::now();
         renderer.render(
             &mut self.colony,
             &self.cam,
@@ -2287,6 +2295,22 @@ impl App {
             Some((jobs, desc)),
         );
         gpu.queue.present(st);
+        let render_ms = render_start.elapsed().as_secs_f32() * 1000.0;
+        let ent_ms = renderer.last_entities_ms;
+        let ent_cnt = renderer.last_entity_count;
+        let mdl_cnt = renderer.last_model_count;
+        let sim_ms = std::mem::take(&mut self.pending_sim_ms);
+        let sim_ticks = std::mem::take(&mut self.pending_sim_ticks);
+        self.hud.perf.record_frame(
+            raw_frame_ms,
+            sim_ms,
+            hud_ms,
+            ent_ms,
+            render_ms,
+            sim_ticks,
+            ent_cnt,
+            mdl_cnt,
+        );
     }
 }
 
@@ -2913,6 +2937,7 @@ impl ApplicationHandler for App {
         // Smooth per-frame sim accumulator: 4 ticks/sec at 1x (= 12 game-min/s,
         // so 1 full 24:00 day = 2 real minutes) scaling smoothly up to 1000x
         // with a 16ms frame budget so UI stays responsive at smooth FPS!
+        let sim_start = Instant::now();
         if self.hud.speed > 0 && self.stashed_home_colony.is_none() {
             self.sim_tick_acc =
                 (self.sim_tick_acc + dt as f64 * 4.0 * self.hud.speed as f64).min(200.0);
@@ -2979,6 +3004,8 @@ impl ApplicationHandler for App {
                     }
                 }
             }
+            self.pending_sim_ms += sim_start.elapsed().as_secs_f32() * 1000.0;
+            self.pending_sim_ticks = self.pending_sim_ticks.saturating_add(ran);
             if ran > 0 {
                 self.hud.tick_rate = 4.0 * self.hud.speed as f32;
                 // Rolling civ-score history for the HUD sparkline.

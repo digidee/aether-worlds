@@ -382,6 +382,133 @@ pub struct CameraBookmark {
     pub dist: f32,
 }
 
+#[derive(Clone, Debug)]
+pub struct PerfTracker {
+    /// Rolling window of recent raw frame times in milliseconds (capacity 240).
+    pub frame_ms_ring: std::collections::VecDeque<f32>,
+    pub fps_current: f32,
+    pub fps_avg: f32,
+    pub fps_avg_high: f32,
+    pub fps_avg_low: f32,
+    pub frame_ms: f32,
+    pub sim_ms: f32,
+    pub hud_ms: f32,
+    pub entities_ms: f32,
+    pub render_ms: f32,
+    pub sim_ticks: u32,
+    pub entity_count: usize,
+    pub model_count: usize,
+}
+
+impl Default for PerfTracker {
+    fn default() -> Self {
+        Self {
+            frame_ms_ring: std::collections::VecDeque::with_capacity(240),
+            fps_current: 0.0,
+            fps_avg: 0.0,
+            fps_avg_high: 0.0,
+            fps_avg_low: 0.0,
+            frame_ms: 0.0,
+            sim_ms: 0.0,
+            hud_ms: 0.0,
+            entities_ms: 0.0,
+            render_ms: 0.0,
+            sim_ticks: 0,
+            entity_count: 0,
+            model_count: 0,
+        }
+    }
+}
+
+impl PerfTracker {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_frame(
+        &mut self,
+        frame_ms: f32,
+        sim_ms: f32,
+        hud_ms: f32,
+        entities_ms: f32,
+        render_ms: f32,
+        sim_ticks: u32,
+        entity_count: usize,
+        model_count: usize,
+    ) {
+        if !frame_ms.is_finite() || frame_ms <= 0.0 {
+            return;
+        }
+        let first_sample = self.frame_ms_ring.is_empty();
+        if self.frame_ms_ring.len() >= 240 {
+            self.frame_ms_ring.pop_front();
+        }
+        self.frame_ms_ring
+            .push_back(frame_ms.clamp(0.5, 2000.0));
+
+        if first_sample {
+            self.frame_ms = frame_ms;
+            self.sim_ms = sim_ms;
+            self.hud_ms = hud_ms;
+            self.entities_ms = entities_ms;
+            self.render_ms = render_ms;
+        } else {
+            const ALPHA: f32 = 0.12;
+            self.frame_ms += ALPHA * (frame_ms - self.frame_ms);
+            self.sim_ms += ALPHA * (sim_ms - self.sim_ms);
+            self.hud_ms += ALPHA * (hud_ms - self.hud_ms);
+            self.entities_ms += ALPHA * (entities_ms - self.entities_ms);
+            self.render_ms += ALPHA * (render_ms - self.render_ms);
+        }
+        self.sim_ticks = sim_ticks;
+        self.entity_count = entity_count;
+        self.model_count = model_count;
+
+        let current_count = self.frame_ms_ring.len().min(15);
+        let current_mean = self
+            .frame_ms_ring
+            .iter()
+            .rev()
+            .take(current_count)
+            .sum::<f32>()
+            / current_count as f32;
+        self.fps_current = 1000.0 / current_mean;
+        let average = self.frame_ms_ring.iter().sum::<f32>()
+            / self.frame_ms_ring.len() as f32;
+        self.fps_avg = 1000.0 / average;
+
+        let mut sorted: Vec<f32> = self.frame_ms_ring.iter().copied().collect();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let bucket = (sorted.len() / 10).max(1);
+        let avg_fast_ms = sorted[..bucket].iter().sum::<f32>() / bucket as f32;
+        let avg_slow_ms = sorted[sorted.len() - bucket..].iter().sum::<f32>()
+            / bucket as f32;
+        self.fps_avg_high = 1000.0 / avg_fast_ms;
+        self.fps_avg_low = 1000.0 / avg_slow_ms;
+    }
+
+    pub fn bottleneck_label(&self) -> &'static str {
+        let gpu_ms = (self.render_ms - self.entities_ms).max(0.0);
+        if self.sim_ms >= self.entities_ms
+            && self.sim_ms >= self.hud_ms
+            && self.sim_ms >= gpu_ms
+            && self.sim_ms >= 1.5
+        {
+            "Sim"
+        } else if self.entities_ms >= self.hud_ms
+            && self.entities_ms >= gpu_ms
+            && self.entities_ms >= 1.5
+        {
+            "Entities"
+        } else if self.hud_ms >= gpu_ms && self.hud_ms >= 1.5 {
+            "HUD"
+        } else {
+            "Render/VSync"
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum GalaxyFilter {
     #[default]
@@ -602,6 +729,8 @@ pub struct HudState {
     /// their `current_pos(r.min)` is applied on the next frame without blocking
     /// normal title-bar dragging.
     pub resize_pos_dirty: std::collections::HashSet<egui::Id>,
+    pub perf: PerfTracker,
+    pub perf_panel_open: bool,
 }
 
 /// Deterministic right-aligned two-column HUD geometry derived purely from the
@@ -1176,6 +1305,105 @@ fn faction_color(faction: crate::render::galaxy::Faction) -> Color32 {
     )
 }
 
+fn perf_monitor(ctx: &egui::Context, st: &mut HudState) {
+    let perf = st.perf.clone();
+    egui::Window::new("PERF MONITOR")
+        .default_pos(egui::pos2(12.0, 72.0))
+        .resizable(false)
+        .collapsible(true)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            ui.label(format!(
+                "Cur {:.1} | Avg {:.1} | Avg Hi {:.1} | Avg Lo {:.1} FPS",
+                perf.fps_current, perf.fps_avg, perf.fps_avg_high, perf.fps_avg_low
+            ));
+            ui.label(format!(
+                "Frame {:.1} ms | Hotspot: {}",
+                perf.frame_ms,
+                perf.bottleneck_label()
+            ));
+            let gpu_ms = (perf.render_ms - perf.entities_ms).max(0.0);
+            let scale = 16.7_f32.max(perf.frame_ms);
+            let stages = [
+                (
+                    format!("Sim {:.2} ms ({} ticks/f)", perf.sim_ms, perf.sim_ticks),
+                    perf.sim_ms,
+                ),
+                (
+                    format!(
+                        "Entities {:.2} ms ({} inst, {} mdl)",
+                        perf.entities_ms, perf.entity_count, perf.model_count
+                    ),
+                    perf.entities_ms,
+                ),
+                (format!("HUD {:.2} ms", perf.hud_ms), perf.hud_ms),
+                (format!("Render/VSync {:.2} ms", gpu_ms), gpu_ms),
+            ];
+            for (label, ms) in stages {
+                ui.label(label);
+                ui.add(
+                    egui::ProgressBar::new((ms / scale).clamp(0.0, 1.0))
+                        .desired_width(360.0)
+                        .desired_height(8.0),
+                );
+            }
+
+            let samples: Vec<f32> = perf
+                .frame_ms_ring
+                .iter()
+                .rev()
+                .take(120)
+                .copied()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let (spark_response, painter) =
+                ui.allocate_painter(egui::vec2(360.0, 48.0), egui::Sense::hover());
+            let rect = spark_response.rect;
+            let spark_scale = samples.iter().copied().fold(16.7, f32::max);
+            let reference_y = rect.bottom() - (16.7 / spark_scale) * rect.height();
+            painter.line_segment(
+                [egui::pos2(rect.left(), reference_y), egui::pos2(rect.right(), reference_y)],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(180, 200, 220, 45)),
+            );
+            if !samples.is_empty() {
+                let bar_width = rect.width() / samples.len() as f32;
+                for (index, ms) in samples.iter().enumerate() {
+                    let x = if samples.len() == 1 {
+                        rect.center().x
+                    } else {
+                        rect.left() + index as f32 / (samples.len() - 1) as f32 * rect.width()
+                    };
+                    let y = rect.bottom() - (*ms / spark_scale) * rect.height();
+                    let color = if *ms <= 18.0 {
+                        Color32::from_rgb(120, 235, 150)
+                    } else if *ms <= 33.0 {
+                        Color32::from_rgb(255, 200, 90)
+                    } else {
+                        Color32::from_rgb(255, 110, 95)
+                    };
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(x - bar_width * 0.5, y),
+                            egui::pos2(x + bar_width * 0.5, rect.bottom()),
+                        ),
+                        0.0,
+                        color,
+                    );
+                }
+            }
+            ui.horizontal(|ui| {
+                if ui.button("[Reset Stats]").clicked() {
+                    st.perf.reset();
+                }
+                if ui.button("[Close]").clicked() {
+                    st.perf_panel_open = false;
+                }
+            });
+        });
+}
+
 /// Draw the whole HUD. `st` carries the app-synced state; requests flow back
 /// through it (app consumes + clears).
 pub fn draw(
@@ -1477,7 +1705,49 @@ pub fn draw(
                 }
             }
         }
+        sep(ui);
+        let perf_text = if st.perf.frame_ms_ring.is_empty() {
+            "FPS: --".to_string()
+        } else {
+            format!(
+                "FPS {:>3.0} | Avg {:>3.0} | Hi {:>3.0} | Lo {:>3.0}",
+                st.perf.fps_current, st.perf.fps_avg, st.perf.fps_avg_high, st.perf.fps_avg_low
+            )
+        };
+        let fps_color = if st.perf.fps_current >= 55.0 {
+            Color32::from_rgb(120, 235, 150)
+        } else if st.perf.fps_current >= 30.0 {
+            Color32::from_rgb(255, 200, 90)
+        } else {
+            Color32::from_rgb(255, 110, 95)
+        };
+        let perf_response = ui.add(
+            egui::Button::new(RichText::new(perf_text).color(fps_color).monospace()),
+        );
+        let perf_response = perf_response.on_hover_text(format!(
+            "FPS: Cur {:.1} | Avg {:.1} | Avg Hi {:.1} | Avg Lo {:.1}\nFrame: {:.1} ms | Hotspot: {}\nSim: {:.2} ms ({}t) | Ent: {:.2} ms | HUD: {:.2} ms | Render/VSync: {:.2} ms\nScene: {} bots | {} insts | {} models\nClick to toggle live Perf Monitor panel",
+            st.perf.fps_current,
+            st.perf.fps_avg,
+            st.perf.fps_avg_high,
+            st.perf.fps_avg_low,
+            st.perf.frame_ms,
+            st.perf.bottleneck_label(),
+            st.perf.sim_ms,
+            st.perf.sim_ticks,
+            st.perf.entities_ms,
+            st.perf.hud_ms,
+            (st.perf.render_ms - st.perf.entities_ms).max(0.0),
+            colony.bots.len(),
+            st.perf.entity_count,
+            st.perf.model_count,
+        ));
+        if perf_response.clicked() {
+            st.perf_panel_open = !st.perf_panel_open;
+        }
     });
+    if st.perf_panel_open {
+        perf_monitor(ctx, st);
+    }
 
     // ---- top bar 2: pause + 1x..10x minus/plus / 24h clock / era / night / mute / seed / play / auto ----
     bar_row(ui, |ui| {
@@ -4939,6 +5209,8 @@ impl Default for HudState {
             window_rects: std::collections::HashMap::new(),
             live_window_rects: std::collections::HashMap::new(),
             resize_pos_dirty: std::collections::HashSet::new(),
+            perf: PerfTracker::default(),
+            perf_panel_open: false,
         }
     }
 }
@@ -4946,6 +5218,52 @@ impl Default for HudState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn perf_tracker_computes_cur_avg_high_low_and_bottleneck() {
+        let mut perf = PerfTracker::default();
+        for (count, frame_ms) in [(80, 16.0), (10, 10.0), (10, 50.0)] {
+            for _ in 0..count {
+                perf.record_frame(frame_ms, 0.0, 0.0, 0.0, 0.0, 0, 0, 0);
+            }
+        }
+        assert!((perf.fps_avg_high - 100.0).abs() <= 2.0);
+        assert!((perf.fps_avg_low - 20.0).abs() <= 1.0);
+        assert!(perf.fps_avg > perf.fps_avg_low && perf.fps_avg < perf.fps_avg_high);
+        assert!(perf.fps_current > 0.0);
+
+        perf.sim_ms = 5.0;
+        perf.entities_ms = 1.0;
+        perf.hud_ms = 1.0;
+        perf.render_ms = 6.0;
+        assert_eq!(perf.bottleneck_label(), "Sim");
+        perf.sim_ms = 1.0;
+        perf.entities_ms = 5.0;
+        perf.render_ms = 6.0;
+        assert_eq!(perf.bottleneck_label(), "Entities");
+        perf.entities_ms = 1.0;
+        perf.hud_ms = 5.0;
+        perf.render_ms = 6.0;
+        assert_eq!(perf.bottleneck_label(), "HUD");
+        perf.hud_ms = 1.0;
+        perf.render_ms = 10.0;
+        assert_eq!(perf.bottleneck_label(), "Render/VSync");
+
+        perf.reset();
+        assert!(perf.frame_ms_ring.is_empty());
+        assert_eq!(perf.fps_current, 0.0);
+        assert_eq!(perf.fps_avg, 0.0);
+        assert_eq!(perf.fps_avg_high, 0.0);
+        assert_eq!(perf.fps_avg_low, 0.0);
+        assert_eq!(perf.frame_ms, 0.0);
+        assert_eq!(perf.sim_ms, 0.0);
+        assert_eq!(perf.hud_ms, 0.0);
+        assert_eq!(perf.entities_ms, 0.0);
+        assert_eq!(perf.render_ms, 0.0);
+        assert_eq!(perf.sim_ticks, 0);
+        assert_eq!(perf.entity_count, 0);
+        assert_eq!(perf.model_count, 0);
+    }
 
     #[test]
     fn top_bar_alert_priority_and_ascii_labels() {
