@@ -1103,6 +1103,27 @@ impl App {
         {
             self.audio.trigger(audio::Sfx::RocketLaunch);
         }
+        // Optimal autonomy deploys up to two Hover Engineers while preserving
+        // the surplus needed for starship construction.
+        if self.hud.play_mode == render::hud::PlayMode::SimOptimal
+            && self.stashed_home_colony.is_none()
+            && self.colony.hover_drones.len() < 2
+            && !self.colony.blueprints.is_empty()
+            && self.colony.stockpile.get(Resource::IronIngot) >= 10
+            && self.colony.stockpile.get(Resource::AetherCell) >= 6
+            && let Ok(n) = self.colony.build_hover_drone()
+        {
+            self.audio.trigger(audio::Sfx::BuildThud);
+            self.note_action(
+                &ActionResult {
+                    executed: true,
+                    label: format!("Optimal AI deployed Hover Engineer Drone #{n}"),
+                    tile: Some(self.colony.core_tile),
+                    feed: Some(FeedKind::Build),
+                },
+                "[DRONE]",
+            );
+        }
         if let Some(idx) = std::mem::take(&mut self.hud.launch_observer_request)
             .or(auto_observer_target)
             .or(auto_survey_target)
@@ -1992,6 +2013,7 @@ impl App {
         // pinned start anchor).
         renderer.highway_preview = self.highway_preview.clone();
         renderer.logistics_overlay = self.hud.logistics_overlay;
+        renderer.pinned_strain = self.hud.pinned_strain.clone();
         // #1: mirror the highway hover preview into the HUD so it can show
         // the predicted ROAD-BURN reduction while the Highway tool is active.
         self.hud.highway_preview = self.highway_preview.clone();

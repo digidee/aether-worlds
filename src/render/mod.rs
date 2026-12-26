@@ -167,6 +167,8 @@ pub struct Renderer {
     pub highway_preview: Vec<(TileCoord, BlueprintKind)>,
     /// M32: 3D logistics flow and charger coverage overlay.
     pub logistics_overlay: bool,
+    /// M49: strain pinned in the Evolution Lab, highlighted on bots and map.
+    pub pinned_strain: Option<String>,
 }
 
 impl Renderer {
@@ -376,6 +378,7 @@ impl Renderer {
             highway_anchor: None,
             highway_preview: Vec::new(),
             logistics_overlay: false,
+            pinned_strain: None,
         };
         // Dark theme: bright text on dark panels stays readable over any scene.
         r.egui_ctx.set_visuals(egui::Visuals::dark());
@@ -1133,6 +1136,11 @@ impl Renderer {
                     sel,
                     Vec3::ZERO,
                     colony.tick_count,
+                ));
+            }
+            if let Some(ref pinned) = self.pinned_strain {
+                insts.extend(entities::build_pinned_strain_halos(
+                    colony, pinned, Vec3::ZERO, time,
                 ));
             }
             // M20: pulsing cyan-gold anchor ring on the pinned highway start.

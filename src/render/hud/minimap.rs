@@ -289,6 +289,15 @@ pub(super) fn globe_minimap_card(
                     } else {
                         format!("{} bots", colony.bots.len())
                     };
+                    let badge = if colony.hover_drones.is_empty() {
+                        badge
+                    } else {
+                        format!(
+                            "{badge}  Drones: {}/{}",
+                            colony.hover_drones.len(),
+                            crate::sim::MAX_HOVER_DRONES
+                        )
+                    };
                     let badge_col = if depleted > 0 {
                         Color32::from_rgb(255, 145, 95)
                     } else {
@@ -525,7 +534,10 @@ pub(super) fn globe_minimap_card(
                         if stopped {
                             painter.circle_stroke(p, 4.8, Stroke::new(1.1, Color32::from_rgb(255, 110, 65)));
                         }
-                        if st.highlighted_strain.as_deref() == Some(b.genome.species_name()) {
+                        if st.pinned_strain.as_deref().is_some_and(|pinned| {
+                            pinned == b.genome.species_name()
+                                || colony.display_species_name(b.genome.species_name()) == pinned
+                        }) {
                             let pulse = ((ctx.time() as f32) * 4.0).sin() * 0.5 + 0.5;
                             painter.circle_stroke(
                                 p,
@@ -546,6 +558,47 @@ pub(super) fn globe_minimap_card(
                             );
                         }
                     }
+                }
+
+                // M49: Hover Engineers remain distinct from ground bots, with
+                // a cyan tether to each discovered assignment target.
+                for drone in &colony.hover_drones {
+                    if !colony.is_tile_discovered(drone.tile) {
+                        continue;
+                    }
+                    let p = to_pos(tile_normal(drone.tile));
+                    if let Some(target) = drone.target
+                        && colony.is_tile_discovered(target)
+                    {
+                        painter.line_segment(
+                            [p, to_pos(tile_normal(target))],
+                            Stroke::new(
+                                1.1,
+                                Color32::from_rgba_unmultiplied(95, 245, 255, 130),
+                            ),
+                        );
+                    }
+                    let r = 4.2;
+                    let diamond = [
+                        Pos2::new(p.x, p.y - r),
+                        Pos2::new(p.x + r, p.y),
+                        Pos2::new(p.x, p.y + r),
+                        Pos2::new(p.x - r, p.y),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(
+                        diamond.to_vec(),
+                        Color32::from_rgb(90, 245, 255),
+                        Stroke::new(1.0, Color32::from_rgb(10, 30, 45)),
+                    ));
+                    let pulse = 0.5 + 0.5 * (ctx.time() as f32 * 4.0).sin();
+                    painter.circle_stroke(
+                        p,
+                        6.4 + pulse,
+                        Stroke::new(
+                            0.8,
+                            Color32::from_rgba_unmultiplied(90, 245, 255, 120),
+                        ),
+                    );
                 }
 
                 // Current camera focus reticle (white crosshair + subtle box).

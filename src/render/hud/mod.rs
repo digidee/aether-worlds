@@ -424,7 +424,7 @@ pub struct HudState {
     // ---- M15 evolution lab & bot roster ----
     /// Evolution Lab window toggle (live trait chart + active strains).
     pub evo_graph_open: bool,
-    pub highlighted_strain: Option<String>,
+    pub pinned_strain: Option<String>,
     pub rename_strain_target: Option<String>,
     pub rename_strain_buf: String,
     pub rename_strain_request: Option<(String, String)>,
@@ -2710,7 +2710,7 @@ fn evo_lab_window(ctx: &egui::Context, colony: &Colony, st: &mut HudState) {
                 );
                 // M19/M47 strain controls.
                 let favored = colony.favored_species.as_deref() == Some(name);
-                let pin = st.highlighted_strain.as_deref() == Some(name);
+                let pin = st.pinned_strain.as_deref() == Some(name);
                 let fb = ui.put(
                     egui::Rect::from_min_size(
                         egui::pos2(row.right() - 134.0, row.top() + 17.0),
@@ -2745,7 +2745,7 @@ fn evo_lab_window(ctx: &egui::Context, colony: &Colony, st: &mut HudState) {
                     ),
                 );
                 if pb.clicked() {
-                    st.highlighted_strain = if pin { None } else { Some(name.to_string()) };
+                    st.pinned_strain = if pin { None } else { Some(name.to_string()) };
                 }
                 let rb = ui.put(
                     egui::Rect::from_min_size(
@@ -5999,7 +5999,7 @@ impl Default for HudState {
             selected_tile: None,
             selected_bot: None,
             evo_graph_open: false,
-            highlighted_strain: None,
+            pinned_strain: None,
             rename_strain_target: None,
             rename_strain_buf: String::new(),
             rename_strain_request: None,
@@ -6736,5 +6736,39 @@ mod tests {
         let br = apply_edge_drag(base, ResizeEdge::BottomRight, egui::vec2(50.0, 35.0), min_sz, max_sz, bounds);
         assert_eq!(br.min, base.min);
         assert_eq!(br.max, base.max + egui::vec2(50.0, 35.0));
+    }
+
+    #[test]
+    fn hud_draws_with_hover_drones_and_pinned_strain() {
+        let ctx = egui::Context::default();
+        let mut colony = Colony::new(49);
+        colony.discovered.fill(255);
+        colony.hover_drones.push(crate::sim::HoverDrone {
+            id: 1,
+            tile: colony.core_tile,
+            target: Some(colony.bots[0].tile),
+        });
+        let mut st = HudState {
+            pinned_strain: Some(colony.bots[0].genome.species_name().to_string()),
+            ..Default::default()
+        };
+        ctx.begin_pass(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        });
+        draw(
+            &ctx,
+            &colony,
+            &mut st,
+            10.0,
+            glam::Vec3::Y,
+            &crate::render::camera::OrbitCamera::default(),
+            None,
+        );
+        let output = ctx.end_pass();
+        let _ = ctx.tessellate(output.shapes, 1.0);
     }
 }

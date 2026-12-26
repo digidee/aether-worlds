@@ -3875,6 +3875,80 @@ pub fn build_selection_ring(
     out
 }
 
+/// M49: floating magenta-cyan halos for bots matching the pinned strain.
+pub fn build_pinned_strain_halos(
+    colony: &Colony,
+    pinned_strain: &str,
+    offset: Vec3,
+    time: f32,
+) -> Vec<EInst> {
+    let mut out = Vec::new();
+    let roads: std::collections::HashSet<TileCoord> =
+        crate::sim::buildings::road_tiles(&colony.buildings)
+            .into_iter()
+            .filter(|tile| colony.is_tile_discovered(*tile))
+            .collect();
+    let pulse = 0.8 + 0.2 * (time * 4.0).sin();
+    let halo_y = 1.12 + 0.08 * (time * 4.0).sin();
+    let magenta = [1.0, 0.25, 0.92];
+    let cyan = [0.45, 0.95, 1.0];
+
+    for bot in &colony.bots {
+        if out.len() >= MAX_ENTITIES {
+            break;
+        }
+        if !colony.is_tile_discovered(bot.tile) {
+            continue;
+        }
+        let raw_name = bot.genome.species_name();
+        if pinned_strain != raw_name && colony.display_species_name(raw_name) != pinned_strain {
+            continue;
+        }
+        let frame = bot_visual_frame(colony, bot, offset, &roads);
+        let point = |segment: u32| {
+            let angle = segment as f32 * std::f32::consts::FRAC_PI_2;
+            frame.transform_point3(Vec3::new(
+                0.48 * angle.cos(),
+                halo_y,
+                0.48 * angle.sin(),
+            ))
+        };
+        for segment in 0..4u32 {
+            let a0 = point(segment);
+            let a1 = point(segment + 1);
+            let segment_frame = span_frame(
+                (a0 + a1) * 0.5,
+                a1 - a0,
+                tile_normal(bot.tile),
+                Vec3::ZERO,
+            );
+            push_box_local(
+                &mut out,
+                segment_frame,
+                [0.0; 3],
+                [0.055, 0.055, (a1 - a0).length()],
+                magenta,
+                magenta,
+                1.25 * pulse,
+            );
+        }
+        push_box_local(
+            &mut out,
+            frame
+                * Mat4::from_translation(Vec3::new(0.0, 1.48, 0.0))
+                * Mat4::from_rotation_y(std::f32::consts::FRAC_PI_4)
+                * Mat4::from_rotation_z(std::f32::consts::FRAC_PI_4),
+            [0.0; 3],
+            [0.14; 3],
+            cyan,
+            cyan,
+            1.3,
+        );
+    }
+    out.truncate(MAX_ENTITIES);
+    out
+}
+
 /// Pulsing 3D action beacon: glowing ground ring + vertical light pillar,
 /// color-coded by FeedKind, pulsing and fading with age.
 pub fn build_beacon_instances(
@@ -4888,6 +4962,35 @@ mod tests {
         );
         // The electric cyan spire glows.
         assert!(insts.iter().any(|i| i.emissive[2] > 0.9));
+    }
+
+    #[test]
+    fn pinned_strain_halos_match_raw_and_custom_names() {
+        let mut c = Colony::new(49);
+        c.discovered.fill(255);
+        let strain = c.bots[0].genome.species_name();
+        let matching = c
+            .bots
+            .iter()
+            .filter(|b| b.genome.species_name() == strain)
+            .count();
+        assert!(matching >= 1);
+        let halos = build_pinned_strain_halos(&c, strain, Vec3::ZERO, 0.5);
+        assert_eq!(halos.len(), matching * 5, "4 ring segments + 1 diamond per matching bot");
+        assert!(
+            halos
+                .iter()
+                .take(4)
+                .all(|instance| instance.color[..3] == [1.0, 0.25, 0.92])
+        );
+        assert!(build_pinned_strain_halos(&c, "Unmatched Strain", Vec3::ZERO, 0.5).is_empty());
+
+        c.custom_strain_names
+            .insert(strain.to_string(), "Custom Lineage".to_string());
+        assert_eq!(
+            build_pinned_strain_halos(&c, "Custom Lineage", Vec3::ZERO, 0.5).len(),
+            matching * 5
+        );
     }
 
     /// M13: the golden selection ring renders around the selected tile.
