@@ -111,6 +111,17 @@ impl PlayMode {
     }
 }
 
+const RATE_RESOURCES: [Resource; 8] = [
+    Resource::Wood,
+    Resource::Stone,
+    Resource::IronOre,
+    Resource::AetherCrystal,
+    Resource::Planks,
+    Resource::StoneBrick,
+    Resource::IronIngot,
+    Resource::AetherCell,
+];
+
 /// Buildable structures shown in the dock (M16 P2 progression order +
 /// M15 CityHub + M15 P3 Charger + M21 Age V Launchpad; surface-only, no
 /// MineLift).
@@ -376,6 +387,10 @@ pub struct HudState {
     pub next_planet_theme: Option<PlanetTheme>,
     pub prev_stock: Vec<(Resource, u32)>,
     pub prev_tick: u64,
+    pub rate_last_tick: u64,
+    pub rate_prev_stock: [u32; 8],
+    pub rate_per_min: [f32; 8],
+    pub show_locked_dock: bool,
     /// Sim ticks per second at 1x speed (for +/s rates).
     pub tick_rate: f32,
     /// App consumes + clears (Home button -> glide back to the colony).
@@ -882,6 +897,7 @@ pub fn draw(
         &crate::render::galaxy::GalaxyCamera,
     )>,
 ) {
+    st.update_resource_rates(colony);
     let viewport_size = ctx.content_rect().size();
     st.hud_reflow_frame = st.last_hud_size != egui::Vec2::ZERO
         && (viewport_size - st.last_hud_size).length_sq() > 1.0;
@@ -1048,17 +1064,32 @@ pub fn draw(
                 sep(ui);
             }
             let have = colony.stockpile.get(r);
-            let rate = st
+            let delta = st
                 .prev_stock
                 .iter()
                 .find(|(pr, _)| *pr == r)
                 .map(|(_, v)| have as i64 - *v as i64)
                 .unwrap_or(0);
             let mut txt = format!("{} {}", r.name(), have);
-            if rate > 0 {
-                txt.push_str(&format!(" (+{})", rate));
+            if delta > 0 {
+                txt.push_str(&format!(" (+{})", delta));
             }
             ui.label(RichText::new(txt).color(Color32::from_rgb(225, 232, 240)));
+            if let Some(i) = RATE_RESOURCES.iter().position(|tracked| *tracked == r) {
+                let rate = st.rate_per_min[i];
+                if rate.abs() >= 1.0 {
+                    let color = if rate > 0.0 {
+                        Color32::from_rgb(120, 220, 140)
+                    } else {
+                        Color32::from_rgb(255, 120, 100)
+                    };
+                    ui.label(
+                        RichText::new(format!("({rate:+.0}/m)"))
+                            .color(color)
+                            .size(9.5),
+                    );
+                }
+            }
         }
         sep(ui);
         let eff_tier = colony.tools.effective();
@@ -1422,6 +1453,13 @@ pub fn draw(
             sep(ui);
             ui.label("Build:");
             for kind in BUILD_ROW {
+                let locked = kind
+                    .tech_gate()
+                    .is_some_and(|gate| !colony.tech.researched.contains(&gate))
+                    || (kind == Building::Launchpad && !colony.has_orbital_rocketry());
+                if !st.show_locked_dock && locked {
+                    continue;
+                }
                 let active = st.tool == Tool::Build(kind);
                 let block_reason = crate::sim::actions::building_block_reason(colony, kind);
                 let blocked = block_reason.is_some();
@@ -1472,6 +1510,13 @@ pub fn draw(
                     resp.on_hover_text(tip);
                 }
             }
+            if ui.button(if st.show_locked_dock {
+                "[Hide Locked]"
+            } else {
+                "[+Locked]"
+            }).clicked() {
+                st.show_locked_dock = !st.show_locked_dock;
+            }
             sep(ui);
             ui.label("Recruit:");
             for kind in [BotKind::Miner, BotKind::Hauler, BotKind::Researcher] {
@@ -1511,30 +1556,35 @@ pub fn draw(
                     resp.on_hover_text(tip);
                 }
             }
-            sep(ui);
-            ui.label("God Powers:");
-            for power in crate::sim::GodPower::ALL {
-                let cooldown = colony.god_power_cooldown_left(power);
-                let text = format!(
-                    "{} | {} AetherCell{}",
-                    power.name(),
-                    power.cost(),
-                    if cooldown > 0 {
-                        format!(" | CD {cooldown}")
-                    } else {
-                        String::new()
+            if st.show_locked_dock
+                || colony.count_or_planned(Building::AetherRefinery) > 0
+                || colony.stockpile.get(Resource::AetherCell) > 0
+            {
+                sep(ui);
+                ui.label("God Powers:");
+                for power in crate::sim::GodPower::ALL {
+                    let cooldown = colony.god_power_cooldown_left(power);
+                    let text = format!(
+                        "{} | {} AetherCell{}",
+                        power.name(),
+                        power.cost(),
+                        if cooldown > 0 {
+                            format!(" | CD {cooldown}")
+                        } else {
+                            String::new()
+                        }
+                    );
+                    let resp = toggle_btn(ui, st.active_god_power == Some(power), &text);
+                    if resp.clicked() {
+                        st.active_god_power = if st.active_god_power == Some(power) {
+                            None
+                        } else {
+                            Some(power)
+                        };
+                        st.active_stamp = None;
                     }
-                );
-                let resp = toggle_btn(ui, st.active_god_power == Some(power), &text);
-                if resp.clicked() {
-                    st.active_god_power = if st.active_god_power == Some(power) {
-                        None
-                    } else {
-                        Some(power)
-                    };
-                    st.active_stamp = None;
+                    resp.on_hover_text(power.description());
                 }
-                resp.on_hover_text(power.description());
             }
             sep(ui);
             ui.label("Stamps:");
@@ -5473,6 +5523,29 @@ fn overview_insights_tab(ui: &mut egui::Ui, colony: &Colony, st: &mut HudState) 
 }
 
 impl HudState {
+    pub fn update_resource_rates(&mut self, colony: &Colony) {
+        let tick_reset = colony.tick_count < self.rate_last_tick;
+        let first_sample = self.rate_last_tick == 0 && colony.tick_count > 0;
+        if tick_reset || first_sample {
+            self.rate_last_tick = colony.tick_count;
+            self.rate_per_min = [0.0; 8];
+            for (i, resource) in RATE_RESOURCES.into_iter().enumerate() {
+                self.rate_prev_stock[i] = colony.stockpile.get(resource);
+            }
+            return;
+        }
+        if colony.tick_count >= self.rate_last_tick + 60 {
+            let elapsed_min = (colony.tick_count - self.rate_last_tick) as f32 / (20.0 * 60.0);
+            for (i, resource) in RATE_RESOURCES.into_iter().enumerate() {
+                let current = colony.stockpile.get(resource);
+                let raw = (current as f32 - self.rate_prev_stock[i] as f32) / elapsed_min;
+                self.rate_per_min[i] = self.rate_per_min[i] * 0.65 + raw * 0.35;
+                self.rate_prev_stock[i] = current;
+            }
+            self.rate_last_tick = colony.tick_count;
+        }
+    }
+
     pub fn set_sun_mode(&mut self, mode: SunMode) {
         self.sun_mode = mode;
         self.night = mode == SunMode::Night;
@@ -5512,6 +5585,10 @@ impl Default for HudState {
             next_planet_theme: None,
             prev_stock: Vec::new(),
             prev_tick: 0,
+            rate_last_tick: 0,
+            rate_prev_stock: [0; 8],
+            rate_per_min: [0.0; 8],
+            show_locked_dock: false,
             tick_rate: 4.0,
             home_request: false,
             play_mode: PlayMode::SimOptimal,
@@ -5594,6 +5671,20 @@ impl Default for HudState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resource_rate_tracker_and_progressive_dock_default() {
+        let mut st = HudState::default();
+        assert!(!st.show_locked_dock);
+
+        let mut colony = Colony::new(11);
+        colony.tick_count = 1;
+        st.update_resource_rates(&colony);
+        colony.stockpile.add(Resource::Wood, 60);
+        colony.tick_count = 61;
+        st.update_resource_rates(&colony);
+        assert!(st.rate_per_min[0] > 0.0);
+    }
 
     #[test]
     fn hud_state_defaults_to_optimal_mode() {
