@@ -1286,14 +1286,9 @@ pub fn blueprint_workable_with_knowledge(
     }
 }
 
-/// M17: apply a FINISHED blueprint — the real terrain edit + the real
-/// resource payment/refund — then reward the engineer bot (fitness, fuel,
-/// pass-on genes).
-fn complete_blueprint(
-    colony: &mut crate::sim::Colony,
-    bp_idx: usize,
-    bot: &mut Bot,
-) {
+/// M17: apply a FINISHED blueprint without an engineer reward so both ground
+/// crews and hover drones share the exact same world mutation path.
+pub(crate) fn apply_blueprint_completion(colony: &mut crate::sim::Colony, bp_idx: usize) {
     let bp = colony.blueprints.remove(bp_idx);
     match bp.kind {
         BlueprintKind::Cut { target_h } => {
@@ -1402,6 +1397,10 @@ fn complete_blueprint(
             colony.sculpt_epoch += 1;
         }
     }
+}
+
+fn complete_blueprint(colony: &mut crate::sim::Colony, bp_idx: usize, bot: &mut Bot) {
+    apply_blueprint_completion(colony, bp_idx);
     // Reward the civil engineer: fitness credit + refuel + gene pass-on.
     // Strong enough that active engineers can cross REPRO_ENERGY and breed.
     bot.gathered_count += 1;

@@ -21,7 +21,7 @@ use crate::sim::bot::Bot;
 use crate::sim::buildings::{Blueprint, Placed};
 use crate::sim::economy::Stockpile;
 use crate::sim::tools::ToolInventory;
-use crate::sim::{Colony, EvoSample, PlanetRecord, SelectionPressure, WorldEra};
+use crate::sim::{Colony, HoverDrone, EvoSample, PlanetRecord, SelectionPressure, WorldEra};
 use crate::sim::tech::TechTree;
 use crate::voxel::{BiomeLandmark, FACE_TILES, PlanetTheme, TileCoord, World, block::Block};
 
@@ -115,6 +115,8 @@ pub struct ColonySnapshot {
     pub tech: TechTree,
     pub buildings: Vec<Placed>,
     pub bots: Vec<Bot>,
+    #[serde(default)]
+    pub hover_drones: Vec<HoverDrone>,
     pub sculpt_epoch: u64,
     pub mined_total: u32,
     #[serde(default)]
@@ -208,6 +210,7 @@ impl ColonySnapshot {
             tech: colony.tech.clone(),
             buildings: colony.buildings.clone(),
             bots: colony.bots.clone(),
+            hover_drones: colony.hover_drones.clone(),
             sculpt_epoch: colony.sculpt_epoch,
             mined_total: colony.mined_total,
             last_stone_mine_tick: colony.last_stone_mine_tick,
@@ -363,6 +366,7 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         tech: snap.tech,
         buildings: snap.buildings,
         bots: snap.bots,
+        hover_drones: snap.hover_drones,
         sculpt_epoch: snap.sculpt_epoch,
         mined_total: snap.mined_total,
         last_mine_tick: snap.tick_count,

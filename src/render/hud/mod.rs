@@ -410,6 +410,8 @@ pub struct HudState {
     pub jump_request: Option<TileCoord>,
     /// App consumes + clears (Recruit Bot dock button).
     pub recruit_request: Option<BotKind>,
+    /// App consumes + clears (Deploy Aether Hover Drone dock button).
+    pub build_hover_drone_request: bool,
     // ---- M13 selection / inspection ----
     /// Building selected with the Inspect tool (golden ring + inspector).
     pub selected_building: Option<TileCoord>,
@@ -1767,6 +1769,19 @@ pub fn draw(
                 } else {
                     resp.on_hover_text(tip);
                 }
+            }
+            if st.show_locked_dock
+                || colony.buildings.iter().any(|b| b.kind == Building::AetherRefinery)
+                || !colony.hover_drones.is_empty()
+            {
+                let resp = ui.add_enabled(
+                    colony.can_build_hover_drone().is_ok(),
+                    egui::Button::new(format!("[Drone {}/4]", colony.hover_drones.len())),
+                );
+                if resp.clicked() {
+                    st.build_hover_drone_request = true;
+                }
+                resp.on_hover_text("Cost: 4 Ingot + 2 Aether");
             }
             if st.show_locked_dock
                 || colony.count_or_planned(Building::AetherRefinery) > 0
@@ -5860,6 +5875,7 @@ impl Default for HudState {
             feed: Vec::new(),
             jump_request: None,
             recruit_request: None,
+            build_hover_drone_request: false,
             selected_building: None,
             selected_tile: None,
             selected_bot: None,

@@ -1162,6 +1162,7 @@ impl App {
             self.hud.annex_planet_request = None;
             self.hud.build_dyson_node_request = false;
             self.hud.recruit_request = None;
+            self.hud.build_hover_drone_request = false;
             self.hud.rally_request = None;
             self.hud.clone_bot_request = None;
             self.hud.build_rocket_stage_request = false;
@@ -1370,6 +1371,18 @@ impl App {
             let res = actions::apply_action(&mut self.colony, &GameAction::RecruitBot(kind));
             if res.executed {
                 self.note_action(&res, "[Manual]");
+            }
+        }
+        if std::mem::take(&mut self.hud.build_hover_drone_request) {
+            match self.colony.build_hover_drone() {
+                Ok(id) => {
+                    self.audio.trigger(audio::Sfx::DropPodLand);
+                    self.hud.active_toast = Some((
+                        format!("Aether Hover Drone #{id} deployed!"),
+                        4.5,
+                    ));
+                }
+                Err(reason) => self.hud.build_reason = Some(reason),
             }
         }
         // M11 feed click: smoothly jump the camera to that action's tile.

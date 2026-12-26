@@ -30,7 +30,9 @@ use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 use crate::voxel::r#gen::{LANDING, LANDING_H, generate};
-use crate::voxel::{FACE_TILES, PlanetTheme, SEA_LEVEL, TileCoord, World, block::Block, step_tile};
+use crate::voxel::{
+    FACE_TILES, PlanetTheme, SEA_LEVEL, TileCoord, World, block::Block, step_tile, tile_normal,
+};
 
 /// Discovery values below this threshold are visual mist only; the tile is
 /// not known to the player or to colony AI until it reaches half explored.
@@ -601,6 +603,16 @@ impl DynastyRecord {
     }
 }
 
+/// A tetherless civil engineer that crosses any terrain under its own power.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HoverDrone {
+    pub id: u32,
+    pub tile: TileCoord,
+    pub target: Option<TileCoord>,
+}
+
+pub const MAX_HOVER_DRONES: usize = 4;
+
 /// The living colony: world + bots + economy + tech + buildings.
 #[derive(Clone, Debug)]
 pub struct Colony {
@@ -627,6 +639,7 @@ pub struct Colony {
     pub tech: TechTree,
     pub buildings: Vec<Placed>,
     pub bots: Vec<Bot>,
+    pub hover_drones: Vec<HoverDrone>,
     /// Bumps on every sculpt/build op; bots invalidate stale paths.
     pub sculpt_epoch: u64,
     /// Total surface nodes harvested by bots (score + soak-test assertion).
@@ -777,6 +790,42 @@ impl Colony {
     pub const OBSERVER_COST: [(Resource, u32); 2] =
         [(Resource::IronIngot, 4), (Resource::StoneBrick, 4)];
     pub const FREIGHTER_DELIVERY_TICKS: u64 = 180;
+
+    pub fn can_build_hover_drone(&self) -> Result<(), String> {
+        if self.hover_drones.len() >= MAX_HOVER_DRONES {
+            return Err(format!("Hover drone limit is {MAX_HOVER_DRONES}"));
+        }
+        if !self.buildings.iter().any(|b| b.kind == Building::AetherRefinery)
+            && self.stockpile.get(Resource::AetherCell) < 2
+        {
+            return Err("Build an Aether Refinery or hold 2 AetherCell".to_string());
+        }
+        if !self.stockpile.has(Resource::IronIngot, 4)
+            || !self.stockpile.has(Resource::AetherCell, 2)
+        {
+            return Err("Need 4 IronIngot + 2 AetherCell".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn build_hover_drone(&mut self) -> Result<u32, String> {
+        self.can_build_hover_drone()?;
+        self.stockpile.remove(Resource::IronIngot, 4);
+        self.stockpile.remove(Resource::AetherCell, 2);
+        let id = self
+            .hover_drones
+            .iter()
+            .map(|drone| drone.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.hover_drones.push(HoverDrone {
+            id,
+            tile: self.core_tile,
+            target: None,
+        });
+        Ok(id)
+    }
 
     /// Whether a departed biome has unlocked this dynasty relic.
     pub fn has_relic(&self, theme: PlanetTheme) -> bool {
@@ -990,6 +1039,7 @@ impl Colony {
                 },
             ],
             bots: Vec::new(),
+            hover_drones: Vec::new(),
             sculpt_epoch: 0,
             mined_total: 0,
             last_mine_tick: 0,
@@ -2619,6 +2669,57 @@ impl Colony {
         }
     }
 
+    fn hover_drone_tick(&mut self) {
+        for drone_idx in 0..self.hover_drones.len() {
+            let drone_tile = self.hover_drones[drone_idx].tile;
+            let target = self
+                .blueprints
+                .iter()
+                .enumerate()
+                .filter(|(_, bp)| self.is_tile_discovered(bp.tile))
+                .map(|(idx, bp)| {
+                    let preferred = matches!(
+                        bp.kind,
+                        BlueprintKind::Build { .. }
+                            | BlueprintKind::RocketStage { .. }
+                            | BlueprintKind::Road { .. }
+                            | BlueprintKind::Ramp
+                    );
+                    (
+                        pathfinding::heuristic(drone_tile, bp.tile),
+                        !preferred,
+                        idx,
+                    )
+                })
+                .min_by_key(|&(distance, other, _)| (distance, other))
+                .map(|(_, _, idx)| idx);
+            let Some(bp_idx) = target else {
+                self.hover_drones[drone_idx].target = None;
+                continue;
+            };
+            let bp_tile = self.blueprints[bp_idx].tile;
+            self.hover_drones[drone_idx].target = Some(bp_tile);
+            if pathfinding::heuristic(drone_tile, bp_tile) <= 1 {
+                self.blueprints[bp_idx].progress += 0.22;
+                if self.blueprints[bp_idx].progress >= 1.0 {
+                    bot::apply_blueprint_completion(self, bp_idx);
+                }
+                continue;
+            }
+            let next = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                .into_iter()
+                .map(|(du, dv)| {
+                    let tile = step_tile(drone_tile, du, dv);
+                    (tile, tile_normal(tile).dot(tile_normal(bp_tile)))
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(tile, _)| tile);
+            if let Some(next) = next {
+                self.hover_drones[drone_idx].tile = next;
+            }
+        }
+    }
+
     pub fn tick(&mut self) {
         self.god_vfx.retain(|(_, _, cast_tick)| {
             self.tick_count.saturating_sub(*cast_tick) <= 36
@@ -2656,6 +2757,7 @@ impl Colony {
             }
         }
         self.bots = bots;
+        self.hover_drone_tick();
         // M15 P3: energy support (Charger recharge + hub trickle +
         // cooperative sharing) right after movement, before evolution.
         bot::energy_support_tick(self);
@@ -3644,6 +3746,41 @@ mod tests {
         colony.discovered.fill(255);
         colony.stockpile.add(Resource::AetherCell, 12);
         colony
+    }
+
+    #[test]
+    fn hover_drone_glides_across_water_to_build_blueprint() {
+        let mut c = Colony::new(46);
+        c.discovered.fill(255);
+        c.bots.clear();
+        let water = step_tile(c.core_tile, 1, 0);
+        let target = step_tile(c.core_tile, 2, 0);
+        c.world.set_height(water, crate::voxel::SEA_LEVEL - 1);
+        c.hover_drones.push(HoverDrone {
+            id: 1,
+            tile: c.core_tile,
+            target: None,
+        });
+        c.blueprints.push(Blueprint {
+            tile: target,
+            kind: BlueprintKind::Build {
+                kind: Building::Sawmill,
+            },
+            progress: 0.0,
+        });
+
+        c.hover_drone_tick();
+        assert_eq!(c.hover_drones[0].tile, water);
+        assert!(c.world.is_water(water));
+        for _ in 0..6 {
+            c.hover_drone_tick();
+        }
+        assert!(c.blueprints.is_empty());
+        assert!(
+            c.buildings
+                .iter()
+                .any(|b| b.kind == Building::Sawmill && b.tile == target)
+        );
     }
 
     #[test]

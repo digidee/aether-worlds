@@ -23,7 +23,7 @@ use glam::{Mat3, Mat4, Quat, Vec3};
 use crate::sim::actions::{ActionBeacon, FeedKind};
 use crate::sim::bot::Bot;
 use crate::sim::buildings::{BlueprintKind, Building};
-use crate::sim::{Colony, GodPower, bot::BotKind};
+use crate::sim::{Colony, GodPower, WorldEra, bot::BotKind};
 use crate::voxel::block::Block;
 use crate::voxel::mesher::MeshVertex;
 use crate::voxel::{TileCoord, tile_normal};
@@ -2394,6 +2394,186 @@ fn push_meteor_instances(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3) {
     }
 }
 
+fn push_energy_arch(
+    out: &mut Vec<EInst>,
+    frame: Mat4,
+    radius: f32,
+    color: [f32; 3],
+    pulse: f32,
+    plane: u8,
+) {
+    let up = frame.transform_vector3(Vec3::Y).normalize_or(Vec3::Y);
+    for segment in 0..10u32 {
+        let point = |step: u32| {
+            let angle = step as f32 * std::f32::consts::PI / 10.0;
+            let (x, z) = if plane == 0 {
+                (angle.cos() * radius, 0.0)
+            } else {
+                (0.0, angle.cos() * radius)
+            };
+            frame.transform_point3(Vec3::new(x, angle.sin() * radius, z))
+        };
+        let p0 = point(segment);
+        let p1 = point(segment + 1);
+        let segment_frame = span_frame((p0 + p1) * 0.5, p1 - p0, up, Vec3::ZERO);
+        push_box_local(
+            out,
+            segment_frame,
+            [0.0; 3],
+            [0.13, 0.13, (p1 - p0).length() + 0.05],
+            color,
+            color,
+            pulse,
+        );
+    }
+}
+
+fn push_hover_drone_instances(
+    out: &mut Vec<EInst>,
+    colony: &Colony,
+    offset: Vec3,
+    time: f32,
+) {
+    for drone in &colony.hover_drones {
+        if !colony.is_tile_discovered(drone.tile) {
+            continue;
+        }
+        let altitude = 2.4 + 0.18 * (time * 3.0 + drone.id as f32).sin();
+        let position = crate::voxel::surface_pos_for(drone.tile, colony.world.height(drone.tile))
+            + tile_normal(drone.tile) * altitude
+            + offset;
+        let frame = Mat4::from_translation(position)
+            * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(
+                Vec3::Y,
+                tile_normal(drone.tile),
+            )));
+        push_box_local(
+            out,
+            frame,
+            [0.0; 3],
+            [0.65, 0.22, 0.65],
+            [0.65, 0.78, 0.82],
+            [0.10, 0.32, 0.38],
+            0.35,
+        );
+        for x in [-0.28, 0.28] {
+            for z in [-0.28, 0.28] {
+                push_box_local(
+                    out,
+                    frame * Mat4::from_rotation_y(std::f32::consts::FRAC_PI_4),
+                    [x, 0.0, z],
+                    [0.30, 0.18, 0.30],
+                    [0.65, 0.78, 0.82],
+                    [0.10, 0.32, 0.38],
+                    0.35,
+                );
+            }
+        }
+        for x in [-0.38, 0.38] {
+            for z in [-0.38, 0.38] {
+                push_box_local(
+                    out,
+                    frame,
+                    [x, -0.06, z],
+                    [0.15, 0.13, 0.15],
+                    [0.20, 0.95, 1.0],
+                    [0.20, 0.95, 1.0],
+                    1.8,
+                );
+            }
+        }
+        if let Some(target) = drone.target
+            && crate::sim::pathfinding::heuristic(drone.tile, target) <= 2
+            && colony
+                .blueprints
+                .iter()
+                .any(|bp| bp.tile == target && colony.is_tile_discovered(bp.tile))
+        {
+            let end = crate::voxel::surface_pos_for(target, colony.world.height(target))
+                + tile_normal(target) * 0.10
+                + offset;
+            let delta = end - position;
+            let length = delta.length();
+            if length > 0.05 {
+                let pulse = 1.0 + 0.35 * (time * 9.0 + drone.id as f32).sin();
+                let beam = Mat4::from_translation((position + end) * 0.5)
+                    * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(
+                        Vec3::Y,
+                        delta / length,
+                    )));
+                push_box_local(
+                    out,
+                    beam,
+                    [0.0; 3],
+                    [0.07, length, 0.07],
+                    [1.0, 0.72, 0.20],
+                    [1.0, 0.62, 0.12],
+                    pulse,
+                );
+            }
+        }
+    }
+}
+
+fn push_hazard_shield_domes(
+    out: &mut Vec<EInst>,
+    colony: &Colony,
+    offset: Vec3,
+    time: f32,
+) {
+    if !matches!(colony.era, WorldEra::SolarFlare | WorldEra::DeepFrost) {
+        return;
+    }
+    let color = if colony.era == WorldEra::SolarFlare {
+        [0.85, 0.95, 0.35]
+    } else {
+        [0.25, 0.65, 1.0]
+    };
+    let pulse = 1.0 + 0.25 * (time * 4.0).sin();
+    for building in &colony.buildings {
+        if !colony.is_tile_discovered(building.tile)
+            || !matches!(
+                building.kind,
+                Building::ColonyCore | Building::CityHub | Building::ChargingStation
+            )
+        {
+            continue;
+        }
+        let frame = tile_frame(colony, building.tile, 0.0, offset);
+        push_energy_arch(out, frame, 4.2, color, pulse, 0);
+        push_energy_arch(out, frame, 4.2, color, pulse, 1);
+    }
+    if colony.era != WorldEra::SolarFlare {
+        return;
+    }
+    let perimeter = (0..colony.discovered.len())
+        .filter(|&idx| colony.discovered[idx] >= crate::sim::DISCOVERED_KNOWN_THRESHOLD)
+        .map(|idx| TileCoord {
+            face: crate::voxel::Face::ALL[idx / crate::voxel::FACE_TILES],
+            u: ((idx % crate::voxel::FACE_TILES) / crate::voxel::FACE_N as usize) as u32,
+            v: (idx % crate::voxel::FACE_N as usize) as u32,
+        })
+        .filter(|tile| {
+            [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                .into_iter()
+                .any(|(du, dv)| !colony.is_tile_discovered(crate::voxel::step_tile(*tile, du, dv)))
+        })
+        .take(3);
+    for (arc, tile) in perimeter.enumerate() {
+        let frame = tile_frame(colony, tile, 0.0, offset)
+            * Mat4::from_rotation_y(arc as f32 * std::f32::consts::FRAC_PI_3);
+        let flicker = 0.65 + 0.45 * (time * 11.0 + arc as f32 * 2.3).sin();
+        push_energy_arch(
+            out,
+            frame,
+            4.8,
+            [1.0, 0.58, 0.12],
+            flicker,
+            0,
+        );
+    }
+}
+
 /// Build the instance list for buildings + bots (multi-part silhouettes,
 /// sphere-oriented). `offset` places the voxel world at its planet position.
 pub fn build_entity_instances(colony: &Colony, offset: Vec3) -> Vec<EInst> {
@@ -2695,6 +2875,7 @@ pub fn build_entity_instances(colony: &Colony, offset: Vec3) -> Vec<EInst> {
     // emitted AFTER the bots so the first bot instance stays index 0.
     push_energy_arcs(&mut insts, colony, offset);
     push_rally_beacon(&mut insts, colony, offset);
+    push_hover_drone_instances(&mut insts, colony, offset, time);
     insts.truncate(MAX_ENTITIES);
     insts
 }
@@ -2740,6 +2921,7 @@ pub fn build_scene_instances(
     if !use_models {
         let mut insts = build_entity_instances(colony, offset);
         push_night_accents(&mut insts, colony, offset);
+        push_hazard_shield_domes(&mut insts, colony, offset, super::scene_time(colony));
         return (insts, Vec::new());
     }
     let mut insts: Vec<EInst> = Vec::new();
@@ -3206,6 +3388,8 @@ pub fn build_scene_instances(
     push_blueprints(&mut insts, colony, offset, colony.tick_count);
     push_energy_arcs(&mut insts, colony, offset);
     push_rally_beacon(&mut insts, colony, offset);
+    push_hover_drone_instances(&mut insts, colony, offset, time);
+    push_hazard_shield_domes(&mut insts, colony, offset, time);
     insts.truncate(MAX_ENTITIES);
     (insts, models)
 }
@@ -5230,6 +5414,40 @@ mod tests {
         }));
         c.discovered.fill(0);
         assert!(build_logistics_overlay(&c, Vec3::ZERO).is_empty());
+    }
+
+    #[test]
+    fn hover_drone_and_hazard_shield_domes_emit_finite_instances() {
+        let mut c = Colony::new(46);
+        c.bots.clear();
+        c.buildings.clear();
+        c.hover_drones.push(crate::sim::HoverDrone {
+            id: 1,
+            tile: c.core_tile,
+            target: None,
+        });
+
+        let (drone_insts, _) = build_scene_instances(&c, Vec3::ZERO, true);
+        assert!(!drone_insts.is_empty());
+
+        c.buildings.push(Placed {
+            kind: Building::ColonyCore,
+            tile: c.core_tile,
+        });
+        c.era = WorldEra::SolarFlare;
+        let (insts, _) = build_scene_instances(&c, Vec3::ZERO, true);
+        assert!(insts.len() > drone_insts.len());
+        assert!(insts.iter().all(|instance| {
+            (0..4).all(|column| {
+                instance
+                    .model
+                    .col(column)
+                    .as_ref()
+                    .iter()
+                    .all(|v| v.is_finite())
+            }) && instance.color.iter().all(|v| v.is_finite())
+                && instance.emissive.iter().all(|v| v.is_finite())
+        }));
     }
 
     #[test]
