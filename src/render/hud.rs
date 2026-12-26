@@ -691,8 +691,7 @@ impl RightHudLayout {
         let col1_x = (hud_rect.right() - col1_outer - gap).max(hud_rect.left() + gap);
 
         let col2_w = 196.0;
-        let col2_outer = 224.0;
-        let col2_x = (col1_x - col2_outer - gap).max(hud_rect.left() + gap);
+        let col2_x = hud_rect.left() + gap;
 
         let globe_h = 156.0_f32.min((avail_h * 0.28).max(140.0));
         let globe_y = bottom_y - globe_h;
@@ -5957,10 +5956,17 @@ mod tests {
                     .collect()
             });
             for &(name, rect) in &rects {
-                assert!(
-                    rect.left() > w * 0.5,
-                    "[{w}x{h}] HUD window {name} should open on the right half: {rect:?}"
-                );
+                if name == "cities_card_float" {
+                    assert!(
+                        rect.right() < w * 0.5,
+                        "[{w}x{h}] HUD window {name} should open on the left half: {rect:?}"
+                    );
+                } else {
+                    assert!(
+                        rect.left() > w * 0.5,
+                        "[{w}x{h}] HUD window {name} should open on the right half: {rect:?}"
+                    );
+                }
             }
             for i in 0..rects.len() {
                 for j in (i + 1)..rects.len() {
