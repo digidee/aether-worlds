@@ -901,6 +901,12 @@ impl App {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
+        if let Some((_, rem)) = self.hud.active_toast.as_mut() {
+            *rem -= dt;
+            if *rem <= 0.0 {
+                self.hud.active_toast = None;
+            }
+        }
 
         for (idx, name) in self.galaxy.tick_probes(dt) {
             if let Some((_, home)) = self.stashed_home_colony.as_mut() {
@@ -1682,9 +1688,8 @@ impl App {
         self.prev_mineral_mined = self.colony.mineral_mined_total;
         self.prev_hammer_taps = self.colony.hammer_taps_total;
         self.prev_energy_shares = self.colony.energy_shares_total;
-        if self.colony.explored_faces_rewarded > self.prev_explored_faces
-            || self.colony.discovered_landmarks_mask > self.prev_landmarks_mask
-        {
+        for msg in std::mem::take(&mut self.colony.discovery_toasts) {
+            self.hud.active_toast = Some((msg, 4.5));
             self.audio.play_discovery_chime();
         }
         self.prev_explored_faces = self.colony.explored_faces_rewarded;

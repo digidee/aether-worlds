@@ -367,6 +367,8 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         god_vfx: Vec::new(),
         // M30 orbital deliveries are transient and never serialized.
         drop_pods: Vec::new(),
+        // M37 discovery banners are transient and never serialized.
+        discovery_toasts: Vec::new(),
     };
     // Version 1 stores heights and tunnel floors, not occupancy bits. Rebuild
     // the same deterministic 3D cavities without changing the save schema.

@@ -736,6 +736,8 @@ pub struct Colony {
     pub god_vfx: Vec<(TileCoord, GodPower, u64)>,
     /// M30 runtime-only orbital freighter deliveries (not saved).
     pub drop_pods: Vec<DropPod>,
+    /// M37 transient planetary discovery messages consumed by the HUD.
+    pub discovery_toasts: Vec<String>,
 }
 
 #[allow(dead_code)]
@@ -934,6 +936,7 @@ impl Colony {
             god_power_ready_tick: [0; 4],
             god_vfx: Vec::new(),
             drop_pods: Vec::new(),
+            discovery_toasts: Vec::new(),
         };
         // Starter crew: 3 harvesters (2 Miner + 1 Hauler) + 1 Researcher,
         // each with slightly DIFFERENT starter genes so natural selection has
@@ -1170,6 +1173,9 @@ impl Colony {
             if face_discovered {
                 self.explored_faces_rewarded |= bit;
                 self.tech.add_science(35);
+                self.discovery_toasts.push(format!(
+                    "NEW HEMISPHERE CHARTED ({face:?})! +35 Science"
+                ));
             }
         }
 
@@ -1189,7 +1195,13 @@ impl Colony {
             .collect();
         for idx in newly_discovered {
             self.discovered_landmarks_mask |= 1u32 << idx;
-            self.tech.add_science(40);
+            let reward = 40;
+            self.tech.add_science(reward);
+            let lm = self.world.landmarks[idx];
+            self.discovery_toasts.push(format!(
+                "LANDMARK DISCOVERED: {:?} (+{} Science)",
+                lm.kind, reward
+            ));
         }
 
         // Global discovery pays 25 science at each 10% milestone from 20%
@@ -3562,6 +3574,20 @@ mod tests {
         assert!(legacy_loaded.discovered.iter().all(|&v| v == 255));
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&legacy_path);
+    }
+
+    #[test]
+    fn recon_satellite_orbits_are_unit_and_launch_cap_is_enforced() {
+        for sat in 0..MAX_RECON_SATELLITES {
+            let dir = Colony::recon_satellite_dir(sat, 12.5);
+            assert!(dir.is_finite());
+            assert!((dir.length() - 1.0).abs() < 1.0e-5);
+        }
+
+        let mut c = Colony::new(11);
+        c.recon_satellites = MAX_RECON_SATELLITES;
+        assert!(c.launch_recon_satellite().is_err());
+        assert_eq!(c.recon_satellites, MAX_RECON_SATELLITES);
     }
 
     #[test]

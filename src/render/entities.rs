@@ -3155,6 +3155,16 @@ pub fn build_scene_instances(
             [0.25, 0.85, 1.0],
             0.35,
         );
+        // Bright cyan sensor dish on top of the hull.
+        push_box_local(
+            &mut insts,
+            frame,
+            [0.0, 0.42, 0.0],
+            [0.24, 0.24, 0.24],
+            [0.45, 0.95, 1.0],
+            [0.18, 0.92, 1.0],
+            2.2,
+        );
         // Twin golden solar panels
         push_box_local(
             &mut insts,
@@ -3185,6 +3195,31 @@ pub fn build_scene_instances(
             [0.25, 0.95, 1.0],
             1.4 * pulse,
         );
+
+        // Rotating eight-segment scan footprint tangent to the planet surface.
+        let ground_radius = crate::voxel::PLANET_R
+            + (crate::voxel::SEA_LEVEL as f32 + 1.4) * crate::voxel::LAYER_H;
+        let ground_frame = Mat4::from_translation(dir * ground_radius + offset)
+            * Mat4::from_mat3(basis);
+        let scan_pulse = 0.85 + 0.15 * (sat_t * 3.0 + sat as f32).sin();
+        for segment in 0..8u32 {
+            let angle = sat_t * 0.7
+                + sat as f32 * 0.4
+                + segment as f32 * std::f32::consts::FRAC_PI_4;
+            let center = [angle.cos() * 3.2, 0.03, angle.sin() * 3.2];
+            let segment_frame = ground_frame
+                * Mat4::from_translation(Vec3::from(center))
+                * Mat4::from_rotation_y(-angle - std::f32::consts::FRAC_PI_2);
+            push_box_local(
+                &mut insts,
+                segment_frame,
+                [0.0; 3],
+                [0.9, 0.06, 0.20],
+                [0.18, 0.92, 1.0],
+                [0.18, 0.92, 1.0],
+                scan_pulse,
+            );
+        }
     }
 
     // 4. Roads, Bridges (sculpted Blender deck pads + connected procedural

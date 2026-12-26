@@ -661,6 +661,8 @@ pub struct HudState {
     /// Phase 4: active voyage caption. When set, normal HUD panels are
     /// replaced by a single opaque cinema caption bar.
     pub voyage_caption: Option<String>,
+    /// M37 transient discovery banner: text and remaining seconds.
+    pub active_toast: Option<(String, f32)>,
     // ---- M20 manual highway planner + modular autonomy ----
     /// Pinned highway start tile (Tool::Highway; None = awaiting first click).
     pub highway_start: Option<TileCoord>,
@@ -1611,6 +1613,36 @@ pub fn draw(
     {
         galaxy_hud(ctx, colony, st, system, cam, orbit_cam);
         return;
+    }
+    if !st.galaxy_mode && let Some((ref text, rem)) = st.active_toast {
+        let alpha = (rem / 0.8).clamp(0.0, 1.0);
+        egui::Area::new(egui::Id::unique("discovery_toast"))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 62.0))
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                egui::Frame::default()
+                    .fill(Color32::from_rgba_unmultiplied(8, 18, 28, (225.0 * alpha) as u8))
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(70, 225, 255, (190.0 * alpha) as u8),
+                    ))
+                    .corner_radius(14.0)
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(text.clone())
+                                .color(Color32::from_rgba_unmultiplied(
+                                    170,
+                                    245,
+                                    255,
+                                    (255.0 * alpha) as u8,
+                                ))
+                                .size(12.0)
+                                .strong(),
+                        );
+                    });
+            });
     }
     if let Some((name, theme, owner, surveyed)) = st.inspecting_planet.clone() {
         inspection_hud(ctx, st, &name, theme, owner, surveyed);
@@ -6491,8 +6523,30 @@ fn globe_minimap_card(
                     Stroke::new(1.0, ret_col),
                 );
 
-                // Local Orbital Recon Satellites on the minimap (bright cyan pings).
+                // Local Orbital Recon Satellites on the minimap with fading
+                // 12-segment ground tracks. Date-line wraps are not stroked.
                 for sat in 0..colony.recon_satellites {
+                    let track: [Pos2; 13] = std::array::from_fn(|k| {
+                        to_pos(crate::sim::Colony::recon_satellite_dir(
+                            sat,
+                            (colony.sim_seconds - k as f64 * 1.1).max(0.0),
+                        ))
+                    });
+                    for (k, segment) in track.windows(2).enumerate() {
+                        let p0 = segment[0];
+                        let p1 = segment[1];
+                        if (p1.x - p0.x).abs() > rect.width() * 0.45 {
+                            continue;
+                        }
+                        let fade = 1.0 - k as f32 / 12.0;
+                        painter.line_segment(
+                            [p0, p1],
+                            Stroke::new(
+                                0.8 + fade,
+                                Color32::from_rgba_unmultiplied(70, 235, 255, (165.0 * fade) as u8),
+                            ),
+                        );
+                    }
                     let sdir = crate::sim::Colony::recon_satellite_dir(sat, colony.sim_seconds);
                     let sp = to_pos(sdir);
                     painter.circle_stroke(
@@ -6754,6 +6808,7 @@ impl Default for HudState {
             cycle_era_request: false,
             cinema_mode: false,
             voyage_caption: None,
+            active_toast: None,
             highway_start: None,
             highway_preview: Vec::new(),
             auto_build: true,
