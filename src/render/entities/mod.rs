@@ -1206,6 +1206,108 @@ pub fn push_underground_cutaway(
             }
         }
     }
+
+    for (ct_idx, ct) in colony.core_tunnels.iter().enumerate() {
+        let p_a = crate::voxel::World::underground_pos(
+            ct.shaft_a,
+            crate::voxel::MAX_UNDERGROUND_DEPTH,
+        ) + offset;
+        let p_b = crate::voxel::World::underground_pos(
+            ct.shaft_b,
+            crate::voxel::MAX_UNDERGROUND_DEPTH,
+        ) + offset;
+        let delta = p_b - p_a;
+        let len = delta.length();
+        if len < 0.5 {
+            continue;
+        }
+        let dir = delta / len;
+        let up_hint = if dir.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+
+        if ct.complete {
+            push_box_interior(
+                out,
+                span_frame((p_a + p_b) * 0.5, delta, up_hint, Vec3::ZERO),
+                [0.0; 3],
+                [1.15, 1.15, len],
+                [0.16, 0.92, 1.0],
+                [0.18, 0.95, 1.0],
+                1.45,
+            );
+            push_box_interior(
+                out,
+                span_frame((p_a + p_b) * 0.5, delta, up_hint, Vec3::ZERO),
+                [0.0; 3],
+                [0.48, 0.48, len],
+                [0.85, 0.98, 1.0],
+                [0.80, 0.98, 1.0],
+                2.0,
+            );
+            let ring_count = (len / 7.5).round().clamp(4.0, 18.0) as usize;
+            for k in 1..ring_count {
+                let ring_pos = p_a.lerp(p_b, k as f32 / ring_count as f32);
+                let color = if k % 2 == 0 {
+                    [0.22, 0.95, 1.0]
+                } else {
+                    [1.0, 0.78, 0.22]
+                };
+                push_box_interior(
+                    out,
+                    span_frame(ring_pos, delta, up_hint, Vec3::ZERO),
+                    [0.0; 3],
+                    [2.20, 2.20, 0.55],
+                    color,
+                    color,
+                    1.6,
+                );
+            }
+            for k in 0..4usize {
+                let s = (time * 0.45 + k as f32 * 0.25 + ct_idx as f32 * 0.17)
+                    .rem_euclid(1.0);
+                push_box_interior(
+                    out,
+                    span_frame(p_a.lerp(p_b, s), delta, up_hint, Vec3::ZERO),
+                    [0.0; 3],
+                    [1.45, 1.45, 4.8],
+                    [1.0, 0.92, 0.45],
+                    [1.0, 0.92, 0.45],
+                    2.6,
+                );
+            }
+        } else {
+            let tip = p_a.lerp(p_b, ct.progress.clamp(0.06, 1.0));
+            push_box_interior(
+                out,
+                span_frame((p_a + tip) * 0.5, tip - p_a, up_hint, Vec3::ZERO),
+                [0.0; 3],
+                [1.05, 1.05, (tip - p_a).length()],
+                [1.0, 0.56, 0.14],
+                [1.0, 0.52, 0.12],
+                1.5,
+            );
+            push_box_interior(
+                out,
+                span_frame(tip, delta, up_hint, Vec3::ZERO),
+                [0.0; 3],
+                [2.1, 2.1, 2.4],
+                [1.0, 0.90, 0.38],
+                [1.0, 0.85, 0.30],
+                2.4 * (0.85 + 0.15 * (time * 8.0).sin()),
+            );
+            for k in 0..6usize {
+                let marker_pos = tip.lerp(p_b, (k as f32 + 0.5) / 6.0);
+                push_box_interior(
+                    out,
+                    span_frame(marker_pos, p_b - tip, up_hint, Vec3::ZERO),
+                    [0.0; 3],
+                    [0.65, 0.65, 1.8],
+                    [0.22, 0.88, 1.0],
+                    [0.22, 0.88, 1.0],
+                    1.1,
+                );
+            }
+        }
+    }
 }
 
 /// M43: evolved bots get species-specific anatomy and motion cues in both
@@ -5133,6 +5235,55 @@ mod tests {
             "CoreXRay: {core:?} > {crust:?}"
         );
         assert_eq!(CutawayMode::ALL.len(), 4);
+    }
+
+    #[test]
+    fn core_tunnels_emit_finite_boring_and_maglev_instances() {
+        use crate::voxel::{CutawayMode, Face};
+
+        let mut c = Colony::new(7);
+        c.buildings.clear();
+        c.bots.clear();
+        c.dig_orders.clear();
+        c.discovered.fill(255);
+        let shaft_a = step_tile(c.core_tile, 2, 0);
+        let shaft_b = TileCoord::new(Face::NegY, 32, 32);
+        for tile in [shaft_a, shaft_b] {
+            c.buildings.push(Placed {
+                kind: Building::MineShaft,
+                tile,
+            });
+        }
+        c.world.cutaway_mode = CutawayMode::CoreXRay;
+
+        let mut without_tunnels = Vec::new();
+        push_underground_cutaway(&mut without_tunnels, &c, Vec3::ZERO, 1.25);
+        c.core_tunnels.push(crate::sim::buildings::CoreTunnel {
+            shaft_a,
+            shaft_b,
+            progress: 1.0,
+            complete: true,
+            yielded_steps: 4,
+        });
+        c.core_tunnels.push(crate::sim::buildings::CoreTunnel {
+            shaft_a,
+            shaft_b,
+            progress: 0.5,
+            complete: false,
+            yielded_steps: 2,
+        });
+        let mut with_tunnels = Vec::new();
+        push_underground_cutaway(&mut with_tunnels, &c, Vec3::ZERO, 1.25);
+
+        assert!(
+            with_tunnels.len() >= without_tunnels.len() + 17,
+            "core tunnels emitted too few instances: {} vs {}",
+            with_tunnels.len(),
+            without_tunnels.len()
+        );
+        for instance in with_tunnels {
+            assert!(instance.model.to_cols_array().iter().all(|v| v.is_finite()));
+        }
     }
 
     #[test]

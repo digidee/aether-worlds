@@ -651,7 +651,8 @@ impl PlanningKnowledge {
             &ramps,
             &colony.tunnels,
         )
-        .with_mine_shafts(&world, &colony.mine_shaft_tiles());
+        .with_mine_shafts(&world, &colony.mine_shaft_tiles())
+        .with_core_tunnels(&world, &colony.completed_core_tunnel_pairs());
         let hubs = colony
             .city_hubs()
             .into_iter()
@@ -687,6 +688,18 @@ impl PlanningKnowledge {
                             }
                             components[idx] = component;
                             queue.push_back(nb);
+                        }
+                        let mut portals = Vec::new();
+                        nav.core_tunnel_targets(cur, &mut portals);
+                        for partner in portals {
+                            let idx = partner.index();
+                            if world.is_known(partner)
+                                && components[idx] == 0
+                                && nav_passable(&world, partner, &nav)
+                            {
+                                components[idx] = component;
+                                queue.push_back(partner);
+                            }
                         }
                     }
                 }
@@ -2502,6 +2515,60 @@ pub fn deep_miner_tick(
                 }
                 return false;
             }
+        }
+    }
+
+    if !bot.has_cargo() && colony.has_deep_core_boring() && bot.tier >= crate::sim::tools::TIER4 {
+        let bore = colony.core_tunnels.iter().enumerate().find_map(|(idx, ct)| {
+            if ct.complete {
+                return None;
+            }
+            let a_known = knowledge.is_known(ct.shaft_a);
+            let b_known = knowledge.is_known(ct.shaft_b);
+            if !a_known && !b_known {
+                return None;
+            }
+            let entry_shaft = match (a_known, b_known) {
+                (true, false) => ct.shaft_a,
+                (false, true) => ct.shaft_b,
+                _ if crate::sim::pathfinding::heuristic(bot.tile, ct.shaft_a)
+                    <= crate::sim::pathfinding::heuristic(bot.tile, ct.shaft_b) =>
+                {
+                    ct.shaft_a
+                }
+                _ => ct.shaft_b,
+            };
+            Some((idx, (entry_shaft, crate::voxel::MAX_UNDERGROUND_DEPTH)))
+        });
+        if let Some((ct_idx, bore_pos)) = bore {
+            if (bot.tile, bot.depth) != bore_pos {
+                walk_toward_3d(colony, &knowledge, bot, bore_pos, false);
+                return false;
+            }
+            let delta = 0.025
+                * bot.genome.mining_power
+                * if bot.genome.niche() == EvoNiche::TunnelDriller {
+                    1.35
+                } else {
+                    1.0
+                }
+                * colony.landmark_speed_mult();
+            let (aether_gained, uranium_gained, completed) =
+                colony.advance_core_tunnel(ct_idx, delta);
+            colony.last_harvest = Some(bore_pos.0);
+            bot.mining_accum = (bot.mining_accum + 1.0) % 4.0;
+            if aether_gained > 0 || uranium_gained > 0 || completed {
+                bot.gathered_count += aether_gained + uranium_gained;
+                bot.gathered_value += aether_gained * 8 + uranium_gained * 10;
+                bot.energy = (bot.energy + 36.0).min(bot.max_energy);
+            }
+            if completed {
+                bot.mining_accum = 0.0;
+                bot.target = None;
+                bot.target_depth = None;
+                bot.path_3d.clear();
+            }
+            return true;
         }
     }
 
@@ -4616,5 +4683,76 @@ mod tests {
         assert_eq!(col.stockpile.get_deep(DeepMineral::Uranium), uranium0 + 1);
         assert_eq!(col.bots[0].depth, 0);
         assert!(!col.bots[0].has_cargo());
+    }
+
+    #[test]
+    fn deep_miner_bores_core_tunnel_yields_aether_uranium_and_links_antipodal_cities() {
+        use crate::sim::economy::DeepMineral;
+        use crate::sim::tech::Tech;
+        use crate::sim::tools::TIER4;
+        use crate::voxel::{Face, SEA_LEVEL, TileCoord};
+
+        let mut col = crate::sim::Colony::new(1204);
+        col.world.heights.fill(SEA_LEVEL - 1);
+        col.world.sync_solid_from_heights();
+        col.world.overlay.clear();
+        col.world.nodes.clear();
+        col.discovered.fill(255);
+        col.tech.researched.push(Tech::DeepCoreBoring);
+        col.tools.unlock_tier(TIER4);
+        col.tools.crafted = TIER4;
+
+        let core = col.core_tile;
+        let shaft_a = step_tile(core, 1, 0);
+        let south_hub = TileCoord::new(Face::NegY, 32, 32);
+        for tile in [core, shaft_a, south_hub] {
+            col.world.set_height(tile, 8);
+        }
+        col.world.sync_solid_from_heights();
+        col.buildings.extend([
+            crate::sim::buildings::Placed {
+                kind: Building::MineShaft,
+                tile: shaft_a,
+            },
+            crate::sim::buildings::Placed {
+                kind: Building::CityHub,
+                tile: south_hub,
+            },
+            crate::sim::buildings::Placed {
+                kind: Building::MineShaft,
+                tile: south_hub,
+            },
+        ]);
+        col.stockpile.add(Resource::IronIngot, 8);
+        col.stockpile.add(Resource::AetherCell, 2);
+        col.queue_core_tunnel(shaft_a, south_hub).expect("queue Core Express");
+        col.sync_reachable();
+        assert!(!col.same_component(core, south_hub));
+
+        let bot = Bot::spawn(
+            col.next_bot_id,
+            BotKind::DeepMiner,
+            core,
+            TIER4,
+            1,
+            g1(),
+            col.sculpt_epoch,
+        );
+        col.bots = vec![bot];
+        let aether0 = col.stockpile.get(Resource::AetherCrystal);
+        let uranium0 = col.stockpile.get_deep(DeepMineral::Uranium);
+        for _ in 0..500 {
+            if col.core_tunnels[0].complete {
+                break;
+            }
+            col.tick();
+        }
+
+        assert_eq!(col.core_tunnels[0].progress, 1.0);
+        assert!(col.core_tunnels[0].complete);
+        assert!(col.stockpile.get(Resource::AetherCrystal) >= aether0 + 8);
+        assert!(col.stockpile.get_deep(DeepMineral::Uranium) >= uranium0 + 4);
+        col.sync_reachable();
+        assert!(col.same_component(core, south_hub));
     }
 }

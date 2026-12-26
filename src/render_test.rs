@@ -143,6 +143,35 @@ pub fn render_test() {
     miner.carrying_deep = Some((crate::sim::economy::DeepMineral::Quartz, 2));
     colony.bots.push(miner);
 
+    let south_shaft = crate::voxel::TileCoord::new(crate::voxel::Face::NegY, 32, 32);
+    colony.world.remove_node(south_shaft);
+    colony.world.set_height(south_shaft, SEA_LEVEL + 1);
+    let east_shaft = crate::voxel::TileCoord::new(crate::voxel::Face::PosX, 32, 32);
+    colony.world.remove_node(east_shaft);
+    colony.world.set_height(east_shaft, SEA_LEVEL + 1);
+    colony.buildings.push(Placed {
+        kind: Building::MineShaft,
+        tile: south_shaft,
+    });
+    colony.buildings.push(Placed {
+        kind: Building::MineShaft,
+        tile: east_shaft,
+    });
+    colony.core_tunnels.push(crate::sim::buildings::CoreTunnel {
+        shaft_a: shaft,
+        shaft_b: south_shaft,
+        progress: 1.0,
+        complete: true,
+        yielded_steps: 4,
+    });
+    colony.core_tunnels.push(crate::sim::buildings::CoreTunnel {
+        shaft_a: shaft,
+        shaft_b: east_shaft,
+        progress: 0.55,
+        complete: false,
+        yielded_steps: 2,
+    });
+
     let mut renderer = Renderer::new(&gpu, &mut colony.world, size);
     let color = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("rt-color"),

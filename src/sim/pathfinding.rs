@@ -126,6 +126,10 @@ pub trait Navigation {
     fn has_mine_shaft(&self, _t: TileCoord) -> bool {
         false
     }
+    fn core_tunnel_targets(&self, _t: TileCoord, _out: &mut Vec<TileCoord>) {}
+    fn core_tunnel_pairs(&self) -> &[(TileCoord, TileCoord)] {
+        &[]
+    }
 }
 
 /// Land tile (bots stand/walk on the surface ground).
@@ -393,6 +397,43 @@ impl<N: Navigation + ?Sized> Navigation for NavWithShafts<'_, N> {
     }
 }
 
+#[allow(dead_code)] // spec surface; exercised by tests.
+pub struct Nav3D<'a, N: Navigation + ?Sized> {
+    pub base: &'a N,
+    pub shafts: &'a HashSet<TileCoord>,
+    pub core_tunnels: &'a [(TileCoord, TileCoord)],
+}
+
+impl<N: Navigation + ?Sized> Navigation for Nav3D<'_, N> {
+    fn road_deck(&self, t: TileCoord) -> Option<u8> {
+        self.base.road_deck(t)
+    }
+    fn has_ramp(&self, t: TileCoord) -> bool {
+        self.base.has_ramp(t)
+    }
+    fn tunnel_floor(&self, t: TileCoord) -> Option<u8> {
+        self.base.tunnel_floor(t)
+    }
+    fn has_paved(&self) -> bool {
+        self.base.has_paved()
+    }
+    fn has_mine_shaft(&self, t: TileCoord) -> bool {
+        self.shafts.contains(&t)
+    }
+    fn core_tunnel_targets(&self, t: TileCoord, out: &mut Vec<TileCoord>) {
+        for &(a, b) in self.core_tunnels {
+            if a == t {
+                out.push(b);
+            } else if b == t {
+                out.push(a);
+            }
+        }
+    }
+    fn core_tunnel_pairs(&self) -> &[(TileCoord, TileCoord)] {
+        self.core_tunnels
+    }
+}
+
 /// Owned navigation data filtered at construction time. No hidden road,
 /// ramp, or tunnel key is copied into the planning snapshot.
 #[derive(Clone, Debug, Default)]
@@ -401,6 +442,7 @@ pub struct KnowledgeNav {
     ramps: FxHashSet<TileCoord>,
     tunnels: FxHashMap<TileCoord, u8>,
     mine_shafts: FxHashSet<TileCoord>,
+    core_tunnels: Vec<(TileCoord, TileCoord)>,
 }
 
 impl KnowledgeNav {
@@ -445,6 +487,19 @@ impl KnowledgeNav {
         }
         self
     }
+
+    pub fn with_core_tunnels(
+        mut self,
+        world: &KnowledgeWorld,
+        tunnels: &[(TileCoord, TileCoord)],
+    ) -> Self {
+        self.core_tunnels = tunnels
+            .iter()
+            .copied()
+            .filter(|&(a, b)| world.is_known(a) && world.is_known(b))
+            .collect();
+        self
+    }
 }
 
 impl Navigation for KnowledgeNav {
@@ -462,6 +517,18 @@ impl Navigation for KnowledgeNav {
     }
     fn has_mine_shaft(&self, t: TileCoord) -> bool {
         self.mine_shafts.contains(&t)
+    }
+    fn core_tunnel_targets(&self, t: TileCoord, out: &mut Vec<TileCoord>) {
+        for &(a, b) in &self.core_tunnels {
+            if a == t {
+                out.push(b);
+            } else if b == t {
+                out.push(a);
+            }
+        }
+    }
+    fn core_tunnel_pairs(&self) -> &[(TileCoord, TileCoord)] {
+        &self.core_tunnels
     }
 }
 
@@ -777,7 +844,14 @@ pub fn can_step_3d<S: Surface + ?Sized, N: Navigation + ?Sized>(
             && is_passable_3d(world, a, nav)
             && is_passable_3d(world, b, nav)
     } else {
-        false
+        a.1 == crate::voxel::MAX_UNDERGROUND_DEPTH
+            && b.1 == crate::voxel::MAX_UNDERGROUND_DEPTH
+            && nav.has_mine_shaft(a.0)
+            && nav.has_mine_shaft(b.0)
+            && nav
+                .core_tunnel_pairs()
+                .iter()
+                .any(|&(x, y)| (x == a.0 && y == b.0) || (x == b.0 && y == a.0))
     }
 }
 
@@ -810,7 +884,38 @@ pub fn neighbors_3d<S: Surface + ?Sized, N: Navigation + ?Sized>(
         {
             out.push((cur.0, cur.1 + 1));
         }
+        if cur.1 == crate::voxel::MAX_UNDERGROUND_DEPTH {
+            let mut portals = Vec::new();
+            nav.core_tunnel_targets(cur.0, &mut portals);
+            for partner in portals {
+                if nav.has_mine_shaft(partner) {
+                    out.push((partner, crate::voxel::MAX_UNDERGROUND_DEPTH));
+                }
+            }
+        }
     }
+}
+
+pub const CORE_EXPRESS_STEP_COST: usize = 30;
+
+fn h_3d_with_portals<N: Navigation + ?Sized>(
+    pos: (TileCoord, u8),
+    goal: (TileCoord, u8),
+    nav: &N,
+    w: usize,
+) -> usize {
+    let mut best = heuristic_3d(pos, goal) * w;
+    for &(a, b) in nav.core_tunnel_pairs() {
+        let d = crate::voxel::MAX_UNDERGROUND_DEPTH;
+        let via_ab = heuristic_3d(pos, (a, d)) * w
+            + CORE_EXPRESS_STEP_COST
+            + heuristic_3d((b, d), goal) * w;
+        let via_ba = heuristic_3d(pos, (b, d)) * w
+            + CORE_EXPRESS_STEP_COST
+            + heuristic_3d((a, d), goal) * w;
+        best = best.min(via_ab).min(via_ba);
+    }
+    best
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -839,7 +944,7 @@ fn astar_3d<S: Surface + ?Sized, N: Navigation + ?Sized>(
     let mut came_from: FxHashMap<(TileCoord, u8), (TileCoord, u8)> = FxHashMap::default();
     let mut closed: FxHashSet<(TileCoord, u8)> = FxHashSet::default();
     gscore.insert(start, 0);
-    open.push(Reverse((heuristic_3d(start, goal) * w, start)));
+    open.push(Reverse((h_3d_with_portals(start, goal, nav, w), start)));
 
     let mut buf = Vec::new();
     while let Some(Reverse((_f, cur))) = open.pop() {
@@ -865,7 +970,13 @@ fn astar_3d<S: Surface + ?Sized, N: Navigation + ?Sized>(
             if closed.contains(&nb) {
                 continue;
             }
-            let step = if cur.1 != nb.1 {
+            let step = if cur.1 == crate::voxel::MAX_UNDERGROUND_DEPTH
+                && nb.1 == crate::voxel::MAX_UNDERGROUND_DEPTH
+                && cur.0 != nb.0
+                && !neighbors_raw(cur.0).contains(&nb.0)
+            {
+                CORE_EXPRESS_STEP_COST
+            } else if cur.1 != nb.1 {
                 SHAFT_STEP_COST
             } else if nb.1 >= 1 {
                 UNDERGROUND_STEP_COST
@@ -876,7 +987,7 @@ fn astar_3d<S: Surface + ?Sized, N: Navigation + ?Sized>(
             if g < *gscore.get(&nb).unwrap_or(&usize::MAX) {
                 gscore.insert(nb, g);
                 came_from.insert(nb, cur);
-                open.push(Reverse((g + heuristic_3d(nb, goal) * w, nb)));
+                open.push(Reverse((g + h_3d_with_portals(nb, goal, nav, w), nb)));
             }
         }
     }
@@ -1329,5 +1440,34 @@ mod tests {
             .expect("adjacent underground work reach");
         assert!(in_reach_3d(*reach.last().unwrap(), (solid, 2)));
         assert!(!reach.contains(&(solid, 2)));
+    }
+
+    #[test]
+    fn core_express_tunnel_links_antipodal_shafts_via_3d_astar() {
+        let mut w = World::new(3);
+        w.heights.fill(8);
+        w.sync_solid_from_heights();
+        w.overlay.clear();
+        let shaft_a = t(Face::PosY, 32, 32);
+        let shaft_b = t(Face::NegY, 32, 32);
+        let shafts = [shaft_a, shaft_b].into_iter().collect::<HashSet<_>>();
+        let empty = NavLayers {
+            road_decks: &HashMap::new(),
+            ramps: &HashSet::new(),
+            tunnels: &HashMap::new(),
+        };
+        let pairs = [(shaft_a, shaft_b)];
+        let nav = Nav3D {
+            base: &empty,
+            shafts: &shafts,
+            core_tunnels: &pairs,
+        };
+        let path = find_path_3d(&w, (shaft_a, 0), (shaft_b, 0), &nav, 0.5, 4_000)
+            .expect("Core Express path");
+        assert_eq!(path.len(), 14, "path: {path:?}");
+        assert_eq!(path[0], (shaft_a, 0));
+        assert_eq!(path[6], (shaft_a, 6));
+        assert_eq!(path[7], (shaft_b, 6));
+        assert_eq!(path[13], (shaft_b, 0));
     }
 }

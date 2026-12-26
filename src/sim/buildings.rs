@@ -283,6 +283,36 @@ pub struct DigOrder {
     pub depth: u8,
 }
 
+/// Phase 4: Planetary Core Express Tunnel linking two distant `Building::MineShaft`s
+/// straight through the planet interior chord.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub struct CoreTunnel {
+    pub shaft_a: TileCoord,
+    pub shaft_b: TileCoord,
+    /// Boring progress in 0.0..=1.0 (1.0 when complete).
+    pub progress: f32,
+    pub complete: bool,
+    /// Number of 25% milestone ore/aether bursts already yielded (0..=4).
+    #[serde(default)]
+    pub yielded_steps: u8,
+}
+
+impl CoreTunnel {
+    pub fn links(&self, a: TileCoord, b: TileCoord) -> bool {
+        (self.shaft_a == a && self.shaft_b == b) || (self.shaft_a == b && self.shaft_b == a)
+    }
+
+    pub fn partner(&self, tile: TileCoord) -> Option<TileCoord> {
+        if self.shaft_a == tile {
+            Some(self.shaft_b)
+        } else if self.shaft_b == tile {
+            Some(self.shaft_a)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Placed {
     pub kind: Building,

@@ -731,6 +731,7 @@ pub struct Colony {
     /// Queued physical blueprints awaiting bot construction (M17 2A).
     pub blueprints: Vec<Blueprint>,
     pub dig_orders: Vec<buildings::DigOrder>,
+    pub core_tunnels: Vec<buildings::CoreTunnel>,
     pub filled_tiles: std::collections::HashSet<TileCoord>,
     // ---- M19 living planetary eras + god-game controls ----
     /// Live planetary era (rotates deterministically every
@@ -1174,6 +1175,7 @@ impl Colony {
             tunnels: std::collections::HashMap::new(),
             blueprints: Vec::new(),
             dig_orders: Vec::new(),
+            core_tunnels: Vec::new(),
             filled_tiles: std::collections::HashSet::new(),
             era: WorldEra::default(),
             era_ticks: 0,
@@ -1769,6 +1771,137 @@ impl Colony {
             .filter(|b| b.kind == Building::MineShaft)
             .map(|b| b.tile)
             .collect()
+    }
+
+    pub const CORE_TUNNEL_COST: [(Resource, u32); 2] =
+        [(Resource::IronIngot, 8), (Resource::AetherCell, 2)];
+
+    pub fn completed_core_tunnel_pairs(&self) -> Vec<(TileCoord, TileCoord)> {
+        self.core_tunnels
+            .iter()
+            .filter(|ct| ct.complete)
+            .map(|ct| (ct.shaft_a, ct.shaft_b))
+            .collect()
+    }
+
+    fn core_tunnel_deep_boosted(&self) -> bool {
+        self.stockpile.has(Resource::IronIngot, 4)
+            && self.stockpile.has(Resource::AetherCell, 1)
+            && (self.stockpile.has_deep(economy::DeepMineral::Titanium, 2)
+                || self.stockpile.has_deep(economy::DeepMineral::Quartz, 2))
+    }
+
+    pub fn can_queue_core_tunnel(
+        &self,
+        shaft_a: TileCoord,
+        shaft_b: TileCoord,
+    ) -> Result<(), String> {
+        if !self.has_deep_core_boring() {
+            return Err("Core Express requires Deep Core Boring tech".to_string());
+        }
+        if self.tools.effective() < tools::TIER4 {
+            return Err("Core Express requires AetherBore (Tier 4)".to_string());
+        }
+        if shaft_a == shaft_b {
+            return Err("Select two distinct MineShafts".to_string());
+        }
+        let built_shaft = |tile| {
+            self.buildings
+                .iter()
+                .any(|b| b.kind == Building::MineShaft && b.tile == tile)
+        };
+        if !built_shaft(shaft_a) || !built_shaft(shaft_b) {
+            return Err("Both endpoints must have a built MineShaft".to_string());
+        }
+        if self
+            .core_tunnels
+            .iter()
+            .any(|ct| ct.links(shaft_a, shaft_b))
+        {
+            return Err("Core Express tunnel already links these shafts".to_string());
+        }
+        let regular = self.stockpile.has(Resource::IronIngot, 8)
+            && self.stockpile.has(Resource::AetherCell, 2);
+        if !regular && !self.core_tunnel_deep_boosted() {
+            return Err(
+                "Core Express requires 8 IronIngot + 2 AetherCell (or deep-boosted cost)"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn queue_core_tunnel(
+        &mut self,
+        shaft_a: TileCoord,
+        shaft_b: TileCoord,
+    ) -> Result<usize, String> {
+        self.can_queue_core_tunnel(shaft_a, shaft_b)?;
+        if self.core_tunnel_deep_boosted() {
+            self.stockpile.remove(Resource::IronIngot, 4);
+            self.stockpile.remove(Resource::AetherCell, 1);
+            if self.stockpile.has_deep(economy::DeepMineral::Titanium, 2) {
+                self.stockpile
+                    .remove_deep(economy::DeepMineral::Titanium, 2);
+            } else {
+                self.stockpile
+                    .remove_deep(economy::DeepMineral::Quartz, 2);
+            }
+        } else {
+            for (resource, amount) in Self::CORE_TUNNEL_COST {
+                self.stockpile.remove(resource, amount);
+            }
+        }
+        let idx = self.core_tunnels.len();
+        self.core_tunnels.push(buildings::CoreTunnel {
+            shaft_a,
+            shaft_b,
+            progress: 0.0,
+            complete: false,
+            yielded_steps: 0,
+        });
+        Ok(idx)
+    }
+
+    pub fn advance_core_tunnel(
+        &mut self,
+        idx: usize,
+        delta: f32,
+    ) -> (u32, u32, bool) {
+        let (previous, target, shaft_a, shaft_b) = {
+            let ct = &mut self.core_tunnels[idx];
+            ct.progress = (ct.progress + delta).clamp(0.0, 1.0);
+            let target = (ct.progress * 4.0).floor().min(4.0) as u8;
+            (ct.yielded_steps, target, ct.shaft_a, ct.shaft_b)
+        };
+        let mut aether_gained = 0;
+        let mut uranium_gained = 0;
+        for step in previous + 1..=target {
+            self.stockpile
+                .add(Resource::AetherCrystal, 2);
+            self.stockpile
+                .add_deep(economy::DeepMineral::Uranium, 1);
+            let titanium = u32::from(step % 2 == 0);
+            if titanium == 1 {
+                self.stockpile
+                    .add_deep(economy::DeepMineral::Titanium, 1);
+            }
+            aether_gained += 2;
+            uranium_gained += 1;
+            self.mined_total += 3 + titanium;
+            self.mineral_mined_total += 1 + titanium;
+            self.last_mine_tick = self.tick_count;
+        }
+        self.core_tunnels[idx].yielded_steps = previous.max(target);
+        let just_completed = !self.core_tunnels[idx].complete && target == 4;
+        if just_completed {
+            self.core_tunnels[idx].complete = true;
+            self.core_tunnels[idx].progress = 1.0;
+            self.sculpt_epoch += 1;
+            self.spawn_celebration(shaft_a, [1.0, 0.78, 0.2]);
+            self.spawn_celebration(shaft_b, [1.0, 0.78, 0.2]);
+        }
+        (aether_gained, uranium_gained, just_completed)
     }
 
     pub fn add_dig_order(&mut self, tile: TileCoord, depth: u8) -> bool {
@@ -2788,7 +2921,8 @@ impl Colony {
     pub fn sync_reachable(&mut self) {
         let hubs = self.city_hubs();
         let sig = (
-            self.sculpt_epoch,
+            self.sculpt_epoch
+                + self.core_tunnels.iter().filter(|ct| ct.complete).count() as u64,
             self.road_decks.len(),
             self.tunnels.len(),
             hubs.len(),
@@ -2818,6 +2952,20 @@ impl Colony {
                     if comp[idx] == 0 && pathfinding::can_step(&self.world, cur, nb, &nav) {
                         comp[idx] = cid;
                         q.push_back(nb);
+                    }
+                }
+                for &ct in &self.core_tunnels {
+                    if !ct.complete {
+                        continue;
+                    }
+                    let Some(partner) = ct.partner(cur) else {
+                        continue;
+                    };
+                    let idx = partner.index();
+                    if comp[idx] == 0 && pathfinding::walk_elevation(&self.world, partner, &nav).is_some()
+                    {
+                        comp[idx] = cid;
+                        q.push_back(partner);
                     }
                 }
             }

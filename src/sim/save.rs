@@ -144,6 +144,8 @@ pub struct ColonySnapshot {
     pub blueprints: Vec<Blueprint>,
     #[serde(default)]
     pub dig_orders: Vec<crate::sim::buildings::DigOrder>,
+    #[serde(default)]
+    pub core_tunnels: Vec<crate::sim::buildings::CoreTunnel>,
     // ---- M19 planetary eras + god-game controls ----
     pub era: WorldEra,
     pub era_ticks: u64,
@@ -256,6 +258,7 @@ impl ColonySnapshot {
             tunnels: colony.tunnels.iter().map(|(&t, &h)| (t, h)).collect(),
             blueprints: colony.blueprints.clone(),
             dig_orders: colony.dig_orders.clone(),
+            core_tunnels: colony.core_tunnels.clone(),
             era: colony.era,
             era_ticks: colony.era_ticks,
             rally_tile: colony.rally_tile,
@@ -423,6 +426,7 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         tunnels: snap.tunnels.into_iter().collect(),
         blueprints: snap.blueprints,
         dig_orders: snap.dig_orders,
+        core_tunnels: snap.core_tunnels,
         filled_tiles: std::collections::HashSet::new(),
         era: snap.era,
         era_ticks: snap.era_ticks,
@@ -948,6 +952,48 @@ mod tests {
         assert_eq!(loaded_bot.path_3d, vec![(shaft, 2), (shaft, 3)]);
         assert_eq!(loaded_bot.target_depth, Some(3));
         assert_eq!(loaded.dig_orders, c.dig_orders);
+    }
+
+    #[test]
+    fn phase4_core_tunnels_roundtrip_and_legacy_default() {
+        let mut c = Colony::new(3303);
+        let a = TileCoord::new(Face::PosY, 32, 32);
+        let b = TileCoord::new(Face::NegY, 32, 32);
+        c.core_tunnels = vec![
+            crate::sim::buildings::CoreTunnel {
+                shaft_a: a,
+                shaft_b: b,
+                progress: 0.5,
+                complete: false,
+                yielded_steps: 2,
+            },
+            crate::sim::buildings::CoreTunnel {
+                shaft_a: b,
+                shaft_b: a,
+                progress: 1.0,
+                complete: true,
+                yielded_steps: 4,
+            },
+        ];
+
+        let path = temp_path("phase4_core_tunnels");
+        save_colony(&c, &path).expect("save phase4 state");
+        let loaded = load_colony(&path).expect("load phase4 state");
+        assert_eq!(loaded.core_tunnels, c.core_tunnels);
+
+        let mut legacy_json =
+            serde_json::to_value(ColonySnapshot::capture(&c)).expect("snapshot JSON");
+        legacy_json
+            .as_object_mut()
+            .expect("snapshot object")
+            .remove("core_tunnels");
+        let legacy_path = temp_path("phase4_core_tunnels_legacy");
+        std::fs::write(&legacy_path, serde_json::to_vec(&legacy_json).expect("legacy JSON"))
+            .expect("write legacy snapshot");
+        let legacy = load_colony(&legacy_path).expect("load legacy snapshot");
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(legacy_path);
+        assert!(legacy.core_tunnels.is_empty());
     }
 
     #[test]
