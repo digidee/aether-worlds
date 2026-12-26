@@ -2124,8 +2124,10 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(_, y) => y * 40.0,
                 };
                 if self.voyage.is_none() {
+                    let prev_dist = self.cam.dist;
                     self.cam.zoom(-dy);
-                    if dy > 0.0
+                    let zooming_in = self.cam.dist < prev_dist;
+                    if zooming_in
                         && self.cam.dist >= 260.0
                         && self.galaxy_cam.selected_planet.is_none()
                     {
@@ -2135,11 +2137,18 @@ impl ApplicationHandler for App {
                             1.0 - 2.0 * self.mouse_pos.y as f32 / self.size[1] as f32,
                         ];
                         let (ro, rd) = self.cam.ray(ndc, aspect);
-                        self.galaxy_cam.selected_planet = self
+                        if let Some(picked) = self
                             .galaxy
-                            .unified_ray_pick(ro, rd, render::scene_time(&self.colony));
+                            .unified_ray_pick(ro, rd, render::scene_time(&self.colony))
+                        {
+                            self.galaxy_cam.selected_planet = Some(picked);
+                            self.cam.system_offset_target = Some(
+                                self.galaxy
+                                    .unified_planet_pos(picked, render::scene_time(&self.colony)),
+                            );
+                        }
                     }
-                    if dy > 0.0
+                    if zooming_in
                         && self.cam.dist < 500.0
                         && let Some(idx) = self.galaxy_cam.selected_planet
                         && idx != self.galaxy.viewed_planet_idx
