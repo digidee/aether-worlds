@@ -925,6 +925,152 @@ fn push_box_local(
     });
 }
 
+/// M43: evolved bots get species-specific anatomy and motion cues in both
+/// model-backed and procedural rendering.
+fn push_evolved_bot_visuals(out: &mut Vec<EInst>, bot: &Bot, frame: Mat4) {
+    if bot.genome.speed >= 1.20 {
+        let cyan = [0.18, 0.95, 1.25];
+        for side in [-0.34, 0.34] {
+            push_box_local(
+                out,
+                frame,
+                [side, 0.36, -0.06],
+                [0.22, 0.08, 0.34],
+                cyan,
+                cyan,
+                1.1,
+            );
+        }
+        if !bot.path.is_empty() {
+            for (local, scale, glow) in [
+                ([0.0, 0.30, -0.48], [0.20, 0.10, 0.28], 1.1),
+                ([0.0, 0.28, -0.82], [0.12, 0.06, 0.24], 0.55),
+            ] {
+                push_box_local(out, frame, local, scale, cyan, cyan, glow);
+            }
+        }
+    }
+    if bot.genome.mining_power >= 1.20 {
+        let amber = [1.35, 0.72, 0.15];
+        for side in [-0.28, 0.28] {
+            push_box_local(
+                out,
+                frame,
+                [side, 0.44, 0.06],
+                [0.24, 0.20, 0.30],
+                amber,
+                amber,
+                0.45,
+            );
+        }
+        push_box_local(
+            out,
+            frame,
+            [0.24, 0.28, 0.44],
+            [0.14, 0.14, 0.30],
+            [1.35, 0.85, 0.20],
+            [1.35, 0.72, 0.15],
+            1.6,
+        );
+    }
+    if bot.generation >= 5 {
+        let gold = [1.0, 0.78, 0.25];
+        push_box_local(
+            out,
+            frame,
+            [0.0, 0.86, 0.0],
+            [0.16, 0.07, 0.16],
+            gold,
+            gold,
+            1.1,
+        );
+    }
+}
+
+/// M43: discovered neighboring buildings drive visible colony/city growth.
+fn push_city_tier_visuals(
+    out: &mut Vec<EInst>,
+    colony: &Colony,
+    tile: TileCoord,
+    offset: Vec3,
+    time: f32,
+) {
+    let local_buildings = colony
+        .buildings
+        .iter()
+        .filter(|building| {
+            colony.is_tile_discovered(building.tile) && building.tile.face_dist(tile) <= 10
+        })
+        .count();
+    if local_buildings < 6 {
+        return;
+    }
+
+    let frame = tile_frame(colony, tile, 0.0, offset);
+    let warm = [1.0, 0.68, 0.22];
+    for x in [-1.15, 1.15] {
+        for z in [-1.15, 1.15] {
+            push_box_local(
+                out,
+                frame,
+                [x, 0.45, z],
+                [0.10, 0.90, 0.10],
+                [0.30, 0.24, 0.16],
+                warm,
+                0.35,
+            );
+            push_box_local(
+                out,
+                frame,
+                [x, 0.94, z],
+                [0.16, 0.14, 0.16],
+                warm,
+                warm,
+                1.4,
+            );
+        }
+    }
+
+    if local_buildings < 12 {
+        return;
+    }
+    let crystal = [0.18, 0.85, 1.0];
+    let gold = [1.0, 0.82, 0.25];
+    push_box_local(
+        out,
+        frame,
+        [0.0, 3.8, 0.0],
+        [0.24, 2.2, 0.24],
+        crystal,
+        crystal,
+        1.0,
+    );
+    push_box_local(
+        out,
+        frame,
+        [0.0, 5.1, 0.0],
+        [0.34, 0.34, 0.34],
+        [0.45, 0.95, 1.0],
+        gold,
+        1.8,
+    );
+    for segment in 0..6u32 {
+        let angle = -time * 1.3 + segment as f32 * std::f32::consts::TAU / 6.0;
+        let segment_frame = frame
+            * Mat4::from_translation(Vec3::new(0.72 * angle.cos(), 3.6, 0.72 * angle.sin()))
+            * Mat4::from_rotation_y(-angle);
+        push_box_local(
+            out,
+            segment_frame,
+            [0.0; 3],
+            [0.07, 0.06, 0.52],
+            gold,
+            gold,
+            1.3,
+        );
+    }
+}
+
 /// M19 Pass B: live energy-transfer beams. For each arc in
 /// `colony.energy_arcs` (source, target, is_charger): surface anchor points
 /// lifted +0.9 / +0.8 along the tile normals, joined by a thin glowing
@@ -2278,6 +2424,9 @@ pub fn build_entity_instances(colony: &Colony, offset: Vec3) -> Vec<EInst> {
             } else {
                 let frame = tile_frame(colony, p.tile, 0.0, offset);
                 building_visuals(&mut insts, frame, p.kind, time, building_phase(p.tile));
+                if matches!(p.kind, Building::ColonyCore | Building::CityHub) {
+                    push_city_tier_visuals(&mut insts, colony, p.tile, offset, time);
+                }
             }
         }
     }
@@ -2388,6 +2537,7 @@ pub fn build_entity_instances(colony: &Colony, offset: Vec3) -> Vec<EInst> {
             crest_em,
             1.0,
         );
+        push_evolved_bot_visuals(&mut insts, b, frame);
         // Per-kind tool / carried pack (resource block when carrying).
         match b.kind {
             BotKind::Miner => {
@@ -2688,6 +2838,9 @@ pub fn build_scene_instances(
             };
             let m = frame * Mat4::from_scale(Vec3::splat(scale));
             push_model(&mut models, mid, m, [1.0; 3], em);
+            if matches!(p.kind, Building::ColonyCore | Building::CityHub) {
+                push_city_tier_visuals(&mut insts, colony, p.tile, offset, time);
+            }
             let accent = match p.kind {
                 Building::ResearchLab => Some((2.55, [0.20, 0.90, 1.0], [0.35, 0.65, 1.0])),
                 Building::AetherRefinery => Some((2.65, [1.0, 0.58, 0.16], [0.20, 0.85, 1.0])),
@@ -2809,30 +2962,7 @@ pub fn build_scene_instances(
                 );
             }
         }
-        if b.genome.speed >= 1.25 {
-            let cyan = [0.18, 0.95, 1.25];
-            push_box_local(
-                &mut insts,
-                frame,
-                [0.0, 0.10, -0.46],
-                [0.12, 0.48, 0.24],
-                cyan,
-                cyan,
-                1.2,
-            );
-        }
-        if b.genome.mining_power >= 1.25 {
-            let amber = [1.35, 0.72, 0.15];
-            push_box_local(
-                &mut insts,
-                frame,
-                [0.36, 0.44, 0.08],
-                [0.30, 0.10, 0.12],
-                amber,
-                amber,
-                1.2,
-            );
-        }
+        push_evolved_bot_visuals(&mut insts, b, frame);
 
         if b.mining_accum > 0.01
             && let Some(target) = b.target
@@ -5125,5 +5255,69 @@ mod tests {
             evolved_insts.len(),
             base_insts.len()
         );
+    }
+
+    #[test]
+    fn evolved_bot_trails_and_metropolis_hub_emit_extra_instances() {
+        let make_colony = |generation, speed, mining_power, local_buildings: usize| {
+            let mut c = Colony::new(43);
+            c.discovered.fill(255);
+            c.buildings.clear();
+            c.bots.clear();
+            let hub = c.core_tile;
+            c.buildings.push(Placed {
+                kind: Building::CityHub,
+                tile: hub,
+            });
+            for i in 1..local_buildings {
+                c.buildings.push(Placed {
+                    kind: Building::OreStorage,
+                    tile: step_tile(hub, (i % 5) as i32 + 1, (i / 5) as i32 + 1),
+                });
+            }
+            let mut genome = crate::sim::bot::BotGenome::random_starter(43, 0);
+            genome.speed = speed;
+            genome.mining_power = mining_power;
+            genome.strength = 1.0;
+            let bot_tile = step_tile(hub, 8, 8);
+            let mut bot = Bot::spawn(
+                0,
+                BotKind::Miner,
+                bot_tile,
+                3,
+                generation,
+                genome,
+                0,
+            );
+            if generation >= 5 {
+                bot.path = vec![step_tile(bot_tile, 1, 0), step_tile(bot_tile, 2, 0)];
+            }
+            c.bots.push(bot);
+            c
+        };
+
+        let (evolved, _) = build_scene_instances(&make_colony(5, 1.25, 1.25, 12), Vec3::ZERO, true);
+        let (base, _) = build_scene_instances(&make_colony(1, 1.0, 1.0, 1), Vec3::ZERO, true);
+        assert!(evolved.len() > base.len(), "{} vs {}", evolved.len(), base.len());
+        assert!(evolved.iter().all(|instance| {
+            (0..4).all(|column| {
+                instance
+                    .model
+                    .col(column)
+                    .as_ref()
+                    .iter()
+                    .all(|v| v.is_finite())
+            }) && instance.color.iter().all(|v| v.is_finite())
+                && instance.emissive.iter().all(|v| v.is_finite())
+        }));
+
+        let procedural = build_scene_instances(
+            &make_colony(5, 1.25, 1.25, 12),
+            Vec3::ZERO,
+            false,
+        )
+        .0;
+        let procedural_base = build_scene_instances(&make_colony(1, 1.0, 1.0, 1), Vec3::ZERO, false).0;
+        assert!(procedural.len() > procedural_base.len());
     }
 }
