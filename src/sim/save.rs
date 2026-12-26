@@ -110,6 +110,8 @@ pub struct ColonySnapshot {
     pub overlay: Vec<(TileCoord, Block)>,
     /// Surface resource nodes (trees / boulders / seams / crystals).
     pub nodes: Vec<crate::voxel::SurfaceNode>,
+    #[serde(default)]
+    pub underground_overrides: Vec<((TileCoord, u8), crate::voxel::UndergroundCell)>,
     pub stockpile: Stockpile,
     pub tools: ToolInventory,
     pub tech: TechTree,
@@ -211,6 +213,17 @@ impl ColonySnapshot {
             explored_milestones_rewarded: colony.explored_milestones_rewarded,
             overlay: colony.world.overlay.iter().map(|(&t, &b)| (t, b)).collect(),
             nodes: colony.world.nodes.clone(),
+            underground_overrides: {
+                let mut overrides: Vec<_> = colony
+                    .world
+                    .underground
+                    .overrides
+                    .iter()
+                    .map(|(&key, &cell)| (key, cell))
+                    .collect();
+                overrides.sort_by_key(|&((tile, depth), _)| (tile, depth));
+                overrides
+            },
             stockpile: colony.stockpile.clone(),
             tools: colony.tools.clone(),
             tech: colony.tech.clone(),
@@ -361,6 +374,7 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
     world.overlay = snap.overlay.into_iter().collect();
     world.nodes = snap.nodes;
     world.landmarks = snap.landmarks;
+    world.underground.overrides = snap.underground_overrides.into_iter().collect();
     // Full remesh on load (renderer re-meshes every chunk).
     world.mark_all_dirty();
     let mut col = Colony {
@@ -450,6 +464,9 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         // M37 discovery banners are transient and never serialized.
         discovery_toasts: Vec::new(),
     };
+    if col.has_deep_core_boring() {
+        col.tools.unlock_tier(crate::sim::tools::TIER4);
+    }
     // Version 1 stores heights and tunnel floors, not occupancy bits. Rebuild
     // the same deterministic 3D cavities without changing the save schema.
     let tunnel_floors: Vec<(crate::voxel::TileCoord, u8)> = col
@@ -643,6 +660,70 @@ mod tests {
         assert_eq!(default_save_path(), PathBuf::from("saves/colony_save.json"));
         let _ = Face::PosY;
         let _ = BotGenome::random_starter(1, 0);
+    }
+
+    #[test]
+    fn deep_mining_state_roundtrips() {
+        let mut c = Colony::new(1234);
+        let excavated = (c.core_tile, 3);
+        let lanterned = (crate::voxel::step_tile(c.core_tile, 1, 0), 6);
+        c.world.underground.overrides.insert(
+            excavated,
+            crate::voxel::UndergroundCell::Excavated { lantern: false },
+        );
+        c.world.underground.overrides.insert(
+            lanterned,
+            crate::voxel::UndergroundCell::Excavated { lantern: true },
+        );
+        c.stockpile
+            .add_deep(crate::sim::economy::DeepMineral::Uranium, 17);
+        c.tech.researched.push(crate::sim::tech::Tech::DeepCoreBoring);
+        c.tools.unlock_tier(crate::sim::tools::TIER4);
+
+        let path = temp_path("deep_mining_roundtrip");
+        save_colony(&c, &path).expect("save deep mining state");
+        let loaded = load_colony(&path).expect("load deep mining state");
+        let _ = std::fs::remove_file(path);
+
+        assert_eq!(loaded.world.underground.overrides, c.world.underground.overrides);
+        assert_eq!(loaded.world.underground_cell(excavated.0, excavated.1),
+            crate::voxel::UndergroundCell::Excavated { lantern: false });
+        assert_eq!(loaded.world.underground_cell(lanterned.0, lanterned.1),
+            crate::voxel::UndergroundCell::Excavated { lantern: true });
+        assert_eq!(loaded.stockpile.get_deep(crate::sim::economy::DeepMineral::Uranium), 17);
+        assert_eq!(loaded.tools.unlocked, crate::sim::tools::TIER4);
+        assert!(loaded.tech.researched.contains(&crate::sim::tech::Tech::DeepCoreBoring));
+    }
+
+    #[test]
+    fn legacy_deep_mining_fields_default_without_changing_strata() {
+        let c = Colony::new(5678);
+        let expected = World::new(c.seed);
+        let mut json = serde_json::to_value(ColonySnapshot::capture(&c)).expect("snapshot JSON");
+        let object = json.as_object_mut().expect("snapshot object");
+        object.remove("underground_overrides");
+        json["stockpile"]
+            .as_object_mut()
+            .expect("stockpile object")
+            .remove("deep_minerals");
+
+        let path = temp_path("legacy_deep_mining");
+        std::fs::write(&path, serde_json::to_vec(&json).expect("legacy JSON"))
+            .expect("write legacy snapshot");
+        let loaded = load_colony(&path).expect("load legacy snapshot");
+        let _ = std::fs::remove_file(path);
+
+        assert!(loaded.world.underground.overrides.is_empty());
+        assert!(loaded.stockpile.deep_minerals.is_empty());
+        for mineral in crate::sim::economy::DeepMineral::ALL {
+            assert_eq!(loaded.stockpile.get_deep(mineral), 0);
+        }
+        for depth in [1, 3, 6] {
+            assert_eq!(
+                loaded.world.underground_cell(c.core_tile, depth),
+                expected.underground_cell(c.core_tile, depth)
+            );
+        }
     }
 
     #[test]

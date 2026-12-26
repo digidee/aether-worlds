@@ -1,15 +1,18 @@
 //! M12 tool tiers & the Workshop. Bots auto-equip the highest crafted tier;
-//! all three picks are Workshop recipes reachable from ZERO resources
+//! all four picks are Workshop recipes reachable from ZERO resources
 //! (Wood -> Planks -> WoodPick -> ...). `TechTree` stays for spaceflight +
 //! civ score only — no tech catch-22 blocks the pick progression.
 
 use crate::sim::economy::Resource;
-use crate::voxel::block::{Block, TIER_HAND, TIER_IRON, TIER_STONE, TIER_UNMINABLE, TIER_WOOD};
+use crate::voxel::block::{
+    Block, TIER_AETHER, TIER_HAND, TIER_IRON, TIER_STONE, TIER_UNMINABLE, TIER_WOOD,
+};
 
 pub const TIER0: u8 = TIER_HAND; // BareHands (starting tool)
 pub const TIER1: u8 = TIER_WOOD; // WoodPick  (Workshop: 4 Planks)
 pub const TIER2: u8 = TIER_STONE; // StonePick (Workshop: 4 StoneBrick + 2 Planks)
 pub const TIER3: u8 = TIER_IRON; // IronPick  (Workshop: 4 IronIngot + 2 Planks)
+pub const TIER4: u8 = TIER_AETHER; // AetherBore (Deep Core Boring: 6 IronIngot + 2 AetherCell)
 
 pub fn tier_name(t: u8) -> &'static str {
     match t {
@@ -17,6 +20,7 @@ pub fn tier_name(t: u8) -> &'static str {
         TIER1 => "WoodPick",
         TIER2 => "StonePick",
         TIER3 => "IronPick",
+        TIER4 => "AetherBore",
         _ => "???",
     }
 }
@@ -38,6 +42,7 @@ impl Default for ToolInventory {
     }
 }
 
+#[allow(dead_code)]
 impl ToolInventory {
     /// Highest tier currently usable by bots.
     pub fn effective(&self) -> u8 {
@@ -49,12 +54,28 @@ impl ToolInventory {
         b.min_tool_tier() != TIER_UNMINABLE && t >= b.min_tool_tier()
     }
 
+    pub fn can_mine_at_depth(t: u8, b: Block, depth: u8) -> bool {
+        b.min_tool_tier_at_depth(depth) != TIER_UNMINABLE
+            && t >= b.min_tool_tier_at_depth(depth)
+    }
+
     /// Multi-tick mining effort for `tier` vs `block`: base hardness minus
     /// one tick per tier of tool overkill, floored at 1 tick.
     pub fn mining_duration(t: u8, b: Block) -> u8 {
         let base = b.mining_ticks();
         let req = b.min_tool_tier();
         base.saturating_sub(t.saturating_sub(req)).max(1)
+    }
+
+    pub fn mining_duration_at_depth(t: u8, b: Block, depth: u8) -> u8 {
+        let base = b.mining_ticks();
+        let req = b.min_tool_tier_at_depth(depth);
+        base.saturating_sub(t.saturating_sub(req)).max(1)
+    }
+
+    /// Unlock through Tier 4 without lowering an existing higher cap.
+    pub fn unlock_tier(&mut self, tier: u8) {
+        self.unlocked = self.unlocked.max(tier.min(TIER4));
     }
 
     /// Workshop recipe for the NEXT tier (crafted+1 ..= unlocked); None when
@@ -80,6 +101,7 @@ pub fn recipe_for(tier: u8) -> Vec<(Resource, u32)> {
         TIER1 => vec![(Resource::Planks, 4)],
         TIER2 => vec![(Resource::StoneBrick, 4), (Resource::Planks, 2)],
         TIER3 => vec![(Resource::IronIngot, 4), (Resource::Planks, 2)],
+        TIER4 => vec![(Resource::IronIngot, 6), (Resource::AetherCell, 2)],
         _ => vec![],
     }
 }
@@ -115,6 +137,41 @@ mod tests {
         let (tier, recipe) = inv.next_recipe().expect("T1 recipe");
         assert_eq!(tier, TIER1);
         assert_eq!(recipe, vec![(Resource::Planks, 4)]);
+    }
+
+    #[test]
+    fn aether_bore_recipe_and_depth_gating() {
+        assert_eq!(tier_name(TIER4), "AetherBore");
+        assert_eq!(
+            recipe_for(TIER4),
+            vec![(Resource::IronIngot, 6), (Resource::AetherCell, 2)]
+        );
+        let mut inv = ToolInventory::default();
+        assert_eq!(inv.unlocked, TIER3);
+        inv.unlock_tier(TIER4);
+        inv.unlock_tier(255);
+        assert_eq!(inv.unlocked, TIER4);
+        inv.crafted = TIER3;
+        assert_eq!(inv.next_recipe(), Some((TIER4, recipe_for(TIER4))));
+        assert!(inv.craft(TIER4));
+
+        assert!(ToolInventory::can_mine_at_depth(TIER1, Block::Coal, 1));
+        assert!(ToolInventory::can_mine_at_depth(TIER1, Block::CopperOre, 2));
+        assert!(!ToolInventory::can_mine_at_depth(TIER1, Block::Quartz, 3));
+        assert!(ToolInventory::can_mine_at_depth(TIER2, Block::Quartz, 4));
+        assert!(!ToolInventory::can_mine_at_depth(TIER2, Block::TitaniumOre, 5));
+        assert!(ToolInventory::can_mine_at_depth(TIER3, Block::Obsidian, 6));
+        assert!(!ToolInventory::can_mine_at_depth(TIER3, Block::Uranium, 6));
+        assert!(ToolInventory::can_mine_at_depth(TIER4, Block::Uranium, 6));
+        assert!(ToolInventory::can_mine_at_depth(TIER4, Block::Coal, 3));
+        assert!(ToolInventory::can_mine_at_depth(TIER3, Block::AetherCore, 0));
+        assert!(!ToolInventory::can_mine_at_depth(TIER3, Block::AetherCore, 6));
+        assert!(ToolInventory::can_mine_at_depth(TIER4, Block::AetherCore, 6));
+
+        assert_eq!(ToolInventory::mining_duration_at_depth(TIER3, Block::AetherCore, 0), 11);
+        assert_eq!(ToolInventory::mining_duration_at_depth(TIER3, Block::AetherCore, 6), 11);
+        assert_eq!(ToolInventory::mining_duration_at_depth(TIER4, Block::AetherCore, 6), 11);
+        assert_eq!(ToolInventory::mining_duration_at_depth(TIER4, Block::Uranium, 6), 14);
     }
 
     #[test]

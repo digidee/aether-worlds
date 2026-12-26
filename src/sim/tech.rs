@@ -1,8 +1,7 @@
-//! Tech tree: 6 crisp single-planet mastery technologies — Metallurgy →
-//! Logistics → BioEngineering → AetherPower → PlanetaryUnity → M21 Age V
-//! capstone OrbitalRocketry (Launchpad & 4-stage Colony Starship program).
-//! ResearchLabs generate Science; research is sequential (each node
-//! requires its predecessor).
+//! Tech tree: Metallurgy → Logistics → BioEngineering → AetherPower →
+//! PlanetaryUnity → OrbitalRocketry → DeepCoreBoring.
+//! ResearchLabs generate Science; `add_science` follows the sequential path,
+//! while `try_research` permits any valid node once its prereq is complete.
 
 use std::collections::HashMap;
 
@@ -22,16 +21,18 @@ pub enum Tech {
     /// Starship assembly (stages are physical `BlueprintKind::RocketStage`
     /// builds stacked on the completed launchpad tile).
     OrbitalRocketry,
+    DeepCoreBoring,
 }
 
 impl Tech {
-    pub const ORDER: [Tech; 6] = [
+    pub const ORDER: [Tech; 7] = [
         Tech::Metallurgy,
         Tech::Logistics,
         Tech::BioEngineering,
         Tech::AetherPower,
         Tech::PlanetaryUnity,
         Tech::OrbitalRocketry,
+        Tech::DeepCoreBoring,
     ];
 
     pub fn name(self) -> &'static str {
@@ -42,6 +43,7 @@ impl Tech {
             Tech::AetherPower => "Aether Power",
             Tech::PlanetaryUnity => "Planetary Unity",
             Tech::OrbitalRocketry => "Orbital Rocketry",
+            Tech::DeepCoreBoring => "Deep Core Boring",
         }
     }
 
@@ -55,6 +57,7 @@ impl Tech {
             Tech::AetherPower => 650,
             Tech::PlanetaryUnity => 1_100,
             Tech::OrbitalRocketry => 1_650,
+            Tech::DeepCoreBoring => 900,
         }
     }
 
@@ -66,6 +69,7 @@ impl Tech {
             Tech::AetherPower => Some(Tech::BioEngineering),
             Tech::PlanetaryUnity => Some(Tech::AetherPower),
             Tech::OrbitalRocketry => Some(Tech::PlanetaryUnity),
+            Tech::DeepCoreBoring => Some(Tech::AetherPower),
         }
     }
 
@@ -78,6 +82,7 @@ impl Tech {
             Tech::AetherPower => "High-density Aether Cell energy systems",
             Tech::PlanetaryUnity => "Multi-city planetary civilization mastery",
             Tech::OrbitalRocketry => "Launchpad & 4-stage Colony Starship assembly",
+            Tech::DeepCoreBoring => "Tier 4 AetherBore drill & planetary core tunneling",
         }
     }
 
@@ -91,6 +96,7 @@ impl Tech {
             Tech::AetherPower => &["AetherCell", "CrystalStorage"],
             Tech::PlanetaryUnity => &["Multi-city mastery"],
             Tech::OrbitalRocketry => &["Launchpad", "Colony Starship"],
+            Tech::DeepCoreBoring => &["AetherBore", "CoreTunnel"],
         }
     }
 
@@ -104,6 +110,7 @@ impl Tech {
             Tech::Logistics | Tech::BioEngineering => 3,
             Tech::AetherPower | Tech::PlanetaryUnity => 4,
             Tech::OrbitalRocketry => 5,
+            Tech::DeepCoreBoring => 4,
         }
     }
 }
@@ -119,6 +126,7 @@ pub fn current_age(colony: &Colony) -> (u8, &'static str) {
     }
     if researched(Tech::AetherPower)
         || researched(Tech::PlanetaryUnity)
+        || researched(Tech::DeepCoreBoring)
         || built(Building::AetherRefinery)
     {
         return (4, "IV - Aether & Orbital Tech");
@@ -152,19 +160,30 @@ impl TechTree {
         t.prereq().is_none_or(|p| self.researched.contains(&p))
     }
 
+    /// Research a specific node when it is new, its prereq is complete, and
+    /// the science bank covers its cost.
+    pub fn try_research(&mut self, tech: Tech) -> bool {
+        if self.researched.contains(&tech) || !self.prereq_done(tech) {
+            return false;
+        }
+        if self.progress < tech.cost() {
+            return false;
+        }
+        self.progress -= tech.cost();
+        self.researched.push(tech);
+        true
+    }
+
     /// Bank science; auto-researches while affordable (sequential order).
     /// Returns nodes completed this call.
     pub fn add_science(&mut self, n: u32) -> Vec<Tech> {
         self.progress += n;
         let mut done = Vec::new();
-        while let Some(t) = self.next() {
-            if self.progress >= t.cost() {
-                self.progress -= t.cost();
-                self.researched.push(t);
-                done.push(t);
-            } else {
+        while let Some(tech) = self.next() {
+            if !self.try_research(tech) {
                 break;
             }
+            done.push(tech);
         }
         done
     }
@@ -203,19 +222,36 @@ mod tests {
         assert_eq!(tt.next(), Some(Tech::AetherPower));
         tt.add_science(Tech::AetherPower.cost() + Tech::PlanetaryUnity.cost());
         assert_eq!(tt.researched.len(), 5);
-        // M21: Age V capstone OrbitalRocketry completes the 6-tech ladder.
+        // M21: Age V capstone OrbitalRocketry keeps the original path intact.
         assert_eq!(tt.next(), Some(Tech::OrbitalRocketry));
         let done = tt.add_science(Tech::OrbitalRocketry.cost());
         assert_eq!(done, vec![Tech::OrbitalRocketry]);
         assert_eq!(tt.researched.len(), 6);
+        // Phase 1 deep mining follows OrbitalRocketry without reordering it.
+        assert_eq!(Tech::ORDER[6], Tech::DeepCoreBoring);
+        assert_eq!(Tech::DeepCoreBoring.name(), "Deep Core Boring");
+        assert_eq!(Tech::DeepCoreBoring.cost(), 900);
+        assert_eq!(Tech::OrbitalRocketry.cost(), 1_650);
+        assert_eq!(Tech::DeepCoreBoring.description(), "Tier 4 AetherBore drill & planetary core tunneling");
+        assert_eq!(Tech::DeepCoreBoring.unlocks(), &["AetherBore", "CoreTunnel"]);
+        assert_eq!(tt.next(), Some(Tech::DeepCoreBoring));
+        tt.progress = Tech::DeepCoreBoring.cost() - 1;
+        assert!(!tt.try_research(Tech::DeepCoreBoring));
+        tt.progress = Tech::DeepCoreBoring.cost();
+        assert!(tt.try_research(Tech::DeepCoreBoring));
+        assert_eq!(tt.researched.len(), 7);
+        assert!(!tt.try_research(Tech::DeepCoreBoring));
         assert_eq!(tt.next(), None);
         assert!(tt.has_unlock("StoneBrick"));
         assert!(tt.has_unlock("AetherCell"));
         assert!(tt.has_unlock("Launchpad"));
         assert!(tt.has_unlock("Colony Starship"));
-        // M21 age helper.
+        assert!(tt.has_unlock("AetherBore"));
+        assert!(tt.has_unlock("CoreTunnel"));
+        // M21 age helper, including DeepCoreBoring's standalone age.
         assert_eq!(Tech::Metallurgy.age(), 2);
         assert_eq!(Tech::OrbitalRocketry.age(), 5);
+        assert_eq!(Tech::DeepCoreBoring.age(), 4);
     }
 
     #[test]
@@ -227,5 +263,22 @@ mod tests {
         assert_eq!(tt.next(), Some(Tech::Logistics));
         // Logistics blocked until Metallurgy.
         assert_eq!(Tech::Logistics.prereq(), Some(Tech::Metallurgy));
+
+        // Deep Core Boring can bypass the later sequential nodes once AetherPower is done.
+        let mut tt = TechTree {
+            researched: vec![Tech::Metallurgy, Tech::Logistics, Tech::BioEngineering, Tech::AetherPower],
+            progress: Tech::DeepCoreBoring.cost(),
+        };
+        assert_eq!(Tech::DeepCoreBoring.prereq(), Some(Tech::AetherPower));
+        assert!(tt.try_research(Tech::DeepCoreBoring));
+        assert_eq!(tt.progress, 0);
+        assert!(tt.researched.contains(&Tech::DeepCoreBoring));
+
+        let mut locked = TechTree {
+            researched: Tech::ORDER[..4].to_vec(),
+            progress: u32::MAX,
+        };
+        locked.researched.pop();
+        assert!(!locked.try_research(Tech::DeepCoreBoring));
     }
 }

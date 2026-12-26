@@ -942,6 +942,26 @@ impl Colony {
         self.exotics.iter().sum()
     }
 
+    pub fn dyson_node_deep_booster(&self) -> Option<Vec<(economy::DeepMineral, u32)>> {
+        if self.stockpile.has_deep(economy::DeepMineral::Titanium, 2)
+            && self.stockpile.has_deep(economy::DeepMineral::Uranium, 1)
+        {
+            Some(vec![
+                (economy::DeepMineral::Titanium, 2),
+                (economy::DeepMineral::Uranium, 1),
+            ])
+        } else if self.stockpile.has_deep(economy::DeepMineral::Quartz, 2)
+            && self.stockpile.has_deep(economy::DeepMineral::Uranium, 1)
+        {
+            Some(vec![
+                (economy::DeepMineral::Quartz, 2),
+                (economy::DeepMineral::Uranium, 1),
+            ])
+        } else {
+            None
+        }
+    }
+
     pub fn can_build_dyson_node(&self) -> Result<(), String> {
         if self.dyson_nodes >= Self::DYSON_MAX_NODES {
             return Err("Aether Dyson Ring complete (24/24)".to_string());
@@ -960,7 +980,10 @@ impl Colony {
         let discounted = self.exotics.iter().any(|&n| n > 0)
             && self.stockpile.has(Resource::IronIngot, 3)
             && self.stockpile.has(Resource::AetherCell, 2);
-        if !regular && !discounted {
+        let deep_boosted = self.dyson_node_deep_booster().is_some()
+            && self.stockpile.has(Resource::IronIngot, 3)
+            && self.stockpile.has(Resource::AetherCell, 2);
+        if !regular && !discounted && !deep_boosted {
             return Err(actions::resource_shortfall(self, &Self::DYSON_NODE_COST)
                 .unwrap_or_else(|| "Missing exotic Dyson construction materials".to_string()));
         }
@@ -972,11 +995,18 @@ impl Colony {
         let discounted = self.exotics.iter().position(|&n| n > 0).is_some()
             && self.stockpile.has(Resource::IronIngot, 3)
             && self.stockpile.has(Resource::AetherCell, 2);
+        let deep_boost = self.dyson_node_deep_booster();
         if discounted {
             self.stockpile.remove(Resource::IronIngot, 3);
             self.stockpile.remove(Resource::AetherCell, 2);
             let exotic = self.exotics.iter_mut().find(|&&mut n| n > 0).expect("exotic present");
             *exotic -= 1;
+        } else if let Some(deep) = deep_boost {
+            self.stockpile.remove(Resource::IronIngot, 3);
+            self.stockpile.remove(Resource::AetherCell, 2);
+            for &(mineral, amount) in &deep {
+                self.stockpile.remove_deep(mineral, amount);
+            }
         } else {
             for &(resource, amount) in &Self::DYSON_NODE_COST {
                 self.stockpile.remove(resource, amount);
@@ -1719,6 +1749,35 @@ impl Colony {
         self.tech.researched.contains(&Tech::OrbitalRocketry)
     }
 
+    pub fn has_deep_core_boring(&self) -> bool {
+        self.tech.researched.contains(&Tech::DeepCoreBoring)
+    }
+
+    pub fn mine_underground(
+        &mut self,
+        tile: TileCoord,
+        depth: u8,
+    ) -> Result<crate::voxel::block::Block, crate::voxel::UndergroundMineError> {
+        let block = self
+            .world
+            .excavate_underground(tile, depth, self.tools.effective())?;
+        if let Some(resource) = block.yields() {
+            let amount = if depth == 6 && block == crate::voxel::block::Block::AetherCore {
+                2
+            } else {
+                1
+            };
+            self.stockpile.add(resource, amount);
+        }
+        if let Some(mineral) = block.deep_mineral() {
+            self.stockpile.add_deep(mineral, 1);
+        }
+        self.mined_total += 1;
+        self.mineral_mined_total += 1;
+        self.last_mine_tick = self.tick_count;
+        Ok(block)
+    }
+
     /// M21: `(stage, progress_frac 0..=1)` of the starship assembly
     /// blueprint currently queued — stage 1 = the Launchpad foundation
     /// (`Build { Launchpad }`), 2..=4 = `RocketStage` stages.
@@ -1796,11 +1855,52 @@ impl Colony {
         Some(self.starship_stage + 1)
     }
 
-    /// M21: can the stockpile pay `rocket_stage_cost(stage)` upfront?
+    #[allow(clippy::type_complexity)]
+    pub fn starship_stage_effective_cost(
+        &self,
+        stage: u8,
+    ) -> (
+        Vec<(Resource, u32)>,
+        Vec<(economy::DeepMineral, u32)>,
+        f32,
+    ) {
+        let mut surface: Vec<(Resource, u32)> = rocket_stage_cost(stage).to_vec();
+        let mut deep = Vec::new();
+        if self.stockpile.has_deep(economy::DeepMineral::Titanium, 2)
+            && surface.iter().any(|(resource, _)| *resource == Resource::IronIngot)
+        {
+            for (resource, amount) in &mut surface {
+                if *resource == Resource::IronIngot {
+                    *amount = (*amount / 2).max(1);
+                }
+            }
+            deep.push((economy::DeepMineral::Titanium, 2));
+        }
+        if self.stockpile.has_deep(economy::DeepMineral::Quartz, 2) {
+            let resource = if surface.iter().any(|(r, _)| *r == Resource::StoneBrick) {
+                Resource::StoneBrick
+            } else {
+                Resource::Planks
+            };
+            if let Some((_, amount)) = surface.iter_mut().find(|(r, _)| *r == resource) {
+                *amount = (*amount / 2).max(1);
+                deep.push((economy::DeepMineral::Quartz, 2));
+            }
+        }
+        let initial_progress = if self.stockpile.has_deep(economy::DeepMineral::Uranium, 1) {
+            deep.push((economy::DeepMineral::Uranium, 1));
+            0.35
+        } else {
+            0.0
+        };
+        (surface, deep, initial_progress)
+    }
+
+    /// M21: can the stockpile pay the effective starship stage cost upfront?
     pub fn can_afford_rocket_stage(&self, stage: u8) -> bool {
-        rocket_stage_cost(stage)
-            .iter()
-            .all(|&(r, n)| self.stockpile.has(r, n))
+        let (surface, deep, _) = self.starship_stage_effective_cost(stage);
+        surface.iter().all(|&(r, n)| self.stockpile.has(r, n))
+            && deep.iter().all(|&(m, n)| self.stockpile.has_deep(m, n))
     }
 
     /// M21: queue the NEXT starship stage on the launchpad tile — paid
@@ -1820,8 +1920,9 @@ impl Colony {
         if !(2..=4).contains(&stage) {
             return Err(format!("Invalid starship stage {stage}"));
         }
+        let (surface_cost, deep_cost, initial_progress) = self.starship_stage_effective_cost(stage);
         if !self.can_afford_rocket_stage(stage) {
-            let missing: Vec<String> = rocket_stage_cost(stage)
+            let missing: Vec<String> = surface_cost
                 .iter()
                 .filter(|(r, n)| self.stockpile.get(*r) < *n)
                 .map(|(r, n)| format!("{} {}/{}", r.name(), self.stockpile.get(*r), n))
@@ -1831,13 +1932,16 @@ impl Colony {
                 missing.join(", ")
             ));
         }
-        for &(r, n) in rocket_stage_cost(stage) {
+        for &(r, n) in &surface_cost {
             self.stockpile.remove(r, n);
+        }
+        for &(m, n) in &deep_cost {
+            self.stockpile.remove_deep(m, n);
         }
         self.blueprints.push(Blueprint {
             tile: pad,
             kind: BlueprintKind::RocketStage { stage },
-            progress: 0.0,
+            progress: initial_progress,
         });
         self.sculpt_epoch += 1;
         Ok(stage)
@@ -2685,6 +2789,11 @@ impl Colony {
         } else {
             gain
         };
+        let gain = if gain > 0 && self.stockpile.has_deep(economy::DeepMineral::Quartz, 4) {
+            gain + (gain * 15).div_ceil(100)
+        } else {
+            gain
+        };
         if gain > 0 {
             self.add_research_science(gain);
         }
@@ -2709,6 +2818,9 @@ impl Colony {
     fn add_research_science(&mut self, amount: u32) {
         for _ in self.tech.add_science(amount) {
             self.spawn_celebration(self.core_tile, [0.45, 0.92, 1.0]);
+        }
+        if self.has_deep_core_boring() {
+            self.tools.unlock_tier(tools::TIER4);
         }
     }
 
@@ -3931,6 +4043,9 @@ impl Colony {
     /// Workshop: auto-craft the next tool tier (WoodPick -> StonePick ->
     /// IronPick) whenever the refined ingredients are affordable.
     fn workshop_tick(&mut self) {
+        if self.has_deep_core_boring() {
+            self.tools.unlock_tier(tools::TIER4);
+        }
         let has_workshop = self
             .buildings
             .iter()
@@ -3940,6 +4055,10 @@ impl Colony {
         }
         if let Some((tier, recipe)) = self.tools.next_recipe()
             && self.tools.craft(tier)
+            && (tier != tools::TIER4
+                || !self.has_orbital_rocketry()
+                || self.starship_stage >= 4
+                || self.stockpile.has(Resource::IronIngot, 14))
             && recipe.iter().all(|(r, n)| self.stockpile.has(*r, *n))
         {
             for (r, n) in &recipe {
@@ -3971,7 +4090,9 @@ pub fn standable_near(world: &World, around: TileCoord, radius: i32) -> Option<T
 
 #[cfg(test)]
 mod tests {
+    use crate::sim::economy::DeepMineral;
     use crate::voxel::block::Block;
+    use crate::voxel::Face;
     use super::*;
 
     fn god_power_fixture() -> Colony {
@@ -6028,9 +6149,9 @@ mod tests {
         let mut c = Colony::new(11);
         // Monotonic readiness trace (0% -> 100%); boot = 0%.
         let mut readiness = vec![CivScore::compute(&c).rocket_readiness_pct];
-        // Age V: research the FULL 6-tech ladder.
+        // Age V: research the FULL 7-tech ladder.
         let done = c.tech.add_science(10_000);
-        assert_eq!(done.len(), 6, "full tech ladder");
+        assert_eq!(done.len(), 7, "full tech ladder");
         assert!(c.has_orbital_rocketry());
         // Stock the space-program materials.
         c.stockpile.add(Resource::StoneBrick, 60);
@@ -6727,5 +6848,159 @@ mod tests {
         assert_eq!(colony.stockpile.get(Resource::IronIngot), 0);
         let hybrid = colony.bots.iter().find(|b| b.id == new_id).expect("hybrid present");
         assert!(hybrid.generation >= 2);
+    }
+
+    #[test]
+    fn deep_core_boring_unlocks_and_crafts_aether_bore() {
+        let mut colony = Colony::new(811);
+        colony.tech.researched.push(Tech::DeepCoreBoring);
+        colony.tools.crafted = tools::TIER3;
+        colony.buildings.push(Placed {
+            kind: Building::Workshop,
+            tile: step_tile(colony.core_tile, 3, 0),
+        });
+        colony.stockpile.add(Resource::IronIngot, 6);
+        colony.stockpile.add(Resource::AetherCell, 2);
+
+        colony.workshop_tick();
+
+        assert_eq!(colony.tools.unlocked, tools::TIER4);
+        assert_eq!(colony.tools.crafted, tools::TIER4);
+        assert_eq!(colony.tools.effective(), tools::TIER4);
+        assert_eq!(colony.stockpile.get(Resource::IronIngot), 0);
+        assert_eq!(colony.stockpile.get(Resource::AetherCell), 0);
+    }
+
+    #[test]
+    fn underground_mining_enforces_tiers_and_deposits_yields() {
+        let mut colony = Colony::new(812);
+        colony.tools.unlock_tier(tools::TIER4);
+        let cases = [
+            (1, Block::Coal, tools::TIER1),
+            (2, Block::CopperOre, tools::TIER1),
+            (3, Block::IronOre, tools::TIER2),
+            (4, Block::Quartz, tools::TIER2),
+            (5, Block::TitaniumOre, tools::TIER3),
+            (6, Block::AetherCore, tools::TIER4),
+        ];
+        for (depth, block, tier) in cases {
+            let tile = TileCoord::new(Face::PosY, depth as u32, 10);
+            colony.world.underground.overrides.insert(
+                (tile, depth),
+                crate::voxel::UndergroundCell::Solid(block),
+            );
+            colony.tools.crafted = tier - 1;
+            assert!(matches!(
+                colony.mine_underground(tile, depth),
+                Err(crate::voxel::UndergroundMineError::ToolTierTooLow { .. })
+            ));
+            colony.tools.crafted = tier;
+            assert_eq!(colony.mine_underground(tile, depth), Ok(block));
+        }
+        assert_eq!(colony.stockpile.get(Resource::IronOre), 1);
+        assert_eq!(colony.stockpile.get(Resource::AetherCrystal), 2);
+        assert_eq!(colony.stockpile.get_deep(DeepMineral::Coal), 1);
+        assert_eq!(colony.stockpile.get_deep(DeepMineral::Copper), 1);
+        assert_eq!(colony.stockpile.get_deep(DeepMineral::Quartz), 1);
+        assert_eq!(colony.stockpile.get_deep(DeepMineral::Titanium), 1);
+
+        let uranium_tile = TileCoord::new(Face::NegY, 1, 1);
+        colony.world.underground.overrides.insert(
+            (uranium_tile, 6),
+            crate::voxel::UndergroundCell::Solid(Block::Uranium),
+        );
+        colony.tools.crafted = tools::TIER3;
+        assert!(colony.mine_underground(uranium_tile, 6).is_err());
+        colony.tools.crafted = tools::TIER4;
+        assert_eq!(colony.mine_underground(uranium_tile, 6), Ok(Block::Uranium));
+        assert_eq!(colony.stockpile.get_deep(DeepMineral::Uranium), 1);
+    }
+
+    #[test]
+    fn starship_deep_boosters_discount_surface_and_precharge() {
+        let mut baseline = Colony::new(813);
+        baseline.buildings.push(Placed {
+            kind: Building::Launchpad,
+            tile: step_tile(baseline.core_tile, 3, 0),
+        });
+        baseline.starship_stage = 1;
+        baseline.stockpile.add(Resource::Planks, 8);
+        baseline.stockpile.add(Resource::IronIngot, 8);
+        let (surface, deep, progress) = baseline.starship_stage_effective_cost(2);
+        assert_eq!(surface, rocket_stage_cost(2));
+        assert!(deep.is_empty());
+        assert_eq!(progress, 0.0);
+        baseline.queue_rocket_stage().expect("baseline stage");
+        assert_eq!(baseline.blueprints[0].progress, 0.0);
+
+        let mut boosted = Colony::new(813);
+        boosted.buildings.push(Placed {
+            kind: Building::Launchpad,
+            tile: step_tile(boosted.core_tile, 3, 0),
+        });
+        boosted.starship_stage = 1;
+        boosted.stockpile.add(Resource::Planks, 8);
+        boosted.stockpile.add(Resource::IronIngot, 8);
+        boosted.stockpile.add_deep(DeepMineral::Titanium, 2);
+        boosted.stockpile.add_deep(DeepMineral::Quartz, 2);
+        boosted.stockpile.add_deep(DeepMineral::Uranium, 1);
+        let (surface, deep, progress) = boosted.starship_stage_effective_cost(2);
+        assert_eq!(
+            surface,
+            vec![(Resource::Planks, 4), (Resource::IronIngot, 4)]
+        );
+        assert_eq!(deep.len(), 3);
+        assert!((progress - 0.35).abs() < f32::EPSILON);
+        boosted.queue_rocket_stage().expect("boosted stage");
+        assert_eq!(boosted.stockpile.get(Resource::Planks), 4);
+        assert_eq!(boosted.stockpile.get(Resource::IronIngot), 4);
+        assert_eq!(boosted.stockpile.total_deep(), 0);
+        assert!((boosted.blueprints[0].progress - 0.35).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn dyson_deep_boosters_halve_surface_cost() {
+        let mut baseline = Colony::new(814);
+        baseline.planet_index = 2;
+        baseline.stockpile.add(Resource::IronIngot, 6);
+        baseline.stockpile.add(Resource::AetherCell, 4);
+        baseline.build_dyson_node().expect("baseline Dyson Node");
+        assert_eq!(baseline.stockpile.get(Resource::IronIngot), 0);
+        assert_eq!(baseline.stockpile.get(Resource::AetherCell), 0);
+
+        for mineral in [DeepMineral::Titanium, DeepMineral::Quartz] {
+            let mut boosted = Colony::new(814);
+            boosted.planet_index = 2;
+            boosted.stockpile.add(Resource::IronIngot, 3);
+            boosted.stockpile.add(Resource::AetherCell, 2);
+            boosted.stockpile.add_deep(mineral, 2);
+            boosted.stockpile.add_deep(DeepMineral::Uranium, 1);
+            boosted.build_dyson_node().expect("boosted Dyson Node");
+            assert_eq!(boosted.stockpile.get(Resource::IronIngot), 0);
+            assert_eq!(boosted.stockpile.get(Resource::AetherCell), 0);
+            assert_eq!(boosted.stockpile.total_deep(), 0);
+        }
+    }
+
+    #[test]
+    fn quartz_boosts_lab_science() {
+        let mut baseline = Colony::new(815);
+        baseline.bots.clear();
+        baseline.buildings.push(Placed {
+            kind: Building::ResearchLab,
+            tile: step_tile(baseline.core_tile, 3, 0),
+        });
+        baseline.science_tick();
+        assert_eq!(baseline.tech.progress, 1);
+
+        let mut boosted = Colony::new(815);
+        boosted.bots.clear();
+        boosted.buildings.push(Placed {
+            kind: Building::ResearchLab,
+            tile: step_tile(boosted.core_tile, 3, 0),
+        });
+        boosted.stockpile.add_deep(DeepMineral::Quartz, 4);
+        boosted.science_tick();
+        assert_eq!(boosted.tech.progress, 2);
     }
 }

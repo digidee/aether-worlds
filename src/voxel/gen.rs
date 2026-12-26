@@ -50,6 +50,155 @@ pub fn cell_hash(seed: u64, x: u64, y: u64, z: u64) -> u64 {
     h
 }
 
+/// Allocation-free value noise on the integer lattice. Sampling a sphere
+/// direction makes opposite cube-face edge positions agree exactly.
+pub fn value_noise_3d(seed: u64, p: [f64; 3]) -> f64 {
+    let x = p[0].floor();
+    let y = p[1].floor();
+    let z = p[2].floor();
+    let f = [p[0] - x, p[1] - y, p[2] - z];
+    let s = [
+        f[0] * f[0] * (3.0 - 2.0 * f[0]),
+        f[1] * f[1] * (3.0 - 2.0 * f[1]),
+        f[2] * f[2] * (3.0 - 2.0 * f[2]),
+    ];
+    let corner = |dx: i64, dy: i64, dz: i64| {
+        cell_hash(
+            seed,
+            (x as i64 + dx) as u64,
+            (y as i64 + dy) as u64,
+            (z as i64 + dz) as u64,
+        ) as f64
+            / (u64::MAX as f64)
+    };
+    let mut value = 0.0;
+    for dz in 0..=1 {
+        for dy in 0..=1 {
+            for dx in 0..=1 {
+                let weight = if dx == 0 { 1.0 - s[0] } else { s[0] }
+                    * if dy == 0 { 1.0 - s[1] } else { s[1] }
+                    * if dz == 0 { 1.0 - s[2] } else { s[2] };
+                value += corner(dx, dy, dz) * weight;
+            }
+        }
+    }
+    value.clamp(0.0, 1.0)
+}
+
+/// Deterministic, sparse underground strata sampled in spherical space.
+pub fn underground_block(seed: u64, theme: PlanetTheme, tile: TileCoord, depth: u8) -> Block {
+    if depth == 0 || depth > super::MAX_UNDERGROUND_DEPTH {
+        return Block::Bedrock;
+    }
+    let n = tile.normal();
+    let depth_offset = f64::from(depth) * 0.731;
+    let vein = value_noise_3d(
+        seed ^ 0xD3E5_0000,
+        [
+            f64::from(n.x) * 7.0 + depth_offset,
+            f64::from(n.y) * 7.0 + depth_offset,
+            f64::from(n.z) * 7.0 + depth_offset,
+        ],
+    );
+    let detail = value_noise_3d(
+        seed ^ 0x0AE_0000,
+        [
+            f64::from(n.x) * 19.0 - depth_offset,
+            f64::from(n.y) * 19.0 - depth_offset,
+            f64::from(n.z) * 19.0 - depth_offset,
+        ],
+    );
+    let kind_noise = value_noise_3d(
+        seed ^ 0xC17D_0000,
+        [
+            f64::from(n.x) * 31.0,
+            f64::from(n.y) * 31.0,
+            f64::from(n.z) * 31.0,
+        ],
+    );
+
+    match depth {
+        1 | 2 => {
+            let (coal_threshold, copper_threshold) = match theme {
+                PlanetTheme::Archipelago => (0.16, 0.32),
+                PlanetTheme::FrozenAlpine => (0.30, 0.14),
+                PlanetTheme::VolcanicIron => (0.26, 0.24),
+                PlanetTheme::Terran | PlanetTheme::AetherDesert => (0.16, 0.14),
+            };
+            let coal = vein < coal_threshold;
+            let copper = detail < copper_threshold;
+            match (coal, copper) {
+                (true, false) => Block::Coal,
+                (false, true) => Block::CopperOre,
+                (true, true) if kind_noise < 0.5 => Block::Coal,
+                (true, true) => Block::CopperOre,
+                (false, false) => Block::Stone,
+            }
+        }
+        3 | 4 => {
+            let (iron_threshold, quartz_threshold) = match theme {
+                PlanetTheme::VolcanicIron => (0.32, 0.13),
+                PlanetTheme::AetherDesert | PlanetTheme::FrozenAlpine => (0.16, 0.29),
+                PlanetTheme::Terran | PlanetTheme::Archipelago => (0.16, 0.13),
+            };
+            let iron = vein < iron_threshold;
+            let quartz = detail < quartz_threshold;
+            match (iron, quartz) {
+                (true, false) => Block::IronOre,
+                (false, true) => Block::Quartz,
+                (true, true) if kind_noise < 0.5 => Block::IronOre,
+                (true, true) => Block::Quartz,
+                (false, false) => Block::Stone,
+            }
+        }
+        5 => {
+            if detail < 0.025 {
+                Block::Uranium
+            } else {
+                let titanium_threshold = if matches!(
+                    theme,
+                    PlanetTheme::VolcanicIron | PlanetTheme::FrozenAlpine
+                ) {
+                    0.32
+                } else {
+                    0.16
+                };
+                if vein < titanium_threshold {
+                    Block::TitaniumOre
+                } else {
+                    Block::Obsidian
+                }
+            }
+        }
+        6 => {
+            let uranium_threshold = if theme == PlanetTheme::VolcanicIron {
+                0.13
+            } else {
+                0.07
+            };
+            let titanium_threshold = if theme == PlanetTheme::VolcanicIron {
+                0.34
+            } else {
+                0.18
+            };
+            if detail < uranium_threshold {
+                Block::Uranium
+            } else if kind_noise < if theme == PlanetTheme::AetherDesert {
+                0.24
+            } else {
+                0.07
+            } {
+                Block::AetherCore
+            } else if vein < titanium_threshold {
+                Block::TitaniumOre
+            } else {
+                Block::Obsidian
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
 /// Height-band surface palette (pure; used by `World::surface_block`).
 /// Ocean floor / beaches => Sand, lowlands => kind top, rocky hills =>
 /// kind sub, alpine => Snow (Obsidian on Volcanic).
@@ -950,6 +1099,104 @@ fn ensure_starter_solvability(world: &mut World, seed: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn underground_is_deterministic_on_every_face_depth_and_seed() {
+        for &seed in &[0, 1, u64::MAX] {
+            for &theme in &PlanetTheme::ALL {
+                for &face in &Face::ALL {
+                    let tile = TileCoord::new(face, 17, 43);
+                    for depth in 0..=7 {
+                        assert_eq!(
+                            underground_block(seed, theme, tile, depth),
+                            underground_block(seed, theme, tile, depth)
+                        );
+                    }
+                    assert_eq!(underground_block(seed, theme, tile, 0), Block::Bedrock);
+                    assert_eq!(underground_block(seed, theme, tile, 7), Block::Bedrock);
+                }
+            }
+        }
+        for point in [
+            [-2.75, -1.25, 0.5],
+            [0.0, 0.0, 0.0],
+            [3.2, -4.8, 7.1],
+        ] {
+            let a = value_noise_3d(42, point);
+            assert_eq!(a, value_noise_3d(42, point));
+            assert!((0.0..=1.0).contains(&a));
+        }
+    }
+
+    #[test]
+    fn underground_has_only_legal_blocks_and_tool_tiers() {
+        for &theme in &PlanetTheme::ALL {
+            for &face in &Face::ALL {
+                for u in (0..64).step_by(7) {
+                    for v in (0..64).step_by(11) {
+                        let tile = TileCoord::new(face, u, v);
+                        for depth in 1..=6 {
+                            let block = underground_block(91, theme, tile, depth);
+                            let legal = match depth {
+                                1 | 2 => matches!(
+                                    block,
+                                    Block::Stone | Block::Coal | Block::CopperOre
+                                ),
+                                3 | 4 => matches!(block, Block::Stone | Block::IronOre | Block::Quartz),
+                                5 => matches!(block, Block::Obsidian | Block::TitaniumOre | Block::Uranium),
+                                6 => matches!(
+                                    block,
+                                    Block::Obsidian | Block::TitaniumOre | Block::Uranium | Block::AetherCore
+                                ),
+                                _ => unreachable!(),
+                            };
+                            assert!(legal, "{theme:?} {block:?} at depth {depth}");
+                            let expected_tier = match block {
+                                Block::Stone | Block::Coal | Block::CopperOre => 1,
+                                Block::IronOre | Block::Quartz => 2,
+                                Block::Obsidian | Block::TitaniumOre => 3,
+                                Block::Uranium | Block::AetherCore => 4,
+                                _ => unreachable!(),
+                            };
+                            assert_eq!(block.min_tool_tier_at_depth(depth), expected_tier);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn underground_biome_minerals_differ_from_terran() {
+        fn count(theme: PlanetTheme, depth: u8, kind: Block) -> usize {
+            let mut count = 0;
+            for &face in &Face::ALL {
+                for u in 0..64 {
+                    for v in 0..64 {
+                        count += usize::from(underground_block(
+                            2026, theme, TileCoord::new(face, u, v), depth,
+                        ) == kind);
+                    }
+                }
+            }
+            count
+        }
+        for (theme, depth, kind) in [
+            (PlanetTheme::VolcanicIron, 3, Block::IronOre),
+            (PlanetTheme::VolcanicIron, 5, Block::TitaniumOre),
+            (PlanetTheme::AetherDesert, 3, Block::Quartz),
+            (PlanetTheme::AetherDesert, 6, Block::AetherCore),
+            (PlanetTheme::Archipelago, 1, Block::CopperOre),
+        ] {
+            let terran = count(PlanetTheme::Terran, depth, kind);
+            let themed = count(theme, depth, kind);
+            assert!(terran > 0, "missing Terran {kind:?} at depth {depth}");
+            assert!(
+                themed > terran,
+                "{theme:?} {kind:?} at depth {depth}: {themed} <= Terran {terran}"
+            );
+        }
+    }
 
     fn mk(seed: u64) -> World {
         let mut w = World::new(seed);

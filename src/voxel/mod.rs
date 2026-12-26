@@ -39,6 +39,8 @@ pub const LAYER_H: f32 = 0.85;
 pub const SEA_LEVEL: u8 = 5;
 /// Maximum terrain height.
 pub const MAX_H: u8 = 14;
+/// Deepest generated underground stratum.
+pub const MAX_UNDERGROUND_DEPTH: u8 = 6;
 /// Chunks per face axis (4×4 chunks of 16×16 tiles per face = 96 chunks).
 pub const FACE_CHUNKS: u32 = 4;
 pub const CHUNK: u32 = 16;
@@ -530,6 +532,30 @@ pub struct SurfaceNode {
     pub kind: Block,
 }
 
+// ------------------------------------------------- underground strata
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum UndergroundCell {
+    Solid(Block),
+    Excavated { lantern: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UndergroundMineError {
+    InvalidDepth,
+    AlreadyExcavated,
+    Unmineable,
+    ToolTierTooLow { required: u8, have: u8 },
+}
+
+/// Sparse underground strata storage (depth 1..=MAX_UNDERGROUND_DEPTH).
+/// Unmodified cells are evaluated deterministically from `(seed, theme, tile, depth)`
+/// so memory and save footprint stay minimal until excavation begins.
+#[derive(Clone, Debug, Default)]
+pub struct UndergroundStrata {
+    pub overrides: HashMap<(TileCoord, u8), UndergroundCell>,
+}
+
 // ------------------------------------------------- world
 
 /// The 360° cube-sphere solid voxel world: per-tile surface heights, 3D
@@ -554,6 +580,8 @@ pub struct World {
     pub skip_wood_nodes: bool,
     /// Remove tunnel roof layers so carved corridors are visible from above.
     pub tunnel_cutaway: bool,
+    /// Sparse excavated underground cells and lantern states.
+    pub underground: UndergroundStrata,
     dirty_chunks: Vec<bool>,
 }
 
@@ -576,6 +604,7 @@ impl World {
             ocean_glow: 0.05,
             skip_wood_nodes: false,
             tunnel_cutaway: false,
+            underground: UndergroundStrata::default(),
             dirty_chunks: vec![true; CHUNK_COUNT],
         }
     }
@@ -790,6 +819,111 @@ impl World {
             *m.entry(n.kind).or_insert(0) += 1;
         }
         m
+    }
+
+    #[allow(dead_code)]
+    pub fn underground_cell(&self, t: TileCoord, depth: u8) -> UndergroundCell {
+        if depth == 0 || depth > MAX_UNDERGROUND_DEPTH {
+            return UndergroundCell::Solid(Block::Bedrock);
+        }
+        if let Some(&cell) = self.underground.overrides.get(&(t, depth)) {
+            return cell;
+        }
+        UndergroundCell::Solid(r#gen::underground_block(self.seed, self.theme, t, depth))
+    }
+
+    #[allow(dead_code)]
+    pub fn underground_block(&self, t: TileCoord, depth: u8) -> Block {
+        match self.underground_cell(t, depth) {
+            UndergroundCell::Solid(block) => block,
+            UndergroundCell::Excavated { .. } => Block::Air,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_underground_excavated(&self, t: TileCoord, depth: u8) -> bool {
+        matches!(
+            self.underground_cell(t, depth),
+            UndergroundCell::Excavated { .. }
+        )
+    }
+
+    pub fn excavate_underground(
+        &mut self,
+        t: TileCoord,
+        depth: u8,
+        tool_tier: u8,
+    ) -> Result<Block, UndergroundMineError> {
+        if depth == 0 || depth > MAX_UNDERGROUND_DEPTH {
+            return Err(UndergroundMineError::InvalidDepth);
+        }
+        match self.underground_cell(t, depth) {
+            UndergroundCell::Excavated { .. } => Err(UndergroundMineError::AlreadyExcavated),
+            UndergroundCell::Solid(block) => {
+                let required = block.min_tool_tier_at_depth(depth);
+                if required == crate::voxel::block::TIER_UNMINABLE {
+                    return Err(UndergroundMineError::Unmineable);
+                }
+                if tool_tier < required {
+                    return Err(UndergroundMineError::ToolTierTooLow {
+                        required,
+                        have: tool_tier,
+                    });
+                }
+                self.underground
+                    .overrides
+                    .insert((t, depth), UndergroundCell::Excavated { lantern: false });
+                self.mark_dirty(t);
+                Ok(block)
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_underground_lantern(
+        &mut self,
+        t: TileCoord,
+        depth: u8,
+        lantern: bool,
+    ) -> bool {
+        let key = (t, depth);
+        let Some(cell) = self.underground.overrides.get_mut(&key) else {
+            return false;
+        };
+        let UndergroundCell::Excavated { lantern: current } = cell else {
+            return false;
+        };
+        *current = lantern;
+        self.mark_dirty(t);
+        true
+    }
+
+    #[allow(dead_code)]
+    pub fn underground_excavated_count(&self) -> usize {
+        self.underground
+            .overrides
+            .values()
+            .filter(|cell| matches!(cell, UndergroundCell::Excavated { .. }))
+            .count()
+    }
+
+    #[allow(dead_code)]
+    pub fn underground_pos(t: TileCoord, depth: u8) -> Vec3 {
+        t.normal() * (PLANET_R - depth as f32 * LAYER_H * 2.0)
+    }
+
+    #[allow(dead_code)]
+    pub fn underground_census(&self, depth: u8) -> HashMap<Block, usize> {
+        let mut census = HashMap::new();
+        for &face in &Face::ALL {
+            for u in 0..FACE_N {
+                for v in 0..FACE_N {
+                    let block = self.underground_block(TileCoord::new(face, u, v), depth);
+                    *census.entry(block).or_insert(0) += 1;
+                }
+            }
+        }
+        census
     }
 }
 

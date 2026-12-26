@@ -1,14 +1,15 @@
 //! Voxel material enum + per-block properties (color, emissive, solidity,
 //! required tool tier, yielded resource). Strata layout is enforced by gen.rs.
 
-use crate::sim::economy::Resource;
+use crate::sim::economy::{DeepMineral, Resource};
 
 /// M12 tool tiers (see sim/tools.rs): BareHands=0, WoodPick=1, StonePick=2,
-/// IronPick=3. Each tier mines the resource one step above bare hands.
+/// IronPick=3, AetherBore=4. Each tier mines the resource one step above bare hands.
 pub const TIER_HAND: u8 = 0;
 pub const TIER_WOOD: u8 = 1;
 pub const TIER_STONE: u8 = 2;
 pub const TIER_IRON: u8 = 3;
+pub const TIER_AETHER: u8 = 4;
 /// Bedrock: unmineable by any tool.
 pub const TIER_UNMINABLE: u8 = u8::MAX;
 
@@ -191,15 +192,14 @@ impl Block {
             Block::Wood | Block::Leaves | Block::Grass | Block::Dirt | Block::Sand | Block::Snow => {
                 TIER_HAND
             }
-            // WoodPick tier: rock + frozen/molten surfaces.
-            Block::Stone | Block::Ice | Block::Lava => TIER_WOOD,
-            // StonePick tier: iron veins.
-            Block::IronOre => TIER_STONE,
-            // IronPick tier: aether crystals + obsidian.
-            Block::AetherCore | Block::Obsidian => TIER_IRON,
-            // Decorative ore variants (no longer scattered as harvest nodes).
-            Block::Coal | Block::CopperOre | Block::Quartz | Block::TitaniumOre
-            | Block::Uranium => TIER_WOOD,
+            // WoodPick tier: upper crust rock + frozen/molten surfaces.
+            Block::Stone | Block::Ice | Block::Lava | Block::Coal | Block::CopperOre => TIER_WOOD,
+            // StonePick tier: deep iron and quartz veins.
+            Block::IronOre | Block::Quartz => TIER_STONE,
+            // IronPick tier: aether crystals, titanium and obsidian.
+            Block::AetherCore | Block::TitaniumOre | Block::Obsidian => TIER_IRON,
+            // AetherBore tier: core uranium veins.
+            Block::Uranium => TIER_AETHER,
             Block::Bedrock => TIER_UNMINABLE,
         }
     }
@@ -212,7 +212,19 @@ impl Block {
             Block::Stone => 4,
             Block::IronOre => 7,
             Block::AetherCore => 11,
+            Block::Coal | Block::CopperOre => 5,
+            Block::Quartz => 8,
+            Block::TitaniumOre | Block::Obsidian => 11,
+            Block::Uranium => 14,
             _ => 2,
+        }
+    }
+
+    pub fn min_tool_tier_at_depth(self, depth: u8) -> u8 {
+        if depth >= 1 && matches!(self, Block::AetherCore | Block::Uranium) {
+            TIER_AETHER
+        } else {
+            self.min_tool_tier()
         }
     }
 
@@ -225,6 +237,19 @@ impl Block {
             Block::IronOre => Some(Resource::IronOre),
             Block::AetherCore => Some(Resource::AetherCrystal),
             _ => None, // Air, Water, Leaves, terrain, decorative ores, Bedrock
+        }
+    }
+
+    /// Deep excavation yield, kept separate from surface `Resource` yields.
+    pub fn deep_mineral(self) -> Option<DeepMineral> {
+        match self {
+            Block::Coal => Some(DeepMineral::Coal),
+            Block::CopperOre => Some(DeepMineral::Copper),
+            Block::Quartz => Some(DeepMineral::Quartz),
+            Block::TitaniumOre => Some(DeepMineral::Titanium),
+            Block::Obsidian => Some(DeepMineral::Obsidian),
+            Block::Uranium => Some(DeepMineral::Uranium),
+            _ => None,
         }
     }
 }
@@ -249,11 +274,15 @@ mod tests {
         // WoodPick mines rock.
         assert_eq!(Block::Stone.min_tool_tier(), TIER_WOOD);
         assert_eq!(Block::Ice.min_tool_tier(), TIER_WOOD);
-        // StonePick mines iron veins.
+        // StonePick mines iron and quartz.
         assert_eq!(Block::IronOre.min_tool_tier(), TIER_STONE);
-        // IronPick mines aether crystals.
+        assert_eq!(Block::Quartz.min_tool_tier(), TIER_STONE);
+        // IronPick mines aether crystals, titanium and obsidian.
         assert_eq!(Block::AetherCore.min_tool_tier(), TIER_IRON);
+        assert_eq!(Block::TitaniumOre.min_tool_tier(), TIER_IRON);
         assert_eq!(Block::Obsidian.min_tool_tier(), TIER_IRON);
+        // AetherBore mines core uranium.
+        assert_eq!(Block::Uranium.min_tool_tier(), TIER_AETHER);
         assert_eq!(Block::Bedrock.min_tool_tier(), TIER_UNMINABLE);
     }
 
@@ -263,6 +292,43 @@ mod tests {
         assert_eq!(Block::Stone.mining_ticks(), 4);
         assert_eq!(Block::IronOre.mining_ticks(), 7);
         assert_eq!(Block::AetherCore.mining_ticks(), 11);
+    }
+
+    #[test]
+    fn underground_tiers_and_deep_minerals() {
+        assert_eq!(TIER_AETHER, 4);
+        assert_eq!(Block::AetherCore.min_tool_tier(), TIER_IRON);
+        assert_eq!(Block::AetherCore.min_tool_tier_at_depth(0), TIER_IRON);
+        assert_eq!(Block::AetherCore.min_tool_tier_at_depth(1), TIER_AETHER);
+        assert_eq!(Block::Uranium.min_tool_tier_at_depth(0), TIER_AETHER);
+        assert_eq!(Block::Uranium.min_tool_tier_at_depth(6), TIER_AETHER);
+        assert_eq!(Block::Stone.min_tool_tier_at_depth(6), TIER_WOOD);
+        let cases = [
+            (Block::Coal, DeepMineral::Coal),
+            (Block::CopperOre, DeepMineral::Copper),
+            (Block::Quartz, DeepMineral::Quartz),
+            (Block::TitaniumOre, DeepMineral::Titanium),
+            (Block::Obsidian, DeepMineral::Obsidian),
+            (Block::Uranium, DeepMineral::Uranium),
+        ];
+        for (block, mineral) in cases {
+            assert_eq!(block.deep_mineral(), Some(mineral));
+        }
+        assert_eq!(Block::Stone.deep_mineral(), None);
+    }
+
+    #[test]
+    fn deep_mining_ticks_preserve_surface_hardness() {
+        assert_eq!(Block::Wood.mining_ticks(), 2);
+        assert_eq!(Block::Stone.mining_ticks(), 4);
+        assert_eq!(Block::IronOre.mining_ticks(), 7);
+        assert_eq!(Block::AetherCore.mining_ticks(), 11);
+        assert_eq!(Block::Coal.mining_ticks(), 5);
+        assert_eq!(Block::CopperOre.mining_ticks(), 5);
+        assert_eq!(Block::Quartz.mining_ticks(), 8);
+        assert_eq!(Block::TitaniumOre.mining_ticks(), 11);
+        assert_eq!(Block::Obsidian.mining_ticks(), 11);
+        assert_eq!(Block::Uranium.mining_ticks(), 14);
     }
 
     #[test]
