@@ -772,6 +772,67 @@ impl OptimalAgent {
             };
         }
 
+        // ---- 2d. Mid-game Deep Mining (1 MineShaft + 1 DeepMiner + dig zone)
+        //      once a thriving multi-city research economy has surplus Bricks
+        //      and Ingots: harvests Quartz (+15% science, 50% Brick discount),
+        //      Titanium (50% Ingot discount), and Uranium (35% stage precharge)
+        //      while staying weather-proof underground. ----
+        let shafts_built = count(colony, Building::MineShaft);
+        let shafts_planned = colony.count_or_planned(Building::MineShaft);
+        let deep_miners = knowledge
+            .known_bots(&colony.bots)
+            .filter(|b| b.kind == BotKind::DeepMiner)
+            .count();
+        // If a MineShaft + DeepMiner already exist, queueing subterranean dig
+        // orders is completely free (0 resources) and feeds Quartz/Titanium/
+        // Uranium Starship discounts even during prebanking or Starship stages.
+        if auto_build
+            && shafts_built >= 1
+            && deep_miners >= 1
+            && colony.tools.effective() >= crate::sim::tools::TIER1
+            && colony.dig_orders.len() < 4
+            && colony.core_tunnels.iter().all(|ct| ct.complete)
+        {
+            return OptimalDecision {
+                action: GameAction::QueueDeepDig,
+                reason: "Deep mining: queueing subterranean excavation".to_string(),
+            };
+        }
+        let midgame_deep_ready = space_cost.is_empty()
+            && !space_supply_pending
+            && !prebanking_launchpad
+            && !saving_city_hub
+            && !colony.has_deep_core_boring()
+            && core_industry_ready
+            && cities >= 2
+            && lab_count >= 3
+            && known_bot_count >= 20
+            && colony.tools.effective() >= crate::sim::tools::TIER2;
+        if midgame_deep_ready {
+            if auto_build
+                && shafts_planned == 0
+                && stone_bricks >= 10
+                && colony.stockpile.get(Resource::IronIngot) >= 4
+                && colony.stockpile.get(Resource::Planks) >= 8
+                && afford(colony, Building::MineShaft)
+            {
+                return OptimalDecision {
+                    action: GameAction::PlaceBuilding(Building::MineShaft),
+                    reason: "Deep mining: sinking MineShaft #1 for deep boosters".to_string(),
+                };
+            }
+            if auto_recruit
+                && shafts_built >= 1
+                && deep_miners == 0
+                && recruit_afford(colony, BotKind::DeepMiner, known_bot_count, work_cap)
+            {
+                return OptimalDecision {
+                    action: GameAction::RecruitBot(BotKind::DeepMiner),
+                    reason: "Deep mining: recruiting DeepMiner #1".to_string(),
+                };
+            }
+        }
+
         // ---- 3. Full progression chain (labs, ore/crystal storages,
         //      smelters, refineries, extra wood storage) — district caps
         //      SCALE with the founded city count (M15).
@@ -868,12 +929,6 @@ impl OptimalAgent {
 
         // ---- 5. Phase 5 deep mining, after core industry and only when the
         //      space program is not reserving materials. ----
-        let shafts_built = count(colony, Building::MineShaft);
-        let shafts_planned = colony.count_or_planned(Building::MineShaft);
-        let deep_miners = knowledge
-            .known_bots(&colony.bots)
-            .filter(|b| b.kind == BotKind::DeepMiner)
-            .count();
         let deep_mining_ready = space_cost.is_empty()
             && !space_supply_pending
             && core_industry_ready

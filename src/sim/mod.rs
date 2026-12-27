@@ -4336,9 +4336,25 @@ impl Colony {
                 self.nearest_hub(parent_tile)
             };
             let tile = self.bot_spawn_tile_near(hub, id as usize);
+            let built_shafts = self
+                .buildings
+                .iter()
+                .filter(|b| b.kind == Building::MineShaft)
+                .count();
+            let deep_miners_now = self
+                .bots
+                .iter()
+                .chain(new_babies.iter())
+                .filter(|b| b.kind == BotKind::DeepMiner)
+                .count();
+            let baby_kind = if built_shafts > 0 && deep_miners_now < built_shafts.min(2) {
+                BotKind::DeepMiner
+            } else {
+                BotKind::Miner
+            };
             let mut baby = Bot::spawn(
                 id,
-                BotKind::Miner,
+                baby_kind,
                 tile,
                 self.tools.effective(),
                 new_gen,
