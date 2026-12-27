@@ -1018,19 +1018,20 @@ GPU/runtime modes were not run while the local LLM service was active.
   - Added active rival planet expansion (`Solaris` & `Vesper`, always leaving >=2 neutral worlds), rotating expiring `RivalBounty` diplomatic trade contracts awarding deep minerals + science, Galaxy HUD bounty card, and 3D 12-segment faction patrol rings + orbiting corvettes (`galaxy_empire.png`).
 - **Procedural Caverns, Subterranean Auras & `--soak-deep` (Option 3)** (`89d572e`, `571a44a`):
   - Added deterministic `NaturalCavern` (`Hollow`, `CrystalGrotto`, `MagmaPocket`) at `D2..D5` with automatic neighbor breach excavation, lantern illumination, deep-mineral/crystal treasure bonuses, glowing cutaway chamber visuals, `+18` energy/tick shaft & magma recharge aura, 3D hover ghosts for `Tool::DigDeep`/`Tool::CoreBore`, and `--soak-deep` multi-biome telemetry harness.
-- **HUD ASCII Audit, Save Fuzzing & Optimal AI Training (Options 4–5)** (`cb3dc1a`, `c3b2246`, `6113f9c`, `a0cf14b`, `cf3a697`, `8eab824`, `1d84620`, `ba4586b`):
+- **HUD ASCII Audit, Save Fuzzing & Optimal AI Training (Options 4–5)** (`cb3dc1a`, `c3b2246`, `6113f9c`, `a0cf14b`, `cf3a697`, `8eab824`, `1d84620`, `ba4586b`, `ebf0a1d`):
   - Scrubbed all legacy non-ASCII UI strings (**0 non-ASCII lines across `src/render/hud/`**) and added full-stack + legacy-field-stripping save/load fuzz tests.
-  - Fixed critical sim/AI bottlenecks across 20 controlled A/B & coordinate-descent iterations:
-    - Pruned energetically unreachable unpaid earthwork blueprints (`blueprint_idle_ticks >= 240`) and added cross-cube-face-seam severe-famine Stone/Iron outcrop rescue (`t = 144/168`, ahead of `preserve_space_bricks`'s `180`-tick window).
+  - Fixed critical sim/AI bottlenecks across 20+ controlled A/B & coordinate-descent iterations:
+    - Pruned energetically unreachable unpaid earthwork blueprints (`blueprint_idle_ticks >= 240`) and added cross-cube-face-seam severe-famine Stone/Iron/Wood outcrop & regrowth rescue (`t = 144/168`, ahead of `preserve_space_bricks`'s `180`-tick window).
     - Fixed `bot_spawn_tile_near` walkable-component check (eliminated cliff birth-marooning bug that stranded newborn bots on elevated ring-2 ledges).
     - Eliminated `CityHub` no-discovered-site infinite AI no-op loop (`has_city_site`), protected Starship `IronIngot`s in `AetherRefinery`, guarded Chargers #3..#6 from cannibalizing Launchpad/Stage 3 Bricks, reserved Bricks for Charger #1 & Lab #1 ahead of Smelter, and added surplus-gated midgame `MineShaft` + free `QueueDeepDig` + organic `DeepMiner` niche hatching.
     - Prefer land-linked (`+12`) and compact-highway (`+12`) `CityHub` sites, and applied coordinate-descent-converged parameters (`prebank_sci=420`, `min_bricks_early=2`, `brick_floor=2`).
-  - **Final Verified Gates (`ba4586b`)**:
+  - **Final Verified Gates (`ebf0a1d`)**:
     - `cargo clippy --all-targets -- -D warnings`: **0 warnings**
-    - `cargo test --release`: **412 passed, 0 failed, 1 ignored** (`4.75s`)
+    - `cargo test --release`: **412 passed, 0 failed, 1 ignored** (`4.70s`)
     - `--render-test`: **17/17 PNGs PASS**, **37/37 Blender `.glb` assets**
     - `--soak-space` (16 seeds): **16/16 (100%)**, `min=1407`, `median=1781.5`, `mean=1859.4`, `p90=2290`, `max=2419` (`5.85s`, down from `99.87s` / `max=5718`)
     - `--soak-space --seeds 60` (64 seeds): **64/64 (100%)**, `min=1244`, `median=1762.0`, `mean=1896.3`, `p90=2489`, `max=4133` (vs baseline `63/64`, `mean=2300.6`, `p90=3394`, `max=10596 + TIMEOUT`)
     - `--soak-space --seeds 124` (128 seeds): **128/128 (100%)**, `min=1163`, `median=1738.5`, `mean=1868.2`, `p90=2566`, `max=4133` (`39.7s`)
     - `--soak-space --seeds 252` (256 seeds, 128 unseen holdout): **256/256 (100%)**, `min=1163`, `median=1726.5`, `mean=1888.2`, `p90=2682`, `max=5686` (`75.3s`)
-    - `--soak-deep --seeds 5` (25 multi-biome worlds): **25/25 (100%)**, `median=1848.0`, `mean=1859.0` (`11.0s`)
+    - `--soak-space --seeds 508` (512-world stress gauntlet): **512/512 (100%)**, `min=1093`, `median=1752.5`, `mean=1970.0`, `p90=2705`, `max=10605` (`156.7s`, 99.0% <= 4,301 ticks)
+    - `--soak-deep --seeds 10` (50 multi-biome worlds across all 5 biomes): **50/50 (100%)**, `median=1691.5`, `mean=1843.0` (`18.6s`)

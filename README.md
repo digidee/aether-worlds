@@ -123,7 +123,7 @@ cargo test --release
 ./target/release/aether-worlds --soak-deep
 ```
 
-Latest verified status: **0 clippy warnings**, **412 unit tests**, **37/37 Blender `.glb` assets**, **17/17 `--render-test` PNGs**, **256/256 `--soak-space` launches (100% pass rate across 256 seeds, median 1,726.5, mean 1,888.2 ticks)**, and **25/25 `--soak-deep` multi-biome launches (100% across all 5 biomes)**.
+Latest verified status: **0 clippy warnings**, **412 unit tests**, **37/37 Blender `.glb` assets**, **17/17 `--render-test` PNGs**, **512/512 `--soak-space` launches (100% pass rate across 512 worlds, min 1,093, median 1,752.5, mean 1,970.0 ticks)**, and **50/50 `--soak-deep` multi-biome launches (100% across all 5 biomes, median 1,691.5, mean 1,843.0 ticks)**.
 
 ---
 
