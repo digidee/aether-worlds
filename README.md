@@ -69,6 +69,8 @@ Play completely hands-off in **Optimal** mode — watching your bots plan highwa
 | `WASD` | Glide smoothly along the planet surface |
 | Mouse wheel | Continuous zoom (`surface ↔ orbit ↔ 3D star system`, or scroll HUD panels) |
 | `1`–`8` | Tools: Inspect, Cut, Fill, Tunnel, Demolish, Highway, DigDeep, CoreBore |
+| `Numpad 1`–`4` / `-` `+` | Simulation speed presets (`1x`/`2x`/`4x`/`10x`) & step down/up (`0.1x` slow-mo through `100x`, or top-bar `|| /10 - 1x + x10`) |
+| `U` | Cycle **Cutaway** mode (`Off -> Mantle Cutaway -> Core X-Ray`) |
 | `G` | Toggle **Galaxy View** (`[` / `]` cycles planets in orbit order) |
 | `Tab` | Open **Colony Overview** (Buildings, Tech, Evolution, Telemetry Graphs, Achievements & Dynasty) |
 | `H` | Fly home to your capital |
@@ -132,7 +134,7 @@ Latest verified status: **0 clippy warnings**, **412 unit tests**, **37/37 Blend
 ```text
 src/
   main.rs              app loop, input, CLI modes, playtest harness
-  render_test.rs       headless 14-frame GPU verification suite
+  render_test.rs       headless 17-frame GPU verification suite
   gpu.rs               wgpu device & discrete GPU selection
   voxel/               cube-sphere blocks, world/landmark gen, parallel greedy mesher, raycasting
   sim/                 colony sim: bots & genetics, buildings, economy, tech, A* pathfinding,
