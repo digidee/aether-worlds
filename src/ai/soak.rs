@@ -98,7 +98,7 @@ fn parse_args(args: &[String]) -> Result<SoakConfig, String> {
     while i < args.len() {
         let arg = args[i].as_str();
         match arg {
-            "--soak-space" => {}
+            "--soak-space" | "--soak-deep" => {}
             "--seeds" => {
                 let value = next_value(args, &mut i, arg)?;
                 config.seeds = value
@@ -956,6 +956,240 @@ pub fn run_space_soak(args: &[String]) -> Result<bool, String> {
     Ok(results.iter().all(|result| result.launched))
 }
 
+fn parse_deep_args(args: &[String]) -> Result<SoakConfig, String> {
+    let mut config = parse_args(args)?;
+    if config.seed.is_none() && !args.iter().any(|arg| arg == "--seeds") {
+        config.seeds = 2;
+    }
+    Ok(config)
+}
+
+fn make_deep_cases(config: &SoakConfig) -> Vec<SoakCase> {
+    if let Some(seed) = config.seed {
+        return vec![SoakCase {
+            theme: config.theme.unwrap_or(PlanetTheme::Terran),
+            seed,
+        }];
+    }
+
+    let mut cases = Vec::with_capacity(config.seeds * PlanetTheme::ALL.len());
+    let mut extra_state = EXTRA_SEED_STATE;
+    for theme in PlanetTheme::ALL {
+        for index in 0..config.seeds {
+            let seed = DEFAULT_TERRAN_SEEDS
+                .get(index)
+                .copied()
+                .unwrap_or_else(|| splitmix64(&mut extra_state));
+            cases.push(SoakCase { theme, seed });
+        }
+    }
+    cases
+}
+
+struct DeepSoakResult {
+    case: SoakCase,
+    launched: bool,
+    ticks: u64,
+    ticks_to_launch: Option<u64>,
+    cities: usize,
+    bots: usize,
+    mine_shafts: usize,
+    deep_miners: usize,
+    excavated: usize,
+    core_tunnels: usize,
+    deep_minerals: u32,
+    score: u64,
+}
+
+impl DeepSoakResult {
+    fn status(&self) -> &'static str {
+        if self.launched { "LAUNCHED" } else { "TIMEOUT" }
+    }
+}
+
+fn run_deep_case(case: SoakCase, max_ticks: u64) -> DeepSoakResult {
+    let mut colony = Colony::new_themed(case.seed, case.theme);
+    let mut launched = false;
+    let mut ticks_to_launch = None;
+
+    for t in 0..=max_ticks {
+        if colony.can_launch_starship() {
+            let _ = colony.launch_starship();
+            launched = colony.starship_launched;
+            ticks_to_launch = Some(t);
+            break;
+        }
+        if t == max_ticks {
+            break;
+        }
+
+        colony.tick();
+        if colony.tick_count.is_multiple_of(AI_CADENCE) {
+            let action = OptimalAgent::decide_with_reason(&colony).action;
+            let _ = actions::apply_action(&mut colony, &action);
+        }
+    }
+
+    DeepSoakResult {
+        case,
+        launched,
+        ticks: colony.tick_count,
+        ticks_to_launch,
+        cities: colony.city_hubs().len(),
+        bots: colony.bots.len(),
+        mine_shafts: count_building(&colony, Building::MineShaft),
+        deep_miners: colony
+            .bots
+            .iter()
+            .filter(|bot| bot.kind == crate::sim::bot::BotKind::DeepMiner)
+            .count(),
+        excavated: colony.world.underground_excavated_count(),
+        core_tunnels: colony.core_tunnels.iter().filter(|tunnel| tunnel.complete).count(),
+        deep_minerals: crate::sim::economy::DeepMineral::ALL
+            .into_iter()
+            .map(|mineral| colony.stockpile.get_deep(mineral))
+            .sum(),
+        score: CivScore::compute(&colony).total,
+    }
+}
+
+fn run_deep_cases(
+    cases: &[SoakCase],
+    max_ticks: u64,
+    threads: usize,
+) -> Vec<DeepSoakResult> {
+    let worker_count = threads.min(cases.len());
+    let next = AtomicUsize::new(0);
+    let (sender, receiver) = mpsc::channel();
+    let mut slots: Vec<Option<DeepSoakResult>> =
+        std::iter::repeat_with(|| None).take(cases.len()).collect();
+
+    thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let sender = sender.clone();
+            let next = &next;
+            scope.spawn(move || loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&case) = cases.get(index) else {
+                    break;
+                };
+                let result = run_deep_case(case, max_ticks);
+                if sender.send((index, result)).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(sender);
+        let mut done = 0usize;
+        for _ in 0..cases.len() {
+            let (index, result) = receiver
+                .recv()
+                .expect("deep soak worker disconnected before returning a result");
+            done += 1;
+            println!(
+                "[soak-deep] {}/{} {} seed {} => ticks_to_launch={} cities={}",
+                done,
+                cases.len(),
+                result.status(),
+                result.case.seed,
+                result.ticks_to_launch.map_or_else(|| "-".to_string(), |t| t.to_string()),
+                result.cities,
+            );
+            slots[index] = Some(result);
+        }
+    });
+
+    slots
+        .into_iter()
+        .map(|slot| slot.expect("missing deep soak result"))
+        .collect()
+}
+
+fn print_deep_table(results: &[DeepSoakResult]) {
+    println!(
+        "{:<13} {:>20} {:<10} {:>5} {:>5} {:>6} {:>7} {:>5} {:>6} {:>7} {:>7}",
+        "Theme", "Seed", "Status", "Ticks", "Bots", "Shafts", "DMiners",
+        "Excav", "CoreT", "DeepOre", "Score"
+    );
+    for result in results {
+        let theme = match result.case.theme {
+            PlanetTheme::Terran => "Terran",
+            PlanetTheme::Archipelago => "Archipelago",
+            PlanetTheme::FrozenAlpine => "FrozenAlpine",
+            PlanetTheme::VolcanicIron => "VolcanicIron",
+            PlanetTheme::AetherDesert => "AetherDesert",
+        };
+        println!(
+            "{:<13} {:>20} {:<10} {:>5} {:>5} {:>6} {:>7} {:>5} {:>6} {:>7} {:>7}",
+            theme,
+            result.case.seed,
+            result.status(),
+            result.ticks,
+            result.bots,
+            result.mine_shafts,
+            result.deep_miners,
+            result.excavated,
+            result.core_tunnels,
+            result.deep_minerals,
+            result.score,
+        );
+    }
+}
+
+fn print_deep_aggregate(results: &[DeepSoakResult], elapsed: f64) {
+    let launched = results.iter().filter(|result| result.launched).count();
+    let biome_count = PlanetTheme::ALL
+        .into_iter()
+        .filter(|theme| results.iter().any(|result| result.case.theme == *theme))
+        .count();
+
+    println!("\nAggregate:");
+    println!("  Launched: {launched}/{}", results.len());
+    println!("  Biome coverage: {biome_count}/5");
+
+    let mut launch_ticks: Vec<u64> = results
+        .iter()
+        .filter_map(|result| result.ticks_to_launch)
+        .collect();
+    if launch_ticks.is_empty() {
+        println!("  Launch ticks: n/a");
+    } else {
+        launch_ticks.sort_unstable();
+        let len = launch_ticks.len();
+        let median = if len.is_multiple_of(2) {
+            (launch_ticks[len / 2 - 1] as f64 + launch_ticks[len / 2] as f64) / 2.0
+        } else {
+            launch_ticks[len / 2] as f64
+        };
+        let mean = launch_ticks.iter().map(|tick| *tick as f64).sum::<f64>() / len as f64;
+        println!("  Launch ticks: median={median:.1} mean={mean:.1}");
+    }
+    println!("  Wall-clock elapsed: {elapsed:.2}s");
+}
+
+/// Run the multi-biome deep-mining and space-program stress harness.
+pub fn run_deep_soak(args: &[String]) {
+    let config = match parse_deep_args(args) {
+        Ok(config) => config,
+        Err(message) => {
+            eprintln!("[soak-deep] error: {message}");
+            std::process::exit(2);
+        }
+    };
+    let cases = make_deep_cases(&config);
+    let started = Instant::now();
+    println!(
+        "[soak-deep] CPU-only: {} case(s), max_ticks={}, threads={}, AI cadence={} ticks",
+        cases.len(), config.max_ticks, config.threads, AI_CADENCE
+    );
+    let results = run_deep_cases(&cases, config.max_ticks, config.threads);
+    print_deep_table(&results);
+    print_deep_aggregate(&results, started.elapsed().as_secs_f64());
+    if results.iter().any(|result| !result.launched) {
+        std::process::exit(1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -978,6 +1212,21 @@ mod tests {
         );
         for theme in PlanetTheme::ALL {
             assert!(cases.iter().any(|case| case.theme == theme));
+        }
+    }
+
+    #[test]
+    fn deep_soak_default_cases_cover_all_five_biomes() {
+        let config = parse_deep_args(&[]).expect("default deep soak args");
+        let cases = make_deep_cases(&config);
+        assert_eq!(cases.len(), 10);
+        for theme in PlanetTheme::ALL {
+            assert_eq!(
+                cases.iter().filter(|case| case.theme == theme).count(),
+                2,
+                "wrong seed count for {}",
+                theme.name()
+            );
         }
     }
 

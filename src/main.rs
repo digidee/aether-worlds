@@ -82,6 +82,10 @@ fn main() {
             }
         }
     }
+    if args.iter().any(|a| a == "--soak-deep") {
+        ai::soak::run_deep_soak(&args[1..]);
+        return;
+    }
     if args.iter().any(|a| a == "--render-test") {
         render_test::render_test();
         return;
@@ -485,7 +489,50 @@ impl App {
         match self.hud.tool {
             Tool::Inspect => None,
             // M20: the highway planner pins tiles (anchor ring FX); no ghost.
-            Tool::Highway | Tool::DigDeep | Tool::CoreBore => None,
+            Tool::Highway => None,
+            Tool::DigDeep => {
+                let valid = self.colony.is_tile_discovered(hit.tile);
+                Some(GhostBox {
+                    cells: r#terraform::footprint(hit.tile, r),
+                    color: if valid {
+                        [0.2, 0.85, 1.0]
+                    } else {
+                        [0.95, 0.25, 0.2]
+                    },
+                    emissive: if valid {
+                        [0.15, 0.75, 0.9]
+                    } else {
+                        [0.95, 0.2, 0.15]
+                    },
+                    emissive_scale: 1.2,
+                })
+            }
+            Tool::CoreBore => {
+                let shaft = self
+                    .colony
+                    .mine_shafts()
+                    .into_iter()
+                    .filter(|&tile| {
+                        self.colony.is_tile_discovered(tile)
+                            && sim::pathfinding::heuristic(tile, hit.tile) <= 2
+                    })
+                    .min_by_key(|&tile| sim::pathfinding::heuristic(tile, hit.tile));
+                let valid = shaft.is_some();
+                Some(GhostBox {
+                    cells: vec![shaft.unwrap_or(hit.tile)],
+                    color: if valid {
+                        [0.2, 0.95, 0.75]
+                    } else {
+                        [0.95, 0.25, 0.2]
+                    },
+                    emissive: if valid {
+                        [0.15, 0.9, 0.65]
+                    } else {
+                        [0.95, 0.2, 0.15]
+                    },
+                    emissive_scale: 1.5,
+                })
+            }
             Tool::Demolish => {
                 let occupied = r#terraform::building_at(&self.colony, hit.tile);
                 Some(GhostBox {

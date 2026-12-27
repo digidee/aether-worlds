@@ -1873,6 +1873,40 @@ pub fn energy_support_tick(colony: &mut crate::sim::Colony) {
     colony.energy_arcs.clear();
     recharge_tick(colony);
 
+    // Underground bots recharge near discovered shafts or breached magma pockets.
+    let shafts: Vec<TileCoord> = colony
+        .buildings
+        .iter()
+        .filter(|b| {
+            b.kind == Building::MineShaft && colony.is_tile_discovered(b.tile)
+        })
+        .map(|b| b.tile)
+        .collect();
+    for bot in &mut colony.bots {
+        if bot.depth < 1 || bot.energy >= CHARGER_CAP {
+            continue;
+        }
+        let near_shaft = shafts
+            .iter()
+            .any(|&shaft| crate::sim::pathfinding::heuristic(bot.tile, shaft) <= 2);
+        let at_magma = [
+            bot.tile,
+            crate::voxel::step_tile(bot.tile, 1, 0),
+            crate::voxel::step_tile(bot.tile, -1, 0),
+            crate::voxel::step_tile(bot.tile, 0, 1),
+            crate::voxel::step_tile(bot.tile, 0, -1),
+        ]
+            .into_iter()
+            .any(|tile| {
+                colony.world.natural_cavern_at(tile, bot.depth)
+                    == Some(crate::voxel::NaturalCavern::MagmaPocket)
+                    && colony.world.is_underground_excavated(tile, bot.depth)
+            });
+        if near_shaft || at_magma {
+            bot.energy = (bot.energy + 18.0).min(CHARGER_CAP);
+        }
+    }
+
     // Phase 5: discovered signature landmarks provide a passive local recharge.
     // Snapshot the known sources first so the mutable bot loop can apply the
     // gains without borrowing the world through the colony.
@@ -4623,6 +4657,72 @@ mod tests {
             underground_burn[0],
             underground.metabolic_burn_on(&col.world, false, 1.0)
         );
+    }
+
+    #[test]
+    fn underground_deep_miners_recharge_at_shafts_and_magma_pockets() {
+        use crate::voxel::{Face, NaturalCavern, UndergroundCell};
+
+        let mut col = crate::sim::Colony::new(1201);
+        col.discovered.fill(255);
+        col.world.landmarks.clear();
+        col.buildings.clear();
+        let shaft = step_tile(col.core_tile, 1, 0);
+        col.buildings.push(crate::sim::buildings::Placed {
+            kind: Building::MineShaft,
+            tile: shaft,
+        });
+
+        let mut magma = None;
+        'search: for depth in 4..=5 {
+            for face in Face::ALL {
+                for u in 0..crate::voxel::FACE_N {
+                    for v in 0..crate::voxel::FACE_N {
+                        let tile = crate::voxel::TileCoord::new(face, u, v);
+                        if col.world.natural_cavern_at(tile, depth)
+                            == Some(NaturalCavern::MagmaPocket)
+                            && crate::sim::pathfinding::heuristic(tile, shaft) > 2
+                        {
+                            magma = Some((tile, depth));
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+        let (magma_tile, magma_depth) = magma.expect("a breached magma pocket fixture");
+        col.world.underground.overrides.insert(
+            (magma_tile, magma_depth),
+            UndergroundCell::Excavated { lantern: false },
+        );
+
+        let mut at_shaft = Bot::spawn(
+            col.next_bot_id,
+            BotKind::DeepMiner,
+            step_tile(shaft, 2, 0),
+            4,
+            1,
+            g1(),
+            col.sculpt_epoch,
+        );
+        at_shaft.depth = 3;
+        at_shaft.energy = 20.0;
+        let mut at_magma = Bot::spawn(
+            col.next_bot_id + 1,
+            BotKind::DeepMiner,
+            magma_tile,
+            4,
+            1,
+            g1(),
+            col.sculpt_epoch,
+        );
+        at_magma.depth = magma_depth;
+        at_magma.energy = 20.0;
+        col.bots = vec![at_shaft, at_magma];
+
+        energy_support_tick(&mut col);
+        assert_eq!(col.bots[0].energy, 38.0, "shaft aura did not recharge");
+        assert_eq!(col.bots[1].energy, 38.0, "magma aura did not recharge");
     }
 
     #[test]
