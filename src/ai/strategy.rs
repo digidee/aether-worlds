@@ -211,6 +211,27 @@ impl OptimalAgent {
         let space_cost = space_program_cost(colony);
         let space_program_active = colony.has_orbital_rocketry() && colony.starship_stage < 5;
         let research_complete = colony.tech.next().is_none();
+        let sci_to_orbital: u32 = if colony.has_orbital_rocketry() {
+            0
+        } else {
+            let mut rem = 0u32;
+            for tech in [
+                Tech::Metallurgy,
+                Tech::Logistics,
+                Tech::BioEngineering,
+                Tech::AetherPower,
+                Tech::PlanetaryUnity,
+                Tech::OrbitalRocketry,
+            ] {
+                if !colony.tech.researched.contains(&tech) {
+                    rem = rem.saturating_add(tech.cost());
+                }
+            }
+            rem.saturating_sub(colony.tech.progress)
+        };
+        let prebanking_launchpad = !colony.has_orbital_rocketry()
+            && sci_to_orbital <= 260
+            && count(colony, Building::ResearchLab) >= 2;
         let pause_research_for_space =
             research_complete || (space_program_active && !space_cost.is_empty());
         let stonecutter_started =
@@ -321,12 +342,26 @@ impl OptimalAgent {
         // or a larger brick buffer; in particular, do not block lab #2 behind
         // a CityHub reserve.
         let research_lab_count = colony.count_or_planned(Building::ResearchLab);
-        let research_lab_ready = match research_lab_count {
-            0 | 1 => true,
-            2 => {
-                cities >= 2 || colony.stockpile.get(Resource::StoneBrick) >= 12
+        let research_lab_ready = if prebanking_launchpad {
+            false
+        } else {
+            match research_lab_count {
+                0 | 1 => true,
+                2 => {
+                    cities >= 2
+                        || (!saving_city_hub && known_bot_count >= 10)
+                        || colony.stockpile.get(Resource::StoneBrick) >= 12
+                }
+                3 => {
+                    cities >= 2
+                        && !saving_city_hub
+                        && sci_to_orbital > 550
+                        && known_bot_count >= 16
+                        && colony.stockpile.get(Resource::StoneBrick) >= 14
+                        && colony.stockpile.get(Resource::Planks) >= 14
+                }
+                _ => false,
             }
-            _ => false,
         };
         if auto_build
             && core_industry_ready
@@ -389,6 +424,7 @@ impl OptimalAgent {
             && known_bot_count >= 6
             && lab_count >= 1
             && !pause_research_for_space
+            && !prebanking_launchpad
             && (needed_bricks == 0
                 || colony.stockpile.get(Resource::StoneBrick) >= needed_bricks + 4)
             && res_count < lab_count * 2;
@@ -593,14 +629,23 @@ impl OptimalAgent {
                 Building::OreStorage,
                 Building::Smelter,
             ] {
-                if kind == Building::ResearchLab && research_complete {
+                if kind == Building::ResearchLab && pause_research_for_space {
                     continue;
                 }
-                if colony.count_or_planned(kind) == 0 && afford(colony, kind) {
-                    return OptimalDecision {
-                        action: GameAction::PlaceBuilding(kind),
-                        reason: format!("Industry: building {} for core supply chain", kind.name()),
-                    };
+                if colony.count_or_planned(kind) == 0 {
+                    if afford(colony, kind) {
+                        return OptimalDecision {
+                            action: GameAction::PlaceBuilding(kind),
+                            reason: format!("Industry: building {} for core supply chain", kind.name()),
+                        };
+                    }
+                    // Reserve Bricks for Charger #1 and Lab #1 so Smelter (8B+4P)
+                    // never steals Lab #1's Bricks while waiting 1-2 Planks.
+                    if matches!(kind, Building::ChargingStation | Building::ResearchLab)
+                        && colony.stockpile.get(Resource::StoneBrick) >= 6
+                    {
+                        break;
+                    }
                 }
             }
         }
