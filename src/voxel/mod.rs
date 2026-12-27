@@ -14,6 +14,7 @@
 
 pub mod block;
 pub mod r#gen;
+pub use r#gen::NaturalCavern;
 pub mod mesher;
 pub mod raycast;
 
@@ -891,6 +892,15 @@ impl World {
             *m.entry(n.kind).or_insert(0) += 1;
         }
         m
+    }
+
+    #[allow(dead_code)]
+    pub fn natural_cavern_at(
+        &self,
+        t: TileCoord,
+        depth: u8,
+    ) -> Option<r#gen::NaturalCavern> {
+        r#gen::underground_natural_cavern(self.seed, self.theme, t, depth)
     }
 
     #[allow(dead_code)]

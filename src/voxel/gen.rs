@@ -85,6 +85,54 @@ pub fn value_noise_3d(seed: u64, p: [f64; 3]) -> f64 {
     value.clamp(0.0, 1.0)
 }
 
+/// Sparse natural underground chambers, revealed only when mining breaches them.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum NaturalCavern {
+    Hollow,
+    CrystalGrotto,
+    MagmaPocket,
+}
+
+impl NaturalCavern {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Hollow => "Subterranean Cavern",
+            Self::CrystalGrotto => "Crystal Grotto",
+            Self::MagmaPocket => "Magma Pocket",
+        }
+    }
+}
+
+pub fn underground_natural_cavern(
+    seed: u64,
+    theme: PlanetTheme,
+    tile: TileCoord,
+    depth: u8,
+) -> Option<NaturalCavern> {
+    if !(2..=5).contains(&depth)
+        || (tile.face == Face::PosY && tile.face_dist(LANDING) <= 3)
+    {
+        return None;
+    }
+    let h = cell_hash(seed, tile.index() as u64, depth as u64, 0x4341_5645_u64);
+    if h % 100 >= 4 {
+        return None;
+    }
+    if depth <= 3 {
+        if (h / 100).is_multiple_of(2)
+            || matches!(theme, PlanetTheme::FrozenAlpine | PlanetTheme::AetherDesert)
+        {
+            Some(NaturalCavern::CrystalGrotto)
+        } else {
+            Some(NaturalCavern::Hollow)
+        }
+    } else if (h / 100).is_multiple_of(2) || theme == PlanetTheme::VolcanicIron {
+        Some(NaturalCavern::MagmaPocket)
+    } else {
+        Some(NaturalCavern::CrystalGrotto)
+    }
+}
+
 /// Deterministic, sparse underground strata sampled in spherical space.
 pub fn underground_block(seed: u64, theme: PlanetTheme, tile: TileCoord, depth: u8) -> Block {
     if depth == 0 || depth > super::MAX_UNDERGROUND_DEPTH {

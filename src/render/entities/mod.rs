@@ -1257,6 +1257,37 @@ pub fn push_underground_cutaway(
                 2.1 * flicker,
             );
         }
+        match colony.world.natural_cavern_at(tile, depth) {
+            Some(crate::voxel::NaturalCavern::CrystalGrotto) => {
+                for (local, color) in [
+                    ([-0.28, 0.02, 0.22], [0.25, 0.85, 1.0]),
+                    ([0.30, 0.08, -0.20], [0.68, 0.38, 1.0]),
+                ] {
+                    push_box_interior(
+                        out,
+                        frame,
+                        local,
+                        [0.18, 0.68, 0.18],
+                        color,
+                        color,
+                        2.2,
+                    );
+                }
+            }
+            Some(crate::voxel::NaturalCavern::MagmaPocket) => {
+                let color = [1.0, 0.38, 0.08];
+                push_box_interior(
+                    out,
+                    frame,
+                    [0.0, -0.30, 0.0],
+                    [0.76, 0.08, 0.76],
+                    [1.0, 0.68, 0.16],
+                    color,
+                    2.6,
+                );
+            }
+            _ => {}
+        }
     }
 
     for order in &colony.dig_orders {
@@ -5759,6 +5790,53 @@ mod tests {
         );
         for instance in with_tunnels {
             assert!(instance.model.to_cols_array().iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn natural_cavern_chambers_emit_finite_accents() {
+        use crate::voxel::{CutawayMode, Face, NaturalCavern, UndergroundCell};
+
+        let mut c = Colony::new(7);
+        c.buildings.clear();
+        c.bots.clear();
+        c.dig_orders.clear();
+        c.discovered.fill(255);
+        c.world.cutaway_mode = CutawayMode::CoreXRay;
+        let mut found = [None, None];
+        'search: for &face in &Face::ALL {
+            for u in 0..64 {
+                for v in 0..64 {
+                    let tile = TileCoord::new(face, u, v);
+                    for depth in 2..=5 {
+                        let index = match c.world.natural_cavern_at(tile, depth) {
+                            Some(NaturalCavern::CrystalGrotto) => 0,
+                            Some(NaturalCavern::MagmaPocket) => 1,
+                            _ => continue,
+                        };
+                        found[index] = Some((tile, depth));
+                        if found.iter().all(Option::is_some) {
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+        for (index, extra) in [2, 1].into_iter().enumerate() {
+            let (tile, depth) = found[index].expect("deterministic cavern accent");
+            c.world.underground.overrides.clear();
+            c.world.underground.overrides.insert(
+                (tile, depth),
+                UndergroundCell::Excavated { lantern: true },
+            );
+            let mut instances = Vec::new();
+            push_underground_cutaway(&mut instances, &c, Vec3::ZERO, 1.25);
+            assert!(instances.len() >= 32 + 6 + extra);
+            for instance in instances {
+                assert!(instance.model.to_cols_array().iter().all(|v| v.is_finite()));
+                assert!(instance.color.iter().all(|v| v.is_finite()));
+                assert!(instance.emissive.iter().all(|v| v.is_finite()));
+            }
         }
     }
 

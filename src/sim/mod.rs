@@ -2108,9 +2108,59 @@ impl Colony {
                 have: tool_tier,
             });
         }
+        let breached_caverns: Vec<_> = [
+            tile,
+            step_tile(tile, 1, 0),
+            step_tile(tile, -1, 0),
+            step_tile(tile, 0, 1),
+            step_tile(tile, 0, -1),
+        ]
+        .into_iter()
+        .filter_map(|nb| {
+            let cavern = self.world.natural_cavern_at(nb, depth)?;
+            (!self.world.underground.overrides.contains_key(&(nb, depth)))
+                .then_some((nb, cavern))
+        })
+        .collect();
         self.world.excavate_underground(tile, depth, tool_tier)?;
         if self.world.underground_excavated_count().is_multiple_of(3) {
             self.world.set_underground_lantern(tile, depth, true);
+        }
+        for (nb, cavern) in breached_caverns {
+            self.world.underground.overrides.insert(
+                (nb, depth),
+                crate::voxel::UndergroundCell::Excavated { lantern: true },
+            );
+            self.world.mark_dirty(nb);
+            match cavern {
+                crate::voxel::NaturalCavern::CrystalGrotto => {
+                    self.stockpile.add(Resource::AetherCrystal, 2);
+                    self.stockpile
+                        .add_deep(economy::DeepMineral::Quartz, 2);
+                    self.discovery_toasts.push(format!(
+                        "CAVERN BREACHED: {} (+2 Crystal, +2 Quartz)",
+                        cavern.name()
+                    ));
+                }
+                crate::voxel::NaturalCavern::MagmaPocket => {
+                    self.stockpile
+                        .add_deep(economy::DeepMineral::Titanium, 2);
+                    self.stockpile
+                        .add_deep(economy::DeepMineral::Uranium, 1);
+                    self.discovery_toasts.push(format!(
+                        "CAVERN BREACHED: {} (+2 Titanium, +1 Uranium)",
+                        cavern.name()
+                    ));
+                }
+                crate::voxel::NaturalCavern::Hollow => {
+                    self.stockpile
+                        .add_deep(economy::DeepMineral::Copper, 2);
+                    self.discovery_toasts.push(format!(
+                        "CAVERN BREACHED: {} (+2 Copper)",
+                        cavern.name()
+                    ));
+                }
+            }
         }
         let res_yield = block.yields().map(|resource| {
             let amount = if depth == 6 && block == crate::voxel::block::Block::AetherCore {
@@ -7354,6 +7404,85 @@ mod tests {
         colony.tools.crafted = tools::TIER4;
         assert_eq!(colony.mine_underground(uranium_tile, 6), Ok(Block::Uranium));
         assert_eq!(colony.stockpile.get_deep(DeepMineral::Uranium), 1);
+    }
+
+    #[test]
+    fn breaching_natural_underground_cavern_excavates_and_awards_bonus() {
+        let mut colony = Colony::new(814);
+        colony.tools.unlock_tier(tools::TIER4);
+        colony.tools.crafted = tools::TIER4;
+        let mut found = None;
+        'search: for &face in &Face::ALL {
+            for u in 0..64 {
+                for v in 0..64 {
+                    let tile = TileCoord::new(face, u, v);
+                    for depth in 2..=5 {
+                        let nearby = [
+                            tile,
+                            step_tile(tile, 1, 0),
+                            step_tile(tile, -1, 0),
+                            step_tile(tile, 0, 1),
+                            step_tile(tile, 0, -1),
+                        ];
+                        let caverns: Vec<_> = nearby
+                            .into_iter()
+                            .filter_map(|nb| {
+                                colony
+                                    .world
+                                    .natural_cavern_at(nb, depth)
+                                    .map(|cavern| (nb, cavern))
+                            })
+                            .collect();
+                        if caverns.len() == 1 {
+                            found = Some((caverns[0].1, caverns[0].0, depth));
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+        let (cavern, cavern_tile, depth) = found.expect("deterministic natural cavern");
+        let approach = step_tile(cavern_tile, 1, 0);
+        colony.world.underground.overrides.insert(
+            (approach, depth),
+            crate::voxel::UndergroundCell::Solid(Block::Stone),
+        );
+        assert_eq!(colony.mine_underground(approach, depth), Ok(Block::Stone));
+        assert!(colony.world.is_underground_excavated(cavern_tile, depth));
+        assert!(matches!(
+            colony
+                .world
+                .underground
+                .overrides
+                .get(&(cavern_tile, depth)),
+            Some(crate::voxel::UndergroundCell::Excavated { lantern: true })
+        ));
+        match cavern {
+            crate::voxel::NaturalCavern::CrystalGrotto => {
+                assert_eq!(colony.stockpile.get(Resource::AetherCrystal), 2);
+                assert_eq!(colony.stockpile.get_deep(DeepMineral::Quartz), 2);
+                assert_eq!(
+                    colony.discovery_toasts,
+                    vec!["CAVERN BREACHED: Crystal Grotto (+2 Crystal, +2 Quartz)"]
+                );
+            }
+            crate::voxel::NaturalCavern::MagmaPocket => {
+                assert_eq!(colony.stockpile.get_deep(DeepMineral::Titanium), 2);
+                assert_eq!(colony.stockpile.get_deep(DeepMineral::Uranium), 1);
+                assert_eq!(
+                    colony.discovery_toasts,
+                    vec!["CAVERN BREACHED: Magma Pocket (+2 Titanium, +1 Uranium)"]
+                );
+            }
+            crate::voxel::NaturalCavern::Hollow => {
+                assert_eq!(colony.stockpile.get_deep(DeepMineral::Copper), 2);
+                assert_eq!(
+                    colony.discovery_toasts,
+                    vec!["CAVERN BREACHED: Subterranean Cavern (+2 Copper)"]
+                );
+            }
+        }
+        assert!(colony.discovery_toasts[0].is_ascii());
     }
 
     #[test]
