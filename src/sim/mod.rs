@@ -651,6 +651,64 @@ pub struct HoverDrone {
 
 pub const MAX_HOVER_DRONES: usize = 4;
 
+/// Dynasty-wide orbital megastructures powered by deep minerals.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
+pub enum OrbitalMegastructure {
+    OrbitalElevator,
+    PlanetaryShield,
+    AetherAccelerator,
+}
+
+impl OrbitalMegastructure {
+    #[allow(dead_code)]
+    pub const ALL: [Self; 3] = [
+        Self::OrbitalElevator,
+        Self::PlanetaryShield,
+        Self::AetherAccelerator,
+    ];
+
+    pub const fn bit(self) -> u8 {
+        match self {
+            Self::OrbitalElevator => 1 << 0,
+            Self::PlanetaryShield => 1 << 1,
+            Self::AetherAccelerator => 1 << 2,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::OrbitalElevator => "Orbital Elevator",
+            Self::PlanetaryShield => "Planetary Shield",
+            Self::AetherAccelerator => "Aether Accelerator",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::OrbitalElevator => "Double interplanetary freighter imports",
+            Self::PlanetaryShield => "Halve era drain and intercept meteors",
+            Self::AetherAccelerator => "+50% science and 25% Dyson cost discount",
+        }
+    }
+
+    pub fn surface_cost(self) -> &'static [(Resource, u32)] {
+        match self {
+            Self::OrbitalElevator => &[(Resource::IronIngot, 12), (Resource::AetherCell, 8)],
+            Self::PlanetaryShield => &[(Resource::StoneBrick, 12), (Resource::AetherCell, 8)],
+            Self::AetherAccelerator => &[(Resource::AetherCell, 10)],
+        }
+    }
+
+    pub fn deep_cost(self) -> &'static [(economy::DeepMineral, u32)] {
+        match self {
+            Self::OrbitalElevator => &[(economy::DeepMineral::Titanium, 4), (economy::DeepMineral::Copper, 4)],
+            Self::PlanetaryShield => &[(economy::DeepMineral::Quartz, 4), (economy::DeepMineral::Titanium, 4)],
+            Self::AetherAccelerator => &[(economy::DeepMineral::Uranium, 4), (economy::DeepMineral::Quartz, 4)],
+        }
+    }
+}
+
 /// The living colony: world + bots + economy + tech + buildings.
 #[derive(Clone, Debug)]
 pub struct Colony {
@@ -800,6 +858,8 @@ pub struct Colony {
     pub planet_history: Vec<PlanetRecord>,
     /// Built collectors in the dynasty-wide orbital Dyson sphere.
     pub dyson_nodes: u32,
+    /// Dynasty-wide orbital megastructures, persisted as a bitmask.
+    pub orbital_megastructures: u8,
     /// Biome-unique materials extracted by refineries and delivered by freighters.
     pub exotics: [u32; 5],
     /// Current interstellar sector; legacy colonies begin in sector #1.
@@ -875,6 +935,75 @@ impl Colony {
             target: None,
         });
         Ok(id)
+    }
+
+    pub fn has_megastructure(&self, kind: OrbitalMegastructure) -> bool {
+        self.orbital_megastructures & kind.bit() != 0
+    }
+
+    pub fn megastructure_count(&self) -> u32 {
+        self.orbital_megastructures.count_ones()
+    }
+
+    pub fn can_build_megastructure(&self, kind: OrbitalMegastructure) -> Result<(), String> {
+        if self.has_megastructure(kind) {
+            return Err(format!("{} already online", kind.name()));
+        }
+        if !self.has_orbital_rocketry() {
+            return Err("Orbital Rocketry required".to_string());
+        }
+        if let Some(missing) = actions::resource_shortfall(self, kind.surface_cost()) {
+            return Err(missing);
+        }
+        let missing = kind
+            .deep_cost()
+            .iter()
+            .filter_map(|&(mineral, needed)| {
+                let have = self.stockpile.get_deep(mineral);
+                (have < needed).then(|| {
+                    format!("{} more {} (have {})", needed - have, mineral.name(), have)
+                })
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !missing.is_empty() {
+            return Err(format!("Missing: {missing}"));
+        }
+        Ok(())
+    }
+
+    pub fn build_megastructure(&mut self, kind: OrbitalMegastructure) -> Result<String, String> {
+        self.can_build_megastructure(kind)?;
+        for &(resource, amount) in kind.surface_cost() {
+            self.stockpile.remove(resource, amount);
+        }
+        for &(mineral, amount) in kind.deep_cost() {
+            self.stockpile.remove_deep(mineral, amount);
+        }
+        self.orbital_megastructures |= kind.bit();
+        let message = format!("{} online", kind.name());
+        self.discovery_toasts
+            .push(format!("MEGASTRUCTURE ONLINE: {}", kind.name()));
+        Ok(message)
+    }
+
+    pub fn freighter_import_mult(&self) -> u32 {
+        if self.has_megastructure(OrbitalMegastructure::OrbitalElevator) {
+            2
+        } else {
+            1
+        }
+    }
+
+    pub fn dyson_node_cost(&self) -> [(Resource, u32); 2] {
+        Self::DYSON_NODE_COST.map(|(resource, amount)| {
+            let discounted = if self.has_megastructure(OrbitalMegastructure::AetherAccelerator) {
+                amount.saturating_mul(3).div_ceil(4).max(1)
+            } else {
+                amount
+            };
+            (resource, discounted)
+        })
     }
 
     /// Whether a departed biome has unlocked this dynasty relic.
@@ -977,8 +1106,10 @@ impl Colony {
                 "Reach Starship Stage 4 or colonize 2nd world to unlock Dyson Ring".to_string(),
             );
         }
-        let regular = self.stockpile.has(Resource::IronIngot, 6)
-            && self.stockpile.has(Resource::AetherCell, 4);
+        let cost = self.dyson_node_cost();
+        let regular = cost
+            .iter()
+            .all(|&(resource, amount)| self.stockpile.has(resource, amount));
         let discounted = self.exotics.iter().any(|&n| n > 0)
             && self.stockpile.has(Resource::IronIngot, 3)
             && self.stockpile.has(Resource::AetherCell, 2);
@@ -986,7 +1117,7 @@ impl Colony {
             && self.stockpile.has(Resource::IronIngot, 3)
             && self.stockpile.has(Resource::AetherCell, 2);
         if !regular && !discounted && !deep_boosted {
-            return Err(actions::resource_shortfall(self, &Self::DYSON_NODE_COST)
+            return Err(actions::resource_shortfall(self, &cost)
                 .unwrap_or_else(|| "Missing exotic Dyson construction materials".to_string()));
         }
         Ok(())
@@ -1010,7 +1141,7 @@ impl Colony {
                 self.stockpile.remove_deep(mineral, amount);
             }
         } else {
-            for &(resource, amount) in &Self::DYSON_NODE_COST {
+            for (resource, amount) in self.dyson_node_cost() {
                 self.stockpile.remove(resource, amount);
             }
         }
@@ -1081,6 +1212,7 @@ impl Colony {
         self.planet_history = other.planet_history.clone();
         self.dynasty = other.dynasty.clone();
         self.dyson_nodes = other.dyson_nodes;
+        self.orbital_megastructures = other.orbital_megastructures;
         self.exotics = other.exotics;
         self.sector_index = other.sector_index;
         self.warp_gate_built = other.warp_gate_built;
@@ -1201,6 +1333,7 @@ impl Colony {
             conquered_biomes: Vec::new(),
             planet_history: Vec::new(),
             dyson_nodes: 0,
+            orbital_megastructures: 0,
             exotics: [0; 5],
             sector_index: 1,
             warp_gate_built: false,
@@ -2278,6 +2411,7 @@ impl Colony {
         col.conquered_biomes = conquered_biomes;
         col.planet_history = planet_history;
         col.dyson_nodes = self.dyson_nodes;
+        col.orbital_megastructures = self.orbital_megastructures;
         col.exotics = self.exotics;
         col.sector_index = self.sector_index;
         col.warp_gate_built = self.warp_gate_built;
@@ -3072,6 +3206,11 @@ impl Colony {
         } else {
             gain
         };
+        let gain = if gain > 0 && self.has_megastructure(OrbitalMegastructure::AetherAccelerator) {
+            (gain.saturating_mul(3) / 2).max(gain.saturating_add(1))
+        } else {
+            gain
+        };
         if gain > 0 {
             self.add_research_science(gain);
         }
@@ -3171,12 +3310,21 @@ impl Colony {
     }
 
     fn meteor_tick(&mut self) {
+        let shielded = self.has_megastructure(OrbitalMegastructure::PlanetaryShield);
         self.meteors.retain_mut(|m| {
             m.progress += 0.045;
             if m.progress < 1.0 {
                 return true;
             }
             self.meteor_impacts_total = self.meteor_impacts_total.saturating_add(1);
+            if shielded {
+                self.stockpile.add(Resource::IronOre, 2);
+                self.stockpile.add(Resource::AetherCrystal, 1);
+                self.discovery_toasts.push(
+                    "Planetary Shield intercepted meteor (+2 IronOre, +1 Crystal)".to_string(),
+                );
+                return false;
+            }
             let occupied = self.buildings.iter().any(|b| b.tile == m.tile)
                 || self.blueprints.iter().any(|b| b.tile == m.tile);
             if !self.world.is_water(m.tile)
@@ -4013,6 +4161,7 @@ impl Colony {
         let ramps = self.ramp_tiles();
         let mut hit_zero = 0u32;
         let bio_eng = self.tech.researched.contains(&Tech::BioEngineering);
+        let planetary_shield = self.has_megastructure(OrbitalMegastructure::PlanetaryShield);
         let burn_mult = if bio_eng { 0.75 } else { 1.0 };
         let geothermal_vents: Vec<TileCoord> = self
             .world
@@ -4029,13 +4178,14 @@ impl Colony {
                 || ramps.contains(&bot.tile)
                 || self.tunnels.contains_key(&bot.tile);
             let burn = bot
-                .metabolic_burn_on_era(
+                .metabolic_burn_on_era_shielded(
                     &self.world,
                     on_road,
                     self.era,
                     geothermal_vents
                         .iter()
                         .any(|&vent| bot.tile.face_dist(vent) <= 5),
+                    planetary_shield,
                 )
                 * burn_mult;
             bot.energy = (bot.energy - burn).max(0.0);
@@ -7270,6 +7420,145 @@ mod tests {
             assert_eq!(boosted.stockpile.get(Resource::AetherCell), 0);
             assert_eq!(boosted.stockpile.total_deep(), 0);
         }
+    }
+
+    #[test]
+    fn orbital_megastructures_enforce_costs_apply_bonuses_and_persist_across_dynasty() {
+        let mut colony = Colony::new(9001);
+        assert_eq!(colony.megastructure_count(), 0);
+        assert_eq!(colony.freighter_import_mult(), 1);
+        assert_eq!(
+            colony
+                .can_build_megastructure(OrbitalMegastructure::OrbitalElevator)
+                .unwrap_err(),
+            "Orbital Rocketry required"
+        );
+        colony.tech.researched.push(Tech::OrbitalRocketry);
+        assert!(
+            colony
+                .can_build_megastructure(OrbitalMegastructure::OrbitalElevator)
+                .unwrap_err()
+                .contains("Missing:")
+        );
+        for &(resource, amount) in OrbitalMegastructure::OrbitalElevator.surface_cost() {
+            colony.stockpile.add(resource, amount);
+        }
+        assert!(
+            colony
+                .can_build_megastructure(OrbitalMegastructure::OrbitalElevator)
+                .unwrap_err()
+                .contains("Titanium")
+        );
+        for &(mineral, amount) in OrbitalMegastructure::OrbitalElevator.deep_cost() {
+            colony.stockpile.add_deep(mineral, amount);
+        }
+        assert_eq!(
+            colony.build_megastructure(OrbitalMegastructure::OrbitalElevator),
+            Ok("Orbital Elevator online".to_string())
+        );
+        assert!(colony.has_megastructure(OrbitalMegastructure::OrbitalElevator));
+        assert_eq!(colony.freighter_import_mult(), 2);
+        assert!(colony.discovery_toasts.contains(
+            &"MEGASTRUCTURE ONLINE: Orbital Elevator".to_string()
+        ));
+        assert!(
+            colony
+                .build_megastructure(OrbitalMegastructure::OrbitalElevator)
+                .is_err()
+        );
+        for &(resource, _) in OrbitalMegastructure::OrbitalElevator.surface_cost() {
+            assert_eq!(colony.stockpile.get(resource), 0);
+        }
+        for &(mineral, _) in OrbitalMegastructure::OrbitalElevator.deep_cost() {
+            assert_eq!(colony.stockpile.get_deep(mineral), 0);
+        }
+
+        for kind in [
+            OrbitalMegastructure::PlanetaryShield,
+            OrbitalMegastructure::AetherAccelerator,
+        ] {
+            for &(resource, amount) in kind.surface_cost() {
+                colony.stockpile.add(resource, amount);
+            }
+            for &(mineral, amount) in kind.deep_cost() {
+                colony.stockpile.add_deep(mineral, amount);
+            }
+            colony.build_megastructure(kind).expect("build megastructure");
+        }
+        assert_eq!(colony.megastructure_count(), 3);
+
+        let mut synced = Colony::new(9002);
+        synced.sync_dynasty_from(&colony);
+        assert_eq!(synced.orbital_megastructures, colony.orbital_megastructures);
+        assert_eq!(
+            colony
+                .deploy_to_new_planet(9003, PlanetTheme::Archipelago)
+                .orbital_megastructures,
+            colony.orbital_megastructures
+        );
+
+        let mut baseline = Colony::new(9004);
+        baseline.bots.clear();
+        for offset in [1, 3] {
+            baseline.buildings.push(Placed {
+                kind: Building::ResearchLab,
+                tile: step_tile(baseline.core_tile, offset, 0),
+            });
+        }
+        let mut boosted = baseline.clone();
+        boosted.orbital_megastructures = OrbitalMegastructure::AetherAccelerator.bit();
+        baseline.science_tick();
+        boosted.science_tick();
+        assert_eq!(baseline.tech.progress, 2);
+        assert_eq!(boosted.tech.progress, 3);
+
+        colony.planet_index = 2;
+        colony.exotics = [0; 5];
+        assert_eq!(
+            colony.dyson_node_cost(),
+            [(Resource::IronIngot, 5), (Resource::AetherCell, 3)]
+        );
+        colony.stockpile.add(Resource::IronIngot, 5);
+        colony.stockpile.add(Resource::AetherCell, 3);
+        assert_eq!(colony.build_dyson_node(), Ok(1));
+        assert_eq!(colony.stockpile.get(Resource::IronIngot), 0);
+        assert_eq!(colony.stockpile.get(Resource::AetherCell), 0);
+    }
+
+    #[test]
+    fn planetary_shield_halves_era_burn_and_intercepts_meteors() {
+        let mut colony = Colony::new(9005);
+        colony.orbital_megastructures = OrbitalMegastructure::PlanetaryShield.bit();
+        let bot = colony.bots[0].clone();
+        for era in [WorldEra::SolarFlare, WorldEra::DeepFrost] {
+            let unshielded = bot.metabolic_burn_on_era(&colony.world, false, era, false);
+            let shielded = bot.metabolic_burn_on_era_shielded(
+                &colony.world,
+                false,
+                era,
+                false,
+                true,
+            );
+            assert!(shielded < unshielded);
+        }
+
+        let tile = step_tile(colony.core_tile, 4, 0);
+        colony.world.nodes.retain(|node| node.tile != tile);
+        colony.spawn_meteor(tile, Block::IronOre);
+        let nodes = colony.world.nodes.len();
+        let sculpt_epoch = colony.sculpt_epoch;
+        for _ in 0..30 {
+            colony.meteor_tick();
+        }
+        assert!(colony.meteors.is_empty());
+        assert_eq!(colony.stockpile.get(Resource::IronOre), 2);
+        assert_eq!(colony.stockpile.get(Resource::AetherCrystal), 1);
+        assert_eq!(colony.meteor_impacts_total, 1);
+        assert_eq!(colony.world.nodes.len(), nodes);
+        assert_eq!(colony.sculpt_epoch, sculpt_epoch);
+        assert!(colony.discovery_toasts.contains(
+            &"Planetary Shield intercepted meteor (+2 IronOre, +1 Crystal)".to_string()
+        ));
     }
 
     #[test]

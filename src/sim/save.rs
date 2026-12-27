@@ -184,6 +184,8 @@ pub struct ColonySnapshot {
     #[serde(default)]
     pub dyson_nodes: u32,
     #[serde(default)]
+    pub orbital_megastructures: u8,
+    #[serde(default)]
     pub exotics: [u32; 5],
     #[serde(default = "default_sector_index")]
     pub sector_index: u32,
@@ -282,6 +284,7 @@ impl ColonySnapshot {
             conquered_biomes: colony.conquered_biomes.clone(),
             planet_history: colony.planet_history.clone(),
             dyson_nodes: colony.dyson_nodes,
+            orbital_megastructures: colony.orbital_megastructures,
             exotics: colony.exotics,
             sector_index: colony.sector_index,
             warp_gate_built: colony.warp_gate_built,
@@ -457,6 +460,7 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         conquered_biomes: snap.conquered_biomes,
         planet_history: snap.planet_history,
         dyson_nodes: snap.dyson_nodes,
+        orbital_megastructures: snap.orbital_megastructures,
         exotics: snap.exotics,
         sector_index: snap.sector_index,
         warp_gate_built: snap.warp_gate_built,
@@ -1032,5 +1036,38 @@ mod tests {
             assert_eq!(bot.target_depth, None);
             assert_eq!(bot.carrying_deep, None);
         }
+    }
+
+    #[test]
+    fn orbital_megastructures_roundtrip_and_legacy_default() {
+        use crate::sim::OrbitalMegastructure;
+
+        let mut c = Colony::new(3309);
+        c.orbital_megastructures =
+            OrbitalMegastructure::OrbitalElevator.bit() | OrbitalMegastructure::AetherAccelerator.bit();
+        let path = temp_path("orbital_megastructures");
+        save_colony(&c, &path).expect("save megastructures");
+        let loaded = load_colony(&path).expect("load megastructures");
+        assert_eq!(loaded.orbital_megastructures, c.orbital_megastructures);
+        assert!(loaded.has_megastructure(OrbitalMegastructure::OrbitalElevator));
+        assert!(!loaded.has_megastructure(OrbitalMegastructure::PlanetaryShield));
+        assert!(loaded.has_megastructure(OrbitalMegastructure::AetherAccelerator));
+
+        let mut legacy_json =
+            serde_json::to_value(ColonySnapshot::capture(&c)).expect("snapshot JSON");
+        legacy_json
+            .as_object_mut()
+            .expect("snapshot object")
+            .remove("orbital_megastructures");
+        let legacy_path = temp_path("orbital_megastructures_legacy");
+        std::fs::write(
+            &legacy_path,
+            serde_json::to_vec(&legacy_json).expect("legacy JSON"),
+        )
+        .expect("write legacy");
+        let legacy = load_colony(&legacy_path).expect("load legacy");
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(legacy_path);
+        assert_eq!(legacy.orbital_megastructures, 0);
     }
 }

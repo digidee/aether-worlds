@@ -536,12 +536,24 @@ impl Bot {
 
     /// M28 era hazards: flare adds 20% to its existing off-road penalty;
     /// DeepFrost adds a 30% cold penalty, halved by roads or vent shelter.
+    #[allow(dead_code)]
     pub fn metabolic_burn_on_era(
         &self,
         world: &crate::voxel::World,
         on_road: bool,
         era: crate::sim::WorldEra,
         geothermal_shelter: bool,
+    ) -> f32 {
+        self.metabolic_burn_on_era_shielded(world, on_road, era, geothermal_shelter, false)
+    }
+
+    pub fn metabolic_burn_on_era_shielded(
+        &self,
+        world: &crate::voxel::World,
+        on_road: bool,
+        era: crate::sim::WorldEra,
+        geothermal_shelter: bool,
+        shielded: bool,
     ) -> f32 {
         if self.depth >= 1 {
             return self.metabolic_burn_on(world, false, 1.0);
@@ -558,6 +570,11 @@ impl Bot {
                 }
             }
             _ => 1.0,
+        };
+        let offroad_drain_mult = if shielded {
+            1.0 + (offroad_drain_mult - 1.0) * 0.5
+        } else {
+            offroad_drain_mult
         };
         self.metabolic_burn_on(world, on_road, offroad_drain_mult)
     }
