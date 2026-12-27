@@ -1119,7 +1119,7 @@ impl App {
             }
         }
 
-        if self.stashed_home_colony.is_none() && self.hud.speed > 0 {
+        if self.stashed_home_colony.is_none() && self.hud.speed > 0.0 {
             let other_colonies: Vec<(PlanetTheme, String)> = self
                 .galaxy
                 .planets
@@ -1131,7 +1131,7 @@ impl App {
                 .map(|(_, planet)| (planet.theme, planet.name.clone()))
                 .collect();
             if !other_colonies.is_empty() {
-                self.freighter_import_timer += dt * self.hud.speed as f32;
+                self.freighter_import_timer += dt * self.hud.speed;
                 while self.freighter_import_timer >= 40.0 {
                     self.freighter_import_timer -= 40.0;
                     let drop_tile = self.colony.core_tile;
@@ -1206,12 +1206,14 @@ impl App {
         // Animated camera targets (presets / fly-to / follow).
         self.cam.tick(dt);
         // M22 Pass B: advance the smooth tile-to-tile bot glide with REAL
-        // frame dt (4.2 tiles/s at 1x, clamped 1x..6x with HUD speed) so
-        // bots visibly GLIDE between tiles instead of snapping.
-        let glide_rate = 4.2 * (self.hud.speed.max(1) as f32).clamp(1.0, 6.0);
-        for b in &mut self.colony.bots {
-            if b.step_t < 1.0 {
-                b.step_t = (b.step_t + dt * glide_rate).min(1.0);
+        // frame dt (4.2 tiles/s at 1x, scaling down to 0.1x slow-mo and up to
+        // 6x fast-forward) so bots visibly GLIDE between tiles instead of snapping.
+        if self.hud.speed > 0.0 {
+            let glide_rate = 4.2 * self.hud.speed.clamp(0.1, 6.0);
+            for b in &mut self.colony.bots {
+                if b.step_t < 1.0 {
+                    b.step_t = (b.step_t + dt * glide_rate).min(1.0);
+                }
             }
         }
         // Pre-launch Planet Mastery modal: appears once as soon as Starship
@@ -2160,7 +2162,7 @@ impl App {
             .any(|bot| sim::pathfinding::heuristic(bot.tile, self.colony.core_tile) <= 4);
         let charger_level =
             (charger_count as f32 * 0.25 + if core_near { 0.15 } else { 0.0 }).min(1.0);
-        let charger_hum = if self.hud.speed == 0 {
+        let charger_hum = if self.hud.speed <= 0.0 {
             0.0
         } else {
             charger_level * work_prox
@@ -2614,10 +2616,42 @@ impl ApplicationHandler for App {
                                 self.hud.home_request = true;
                             }
                         }
-                        PhysicalKey::Code(KeyCode::Numpad1) => self.hud.speed = 1,
-                        PhysicalKey::Code(KeyCode::Numpad2) => self.hud.speed = 2,
-                        PhysicalKey::Code(KeyCode::Numpad3) => self.hud.speed = 4,
-                        PhysicalKey::Code(KeyCode::Numpad4) => self.hud.speed = 8,
+                        PhysicalKey::Code(KeyCode::Numpad1) => {
+                            self.hud.speed = 1.0;
+                            self.hud.last_speed = 1.0;
+                        }
+                        PhysicalKey::Code(KeyCode::Numpad2) => {
+                            self.hud.speed = 2.0;
+                            self.hud.last_speed = 2.0;
+                        }
+                        PhysicalKey::Code(KeyCode::Numpad3) => {
+                            self.hud.speed = 4.0;
+                            self.hud.last_speed = 4.0;
+                        }
+                        PhysicalKey::Code(KeyCode::Numpad4) => {
+                            self.hud.speed = 10.0;
+                            self.hud.last_speed = 10.0;
+                        }
+                        PhysicalKey::Code(KeyCode::NumpadSubtract) => {
+                            let cur = if self.hud.speed <= 0.0 {
+                                self.hud.last_speed
+                            } else {
+                                self.hud.speed
+                            };
+                            let next = render::hud::speed_step_down(cur);
+                            self.hud.speed = next;
+                            self.hud.last_speed = next;
+                        }
+                        PhysicalKey::Code(KeyCode::NumpadAdd) => {
+                            let cur = if self.hud.speed <= 0.0 {
+                                self.hud.last_speed
+                            } else {
+                                self.hud.speed
+                            };
+                            let next = render::hud::speed_step_up(cur);
+                            self.hud.speed = next;
+                            self.hud.last_speed = next;
+                        }
                         PhysicalKey::Code(KeyCode::KeyN) => {
                             self.hud.set_sun_mode(self.hud.sun_mode.next());
                         }
@@ -3084,7 +3118,7 @@ impl ApplicationHandler for App {
         // so 1 full 24:00 day = 2 real minutes) scaling smoothly up to 1000x
         // with a 16ms frame budget so UI stays responsive at smooth FPS!
         let sim_start = Instant::now();
-        if self.hud.speed > 0 && self.stashed_home_colony.is_none() {
+        if self.hud.speed > 0.0 && self.stashed_home_colony.is_none() {
             self.sim_tick_acc =
                 (self.sim_tick_acc + dt as f64 * 4.0 * self.hud.speed as f64).min(200.0);
             let budget = Instant::now();
@@ -3153,7 +3187,7 @@ impl ApplicationHandler for App {
             self.pending_sim_ms += sim_start.elapsed().as_secs_f32() * 1000.0;
             self.pending_sim_ticks = self.pending_sim_ticks.saturating_add(ran);
             if ran > 0 {
-                self.hud.tick_rate = 4.0 * self.hud.speed as f32;
+                self.hud.tick_rate = 4.0 * self.hud.speed;
                 // Rolling civ-score history for the HUD sparkline.
                 score::score_and_sample(&mut self.hud.score_hist, &self.colony);
             }

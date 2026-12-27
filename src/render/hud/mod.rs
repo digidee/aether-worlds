@@ -519,8 +519,8 @@ pub enum GalaxyFilter {
 }
 
 pub struct HudState {
-    pub speed: u32,
-    pub last_speed: u32,
+    pub speed: f32,
+    pub last_speed: f32,
     /// Legacy lock used by older callers; SunMode is the authoritative mode.
     pub night: bool,
     pub sun_mode: SunMode,
@@ -1262,16 +1262,56 @@ fn sep(ui: &mut egui::Ui) {
     ui.label(RichText::new("|").color(Color32::from_rgb(90, 105, 125)));
 }
 
-const SPEED_MAX: u32 = 10;
+pub const SPEED_MIN: f32 = 0.1;
+pub const SPEED_MAX: f32 = 100.0;
+const SPEED_STEPS: [f32; 16] = [
+    0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 20.0, 50.0, 100.0,
+];
 
-/// Step simulation speed down by 1x, floored at 1x.
-fn speed_step_down(current: u32) -> u32 {
-    current.saturating_sub(1).clamp(1, SPEED_MAX)
+/// Round to 2 decimals and clamp to `[SPEED_MIN, SPEED_MAX]`.
+fn speed_normalize(v: f32) -> f32 {
+    ((v * 100.0).round() / 100.0).clamp(SPEED_MIN, SPEED_MAX)
 }
 
-/// Step simulation speed up by 1x, capped at 10x.
-fn speed_step_up(current: u32) -> u32 {
-    current.saturating_add(1).clamp(1, SPEED_MAX)
+/// Step simulation speed down to the previous preset, floored at 0.1x.
+pub fn speed_step_down(current: f32) -> f32 {
+    SPEED_STEPS
+        .iter()
+        .rev()
+        .copied()
+        .find(|&s| s < current - 1e-4)
+        .unwrap_or(SPEED_MIN)
+}
+
+/// Step simulation speed up to the next preset, capped at 100x.
+pub fn speed_step_up(current: f32) -> f32 {
+    SPEED_STEPS
+        .iter()
+        .copied()
+        .find(|&s| s > current + 1e-4)
+        .unwrap_or(SPEED_MAX)
+}
+
+/// Divide simulation speed by 10x, floored at 0.1x.
+pub fn speed_div_10(current: f32) -> f32 {
+    speed_normalize(current / 10.0)
+}
+
+/// Multiply simulation speed by 10x, capped at 100x.
+pub fn speed_mul_10(current: f32) -> f32 {
+    speed_normalize(current * 10.0)
+}
+
+/// Compact strictly-ASCII label for the HUD speed readout (e.g. `0.1x`, `0.25x`, `1x`, `10x`, `100x`).
+pub fn format_speed(spd: f32) -> String {
+    let s = speed_normalize(spd);
+    if (s - s.round()).abs() < 1e-3 {
+        format!("{}x", s.round() as u32)
+    } else if (s * 10.0 - (s * 10.0).round()).abs() < 1e-3 {
+        format!("{s:.1}x")
+    } else {
+        format!("{s:.2}x")
+    }
 }
 
 /// Colored toggle button (active = amber). Returns the raw egui Response
@@ -1751,43 +1791,85 @@ pub fn draw(
         perf_monitor(ctx, st);
     }
 
-    // ---- top bar 2: pause + 1x..10x minus/plus / 24h clock / era / night / mute / seed / play / auto ----
+    // ---- top bar 2: pause + 0.1x..100x (/10, -, 1x reset, +, x10) / 24h clock / era / night / mute / seed / play / auto ----
     bar_row(ui, |ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
-        if ui.button(if st.speed == 0 { ">" } else { "||" }).clicked() {
-            if st.speed == 0 {
-                st.speed = st.last_speed.clamp(1, SPEED_MAX);
+        let paused = st.speed <= 0.0;
+        if ui
+            .button(if paused { ">" } else { "||" })
+            .on_hover_text(if paused {
+                "Resume simulation"
             } else {
-                st.last_speed = st.speed.clamp(1, SPEED_MAX);
-                st.speed = 0;
+                "Pause simulation"
+            })
+            .clicked()
+        {
+            if paused {
+                st.speed = st.last_speed.clamp(SPEED_MIN, SPEED_MAX);
+            } else {
+                st.last_speed = st.speed.clamp(SPEED_MIN, SPEED_MAX);
+                st.speed = 0.0;
             }
         }
-        let spd = if st.speed == 0 {
-            st.last_speed.clamp(1, SPEED_MAX)
+        let spd = if st.speed <= 0.0 {
+            st.last_speed.clamp(SPEED_MIN, SPEED_MAX)
         } else {
-            st.speed.clamp(1, SPEED_MAX)
+            st.speed.clamp(SPEED_MIN, SPEED_MAX)
         };
         if ui
-            .add_enabled(spd > 1, egui::Button::new("-").small())
-            .on_hover_text("Decrease simulation speed by 1x (minimum 1x)")
+            .add_enabled(spd > SPEED_MIN + 1e-4, egui::Button::new("/10").small())
+            .on_hover_text("Reduce simulation speed by 10x (minimum 0.1x)")
+            .clicked()
+        {
+            let next = speed_div_10(spd);
+            st.speed = next;
+            st.last_speed = next;
+        }
+        if ui
+            .add_enabled(spd > SPEED_MIN + 1e-4, egui::Button::new("-").small())
+            .on_hover_text("Step simulation speed down (0.1x .. 100x)")
             .clicked()
         {
             let next = speed_step_down(spd);
             st.speed = next;
             st.last_speed = next;
         }
-        let spd_col = if st.speed == 0 {
+        let spd_col = if st.speed <= 0.0 {
             Color32::from_rgb(135, 145, 160)
+        } else if spd < 1.0 - 1e-4 {
+            Color32::from_rgb(140, 225, 255)
+        } else if spd > 10.0 + 1e-4 {
+            Color32::from_rgb(255, 200, 110)
         } else {
             Color32::from_rgb(230, 240, 255)
         };
-        ui.label(RichText::new(format!("{spd:>2}x")).monospace().strong().color(spd_col));
+        let spd_lbl = format!("{:>4}", format_speed(spd));
         if ui
-            .add_enabled(spd < SPEED_MAX, egui::Button::new("+").small())
-            .on_hover_text("Increase simulation speed by 1x (maximum 10x)")
+            .add(
+                egui::Button::new(RichText::new(spd_lbl).monospace().strong().color(spd_col))
+                    .frame(false),
+            )
+            .on_hover_text("Click to reset speed to 1x")
+            .clicked()
+        {
+            st.speed = 1.0;
+            st.last_speed = 1.0;
+        }
+        if ui
+            .add_enabled(spd < SPEED_MAX - 1e-4, egui::Button::new("+").small())
+            .on_hover_text("Step simulation speed up (0.1x .. 100x)")
             .clicked()
         {
             let next = speed_step_up(spd);
+            st.speed = next;
+            st.last_speed = next;
+        }
+        if ui
+            .add_enabled(spd < SPEED_MAX - 1e-4, egui::Button::new("x10").small())
+            .on_hover_text("Increase simulation speed by 10x (maximum 100x)")
+            .clicked()
+        {
+            let next = speed_mul_10(spd);
             st.speed = next;
             st.last_speed = next;
         }
@@ -5091,8 +5173,8 @@ pub(super) fn era_forecast_tooltip(colony: &Colony) -> String {
 impl Default for HudState {
     fn default() -> Self {
         Self {
-            speed: 1,
-            last_speed: 1,
+            speed: 1.0,
+            last_speed: 1.0,
             night: false,
             sun_mode: SunMode::Orbit,
             fog_of_war: true,
@@ -5436,15 +5518,39 @@ mod tests {
     }
 
     #[test]
-    fn speed_step_buttons_clamp_to_1x_through_10x() {
-        assert_eq!(speed_step_down(0), 1);
-        assert_eq!(speed_step_down(1), 1);
-        assert_eq!(speed_step_down(5), 4);
-        assert_eq!(speed_step_down(10), 9);
-        assert_eq!(speed_step_up(0), 1);
-        assert_eq!(speed_step_up(1), 2);
-        assert_eq!(speed_step_up(9), 10);
-        assert_eq!(speed_step_up(10), 10);
+    fn speed_step_and_x10_controls_cover_slowmo_through_100x() {
+        assert!((speed_step_down(0.0) - 0.1).abs() < 1e-4);
+        assert!((speed_step_down(0.1) - 0.1).abs() < 1e-4);
+        assert!((speed_step_down(1.0) - 0.5).abs() < 1e-4);
+        assert!((speed_step_down(0.5) - 0.25).abs() < 1e-4);
+        assert!((speed_step_down(0.25) - 0.1).abs() < 1e-4);
+        assert!((speed_step_down(5.0) - 4.0).abs() < 1e-4);
+        assert!((speed_step_down(100.0) - 50.0).abs() < 1e-4);
+
+        assert!((speed_step_up(0.0) - 0.1).abs() < 1e-4);
+        assert!((speed_step_up(0.1) - 0.25).abs() < 1e-4);
+        assert!((speed_step_up(0.5) - 1.0).abs() < 1e-4);
+        assert!((speed_step_up(1.0) - 2.0).abs() < 1e-4);
+        assert!((speed_step_up(10.0) - 20.0).abs() < 1e-4);
+        assert!((speed_step_up(50.0) - 100.0).abs() < 1e-4);
+        assert!((speed_step_up(100.0) - 100.0).abs() < 1e-4);
+
+        assert!((speed_div_10(100.0) - 10.0).abs() < 1e-4);
+        assert!((speed_div_10(10.0) - 1.0).abs() < 1e-4);
+        assert!((speed_div_10(1.0) - 0.1).abs() < 1e-4);
+        assert!((speed_div_10(0.1) - 0.1).abs() < 1e-4);
+
+        assert!((speed_mul_10(0.1) - 1.0).abs() < 1e-4);
+        assert!((speed_mul_10(1.0) - 10.0).abs() < 1e-4);
+        assert!((speed_mul_10(10.0) - 100.0).abs() < 1e-4);
+        assert!((speed_mul_10(100.0) - 100.0).abs() < 1e-4);
+
+        assert_eq!(format_speed(0.1), "0.1x");
+        assert_eq!(format_speed(0.25), "0.25x");
+        assert_eq!(format_speed(0.5), "0.5x");
+        assert_eq!(format_speed(1.0), "1x");
+        assert_eq!(format_speed(10.0), "10x");
+        assert_eq!(format_speed(100.0), "100x");
     }
 
     /// M16 P2: HudState::default() initializes the overview state cleanly
