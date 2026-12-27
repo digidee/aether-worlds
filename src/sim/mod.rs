@@ -3877,25 +3877,41 @@ impl Colony {
             .collect();
         let mut rng = SmallRng::seed_from_u64(self.seed ^ self.tick_count);
 
+        let severe_wood_famine = self.tick_count >= 1200
+            && self.stockpile.get(Resource::Wood) == 0
+            && self.stockpile.get(Resource::Planks) < 8
+            && self.tick_count.saturating_sub(self.last_mine_tick) >= 144;
         for hub in hubs {
             // Use the same knowledge boundary as the planner: hidden trees and
             // hidden city hubs cannot influence an automatic world change.
+            let max_radius = if severe_wood_famine { 8usize } else { 24usize };
+            let target_wood = if severe_wood_famine { 2 } else { 8 };
             let local_wood = self
                 .world
                 .nodes
                 .iter()
                 .filter(|node| {
                     node.kind == crate::voxel::block::Block::Wood
-                        && node.tile.face_dist(hub) <= 24
+                        && (if node.tile.face == hub.face {
+                            node.tile.face_dist(hub) as usize
+                        } else {
+                            pathfinding::heuristic(node.tile, hub)
+                        }) <= max_radius
                         && self.is_tile_discovered(node.tile)
                         && self.can_work_from(hub, node.tile)
                 })
                 .count();
-            if local_wood >= 8 {
+            if local_wood >= target_wood {
                 continue;
             }
 
-            let Some(tile) = self.open_surface_candidate(hub, 4, &mut rng) else {
+            let candidate = if severe_wood_famine {
+                self.open_surface_candidate_famine(hub, &mut rng)
+                    .or_else(|| self.open_surface_candidate(hub, 4, &mut rng))
+            } else {
+                self.open_surface_candidate(hub, 4, &mut rng)
+            };
+            let Some(tile) = candidate else {
                 continue;
             };
             self.world.add_node(crate::voxel::SurfaceNode {
