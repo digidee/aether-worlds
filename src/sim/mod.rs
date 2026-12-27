@@ -748,6 +748,9 @@ pub struct Colony {
     pub wood_chopped_total: u32,
     pub mineral_mined_total: u32,
     pub hammer_taps_total: u32,
+    /// Runtime-only ticks elapsed without any bot hammering an unpaid earthwork
+    /// blueprint (prunes energetically unreachable ghosts; never prunes paid sites).
+    pub blueprint_idle_ticks: std::collections::HashMap<TileCoord, u32>,
     /// Last tile a bot mined (mining spark FX anchor).
     pub last_harvest: Option<TileCoord>,
     pub tick_count: u64,
@@ -1306,6 +1309,7 @@ impl Colony {
             road_decks: std::collections::HashMap::new(),
             tunnels: std::collections::HashMap::new(),
             blueprints: Vec::new(),
+            blueprint_idle_ticks: std::collections::HashMap::new(),
             dig_orders: Vec::new(),
             core_tunnels: Vec::new(),
             filled_tiles: std::collections::HashSet::new(),
@@ -3073,7 +3077,8 @@ impl Colony {
             matches!(
                 bp.kind,
                 BlueprintKind::Build { .. } | BlueprintKind::RocketStage { .. }
-            ) || self.blueprint_is_workable_with_knowledge(&knowledge, bp)
+            ) || (self.blueprint_is_workable_with_knowledge(&knowledge, bp)
+                && self.blueprint_idle_ticks.get(&bp.tile).copied().unwrap_or(0) < 240)
         }).collect();
         let mut i = 0usize;
         self.blueprints.retain(|_| {
@@ -3081,6 +3086,8 @@ impl Colony {
             i += 1;
             k
         });
+        self.blueprint_idle_ticks
+            .retain(|tile, _| self.blueprints.iter().any(|bp| bp.tile == *tile));
         before - self.blueprints.len()
     }
 
@@ -3626,6 +3633,21 @@ impl Colony {
         self.forest_regrowth_tick();
         self.quarry_outcrop_tick();
         self.fog_tick();
+        if !self.blueprints.is_empty() {
+            for bp in &self.blueprints {
+                if !matches!(
+                    bp.kind,
+                    BlueprintKind::Build { .. } | BlueprintKind::RocketStage { .. }
+                ) {
+                    let counter = self.blueprint_idle_ticks.entry(bp.tile).or_insert(0);
+                    *counter = counter.saturating_add(1);
+                }
+            }
+            self.blueprint_idle_ticks
+                .retain(|tile, _| self.blueprints.iter().any(|bp| bp.tile == *tile));
+        } else if !self.blueprint_idle_ticks.is_empty() {
+            self.blueprint_idle_ticks.clear();
+        }
         if self.tick_count.is_multiple_of(64) && !self.blueprints.is_empty() {
             self.prune_dead_blueprints();
         }
@@ -3809,18 +3831,22 @@ impl Colony {
 
         for hub in hubs {
             if stone_needed {
+                let stone_famine =
+                    self.tick_count.saturating_sub(self.last_stone_mine_tick) >= 160;
+                let max_radius = if stone_famine { 12 } else { 24 };
+                let target_count = if stone_famine { 2 } else { 4 };
                 let local_stone = self
                     .world
                     .nodes
                     .iter()
                     .filter(|node| {
                         node.kind == crate::voxel::block::Block::Stone
-                            && node.tile.face_dist(hub) <= 24
+                            && node.tile.face_dist(hub) <= max_radius
                             && self.is_tile_discovered(node.tile)
                             && self.can_work_from(hub, node.tile)
                     })
                     .count();
-                if local_stone < 4
+                if local_stone < target_count
                     && let Some(tile) = self.open_surface_candidate(hub, 5, &mut rng)
                 {
                     self.world.add_node(crate::voxel::SurfaceNode {

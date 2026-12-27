@@ -211,6 +211,8 @@ impl OptimalAgent {
         let space_cost = space_program_cost(colony);
         let space_program_active = colony.has_orbital_rocketry() && colony.starship_stage < 5;
         let research_complete = colony.tech.next().is_none();
+        let pause_research_for_space =
+            research_complete || (space_program_active && !space_cost.is_empty());
         let stonecutter_started =
             colony.count_or_planned(Building::Stonecutter) >= 1;
         let core_industry_ready = stonecutter_started
@@ -328,7 +330,7 @@ impl OptimalAgent {
         };
         if auto_build
             && core_industry_ready
-            && !research_complete
+            && !pause_research_for_space
             && research_lab_ready
             && afford(colony, Building::ResearchLab)
         {
@@ -343,6 +345,11 @@ impl OptimalAgent {
         let needed_planks = space_cost
             .iter()
             .find(|(resource, _)| *resource == Resource::Planks)
+            .map(|(_, amount)| *amount)
+            .unwrap_or(0);
+        let needed_bricks = space_cost
+            .iter()
+            .find(|(resource, _)| *resource == Resource::StoneBrick)
             .map(|(_, amount)| *amount)
             .unwrap_or(0);
         // Keep a full workforce while the space program needs Planks, but
@@ -381,7 +388,9 @@ impl OptimalAgent {
             && core_industry_ready
             && known_bot_count >= 6
             && lab_count >= 1
-            && !research_complete
+            && !pause_research_for_space
+            && (needed_bricks == 0
+                || colony.stockpile.get(Resource::StoneBrick) >= needed_bricks + 4)
             && res_count < lab_count * 2;
         if researcher_needed
             && recruit_afford(colony, BotKind::Researcher, known_bot_count, work_cap)

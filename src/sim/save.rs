@@ -410,6 +410,7 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         wood_chopped_total: 0,
         mineral_mined_total: 0,
         hammer_taps_total: 0,
+        blueprint_idle_ticks: std::collections::HashMap::new(),
         last_harvest: None,
         tick_count: snap.tick_count,
         quest_step: snap.quest_step,

@@ -1831,6 +1831,7 @@ fn engineering_tick_with_crew_and_knowledge(
             }
             bp.progress += power;
             colony.hammer_taps_total = colony.hammer_taps_total.saturating_add(1);
+            colony.blueprint_idle_ticks.insert(bp_tile, 0);
             colony.last_harvest = Some(bp_tile);
             if bp.progress < bp.kind.work_required() {
                 return true; // handled: engineer working (claim the tick!)
