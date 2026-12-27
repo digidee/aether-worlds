@@ -88,7 +88,7 @@ impl Tool {
     pub fn on_hover_text(self) -> &'static str {
         match self {
             Tool::Inspect => "Inspect [1]: select bots / buildings / tiles",
-            Tool::Cut => "Cut [2]: FREE — dig hills down 1 layer (yields +1 Dirt or +1 Stone for Fill!)",
+            Tool::Cut => "Cut [2]: FREE -- dig hills down 1 layer (yields +1 Dirt or +1 Stone for Fill!)",
             Tool::Fill => "Fill [3]: Raise terrain 1 layer (costs 1 Dirt or Stone earned from Cut)",
             Tool::Tunnel => {
                 "Tunnel [4]: Dig a flat mountain tunnel (requires WoodPick, yields +1 Stone)"
@@ -1654,7 +1654,7 @@ pub fn draw(
             0 => "Workshop auto-crafts WoodPick as soon as you have 4 Planks (unlocks Stone mining)".to_string(),
             1 => "Workshop auto-crafts StonePick as soon as you have 4 Planks + 4 StoneBricks (unlocks IronOre)".to_string(),
             2 => "Workshop auto-crafts IronPick as soon as you have 4 Planks + 4 IronIngots (unlocks AetherCore!)".to_string(),
-            _ => "Max pickaxe tier (IronPick) — bots can mine Wood, Stone, IronOre, and AetherCore!".to_string(),
+            _ => "Max pickaxe tier (IronPick) -- bots can mine Wood, Stone, IronOre, and AetherCore!".to_string(),
         };
         ui.label(
             RichText::new(format!(
@@ -2536,12 +2536,12 @@ pub fn draw(
             let tip: Option<&'static str> = if colony.can_launch_starship() {
                 Some("Tip: Press [LAUNCH STARSHIP!] to deploy Top 4 bots to a new world")
             } else if any_low && count(Building::ChargingStation) == 0 {
-                Some("Tip: Build Charger (4P+4B) & Roads — off-road drains 3-8x faster!")
+                Some("Tip: Build Charger (4P+4B) & Roads -- off-road drains 3-8x faster!")
             } else if colony.tools.effective() == 0
                 && count(Building::Sawmill) >= 1
                 && count(Building::Workshop) == 0
             {
-                Some("Tip: Build Workshop (6P) — auto-crafts picks as materials arrive")
+                Some("Tip: Build Workshop (6P) -- auto-crafts picks as materials arrive")
             } else if count(Building::Stonecutter) >= 1
                 && colony.stockpile.get(Resource::StoneBrick) == 0
                 && colony.stockpile.get(Resource::Dirt) == 0
@@ -3423,7 +3423,7 @@ fn bot_inspector(
     let ok_col = Color32::from_rgb(150, 235, 200);
     let (status, status_col) = if !known_tile {
         (
-            "Unexplored — location contents hidden".to_string(),
+            "Unexplored -- location contents hidden".to_string(),
             Color32::from_rgb(170, 185, 205),
         )
     } else if bot.is_depleted() {
@@ -3819,7 +3819,7 @@ fn building_inspector(
                             sel.u,
                             sel.v
                         ));
-                        ui.label("Unexplored — terrain and resources hidden");
+                        ui.label("Unexplored -- terrain and resources hidden");
                         if ui.button("[X]").clicked() {
                             st.selected_building = None;
                             st.selected_tile = None;
@@ -4045,7 +4045,7 @@ fn building_inspector(
                                 if let Some((s, frac)) = colony.rocket_stage_in_progress() {
                                     ui.label(
                                         RichText::new(format!(
-                                            "Building Stage {s}: {} — {}",
+                                            "Building Stage {s}: {} -- {}",
                                             (frac * 100.0) as u32,
                                             rocket_stage_name(s)
                                         ))
@@ -4060,7 +4060,7 @@ fn building_inspector(
                                 }
                                 if colony.starship_launched {
                                     ui.label(
-                                        RichText::new("Status: LAUNCHED — Champion crew aboard!")
+                                        RichText::new("Status: LAUNCHED -- Champion crew aboard!")
                                             .color(Color32::from_rgb(120, 230, 140))
                                             .size(11.0),
                                     );
@@ -4969,7 +4969,7 @@ fn victory_modal_window(ctx: &egui::Context, colony: &Colony, st: &mut HudState)
                     } else {
                         Color32::from_rgba_unmultiplied(40, 50, 66, 255)
                     });
-                    let resp = ui.add(btn).on_hover_text(format!("{} — {}", t.name(), t.description()));
+                    let resp = ui.add(btn).on_hover_text(format!("{} -- {}", t.name(), t.description()));
                     if resp.clicked() {
                         st.next_planet_theme = Some(t);
                     }

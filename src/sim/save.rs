@@ -1070,4 +1070,71 @@ mod tests {
         let _ = std::fs::remove_file(legacy_path);
         assert_eq!(legacy.orbital_megastructures, 0);
     }
+
+    #[test]
+    fn full_deep_mining_megastructures_and_legacy_fuzz_roundtrip() {
+        use crate::sim::OrbitalMegastructure;
+        use crate::sim::buildings::{Building, CoreTunnel, DigOrder, Placed};
+        use crate::sim::economy::DeepMineral;
+        use crate::voxel::{Face, TileCoord, UndergroundCell};
+
+        let mut c = Colony::new(4242);
+        c.discovered.fill(255);
+        c.orbital_megastructures = OrbitalMegastructure::OrbitalElevator.bit()
+            | OrbitalMegastructure::PlanetaryShield.bit()
+            | OrbitalMegastructure::AetherAccelerator.bit();
+        for (i, m) in DeepMineral::ALL.into_iter().enumerate() {
+            c.stockpile.add_deep(m, (i as u32 + 1) * 3);
+        }
+        let shaft_a = TileCoord::new(Face::PosY, 31, 31);
+        let shaft_b = TileCoord::new(Face::NegY, 31, 31);
+        c.buildings.push(Placed { kind: Building::MineShaft, tile: shaft_a });
+        c.buildings.push(Placed { kind: Building::MineShaft, tile: shaft_b });
+        c.dig_orders.push(DigOrder { tile: shaft_a, depth: 3 });
+        c.core_tunnels.push(CoreTunnel {
+            shaft_a,
+            shaft_b,
+            progress: 1.0,
+            complete: true,
+            yielded_steps: 4,
+        });
+        c.world.underground.overrides.insert(
+            (shaft_a, 3),
+            UndergroundCell::Excavated { lantern: true },
+        );
+
+        let path = temp_path("full_overnight_roundtrip");
+        save_colony(&c, &path).expect("save full colony");
+        let loaded = load_colony(&path).expect("load full colony");
+        assert_eq!(loaded.orbital_megastructures, c.orbital_megastructures);
+        for m in DeepMineral::ALL {
+            assert_eq!(loaded.stockpile.get_deep(m), c.stockpile.get_deep(m));
+        }
+        assert_eq!(loaded.core_tunnels, c.core_tunnels);
+        assert_eq!(loaded.dig_orders, c.dig_orders);
+        assert!(loaded.world.is_underground_excavated(shaft_a, 3));
+
+        // Fuzz stripping every optional new field one by one (legacy save safety).
+        let base_json = serde_json::to_value(ColonySnapshot::capture(&c)).expect("json");
+        for optional_key in [
+            "orbital_megastructures",
+            "core_tunnels",
+            "dig_orders",
+            "underground",
+            "deep_counts",
+        ] {
+            let mut stripped = base_json.clone();
+            if let Some(obj) = stripped.as_object_mut() {
+                obj.remove(optional_key);
+            }
+            let p = temp_path(&format!("fuzz_strip_{optional_key}"));
+            std::fs::write(&p, serde_json::to_vec(&stripped).expect("bytes")).expect("write");
+            let restored = load_colony(&p).unwrap_or_else(|e| {
+                panic!("failed loading snapshot without '{optional_key}': {e}")
+            });
+            let _ = std::fs::remove_file(p);
+            assert_eq!(restored.seed, c.seed);
+        }
+        let _ = std::fs::remove_file(path);
+    }
 }

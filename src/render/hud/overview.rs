@@ -1011,13 +1011,13 @@ pub(super) fn overview_tech_quests_tab(ui: &mut egui::Ui, colony: &Colony) {
     // Launch status line.
     if colony.starship_launched {
         ui.label(
-            RichText::new("[x] Stage 5: LIFTOFF — Champion crew ascending to orbit!")
+            RichText::new("[x] Stage 5: LIFTOFF -- Champion crew ascending to orbit!")
                 .color(OV_GREEN)
                 .size(11.0),
         );
     } else if colony.can_launch_starship() {
         ui.label(
-            RichText::new("[>] READY TO LAUNCH — press [LAUNCH STARSHIP!] on the CIV SCORE card")
+            RichText::new("[>] READY TO LAUNCH -- press [LAUNCH STARSHIP!] on the CIV SCORE card")
                 .color(OV_AMBER)
                 .size(11.0),
         );
@@ -1279,7 +1279,7 @@ pub(super) fn discovered_terrain_census(colony: &Colony) -> TerrainCensus {
 pub(super) fn overview_cities_world_tab(ui: &mut egui::Ui, colony: &Colony, st: &mut HudState) {
     // ---- Section A: 360° voxel planet summary ----
     ui.label(
-        RichText::new("A. 360° VOXEL PLANET SUMMARY")
+        RichText::new("A. 360-DEG VOXEL PLANET SUMMARY")
             .strong()
             .color(Color32::from_rgb(190, 205, 225)),
     );
