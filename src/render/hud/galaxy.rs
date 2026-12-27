@@ -182,6 +182,33 @@ pub(super) fn galaxy_hud(
                 if matching_count == 0 {
                     ui.label(RichText::new("(no matching planets)").color(OV_GRAY));
                 }
+                if let Some(bounty) = &system.active_bounty {
+                    ui.separator();
+                    ui.label(RichText::new("RIVAL TRADE BOUNTY").strong().color(OV_AMBER));
+                    ui.label(format!(
+                        "{} requests {} {}",
+                        bounty.faction.name(),
+                        bounty.request_amount,
+                        bounty.request_resource.name()
+                    ));
+                    ui.label(format!(
+                        "Reward: +{} {} + {} Sci",
+                        bounty.reward_deep_amount,
+                        bounty.reward_deep.name(),
+                        bounty.reward_science
+                    ));
+                    if ui
+                        .add_enabled(
+                            colony
+                                .stockpile
+                                .has(bounty.request_resource, bounty.request_amount),
+                            egui::Button::new("[Fulfill Bounty]"),
+                        )
+                        .clicked()
+                    {
+                        st.fulfill_bounty_request = true;
+                    }
+                }
                 if !system.probes.is_empty() {
                     ui.separator();
                     ui.label(RichText::new("ACTIVE PROBES").color(OV_CYAN).size(10.5));

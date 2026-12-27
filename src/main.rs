@@ -1360,6 +1360,7 @@ impl App {
         }
         if self.stashed_home_colony.is_some() {
             self.hud.sign_pact_request = None;
+            self.hud.fulfill_bounty_request = false;
             self.hud.annex_planet_request = None;
             self.hud.build_dyson_node_request = false;
             self.hud.build_megastructure_request = None;
@@ -1393,6 +1394,24 @@ impl App {
                 },
                 "[DIPLO]",
             );
+        }
+        if std::mem::take(&mut self.hud.fulfill_bounty_request) {
+            match self.galaxy.fulfill_bounty(&mut self.colony) {
+                Ok(msg) => {
+                    self.audio.trigger(audio::Sfx::TechUnlock);
+                    self.hud.active_toast = Some((msg.clone(), 4.5));
+                    self.note_action(
+                        &ActionResult {
+                            executed: true,
+                            label: msg,
+                            tile: Some(self.colony.core_tile),
+                            feed: Some(FeedKind::Tech),
+                        },
+                        "[DIPLO]",
+                    );
+                }
+                Err(msg) => self.hud.active_toast = Some((msg, 3.5)),
+            }
         }
         if let Some(idx) = std::mem::take(&mut self.hud.annex_planet_request)
             && self.colony.stockpile.has(Resource::AetherCell, 6)

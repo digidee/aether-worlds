@@ -76,6 +76,17 @@ pub struct ObserverProbe {
     pub duration: f32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RivalBounty {
+    pub faction: Faction,
+    pub request_resource: crate::sim::economy::Resource,
+    pub request_amount: u32,
+    pub reward_deep: crate::sim::economy::DeepMineral,
+    pub reward_deep_amount: u32,
+    pub reward_science: u32,
+    pub expires_tick: u64,
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct FreighterShip {
@@ -99,6 +110,8 @@ pub struct GalaxySystem {
     pub vesper_dyson: u32,
     pub solaris_pact: bool,
     pub vesper_pact: bool,
+    #[serde(default)]
+    pub active_bounty: Option<RivalBounty>,
 }
 
 struct Rng(u64);
@@ -223,6 +236,7 @@ impl GalaxySystem {
             vesper_dyson: 1,
             solaris_pact: false,
             vesper_pact: false,
+            active_bounty: None,
         }
     }
 
@@ -243,23 +257,120 @@ impl GalaxySystem {
     }
 
     pub fn rival_tick(&mut self, tick_count: u64) -> Option<String> {
-        if !self.rivals_enabled || tick_count == 0 || !tick_count.is_multiple_of(400) {
+        if self
+            .active_bounty
+            .as_ref()
+            .is_some_and(|bounty| tick_count >= bounty.expires_tick)
+        {
+            self.active_bounty = None;
+        }
+        if !self.rivals_enabled || tick_count == 0 {
             return None;
         }
-        let solaris = (tick_count / 400) % 2 == 1;
-        let (faction, count) = if solaris {
-            (Faction::Solaris, &mut self.solaris_dyson)
-        } else {
-            (Faction::Vesper, &mut self.vesper_dyson)
-        };
-        if *count >= 24 {
-            return None;
+
+        let mut message = None;
+        if tick_count.is_multiple_of(400) {
+            let solaris = (tick_count / 400) % 2 == 1;
+            let (faction, count) = if solaris {
+                (Faction::Solaris, &mut self.solaris_dyson)
+            } else {
+                (Faction::Vesper, &mut self.vesper_dyson)
+            };
+            if *count < 24 {
+                *count += 1;
+                message = Some(format!(
+                    "{} launched Dyson Collector #{}/24",
+                    faction.name(),
+                    *count
+                ));
+            }
         }
-        *count += 1;
-        Some(format!(
-            "{} launched Dyson Collector #{}/24",
-            faction.name(),
-            *count
+
+        if tick_count % 1200 == 600 {
+            let neutral: Vec<usize> = self
+                .planets
+                .iter()
+                .enumerate()
+                .filter(|(_, planet)| !planet.colonized && planet.owner == Faction::Neutral)
+                .map(|(idx, _)| idx)
+                .collect();
+            if neutral.len() > 2 {
+                let faction = if (tick_count / 1200).is_multiple_of(2) {
+                    Faction::Solaris
+                } else {
+                    Faction::Vesper
+                };
+                let idx = neutral[(tick_count / 1200) as usize % neutral.len()];
+                let planet = &mut self.planets[idx];
+                planet.owner = faction;
+                planet.colonized = true;
+                planet.surveyed = true;
+                message = Some(format!("{} claimed {}!", faction.name(), planet.name));
+            }
+        }
+
+        use crate::sim::economy::{DeepMineral, Resource};
+        if tick_count % 600 == 200 && self.active_bounty.is_none() {
+            let offers = [
+                (Resource::IronIngot, 12, DeepMineral::Titanium, 3, 40),
+                (Resource::StoneBrick, 10, DeepMineral::Quartz, 3, 35),
+                (Resource::AetherCell, 8, DeepMineral::Uranium, 3, 55),
+                (Resource::Planks, 14, DeepMineral::Copper, 4, 30),
+            ];
+            let slot = ((tick_count - 200) / 600) as usize % offers.len();
+            let faction = if slot.is_multiple_of(2) {
+                Faction::Solaris
+            } else {
+                Faction::Vesper
+            };
+            let (resource, amount, deep, deep_amount, science) = offers[slot];
+            self.active_bounty = Some(RivalBounty {
+                faction,
+                request_resource: resource,
+                request_amount: amount,
+                reward_deep: deep,
+                reward_deep_amount: deep_amount,
+                reward_science: science,
+                expires_tick: tick_count + 500,
+            });
+            message = Some(format!(
+                "{} posted trade bounty: {} {}",
+                faction.short_tag(),
+                amount,
+                resource.name()
+            ));
+        }
+        message
+    }
+
+    pub fn fulfill_bounty(&mut self, colony: &mut crate::sim::Colony) -> Result<String, String> {
+        let bounty = self
+            .active_bounty
+            .clone()
+            .ok_or_else(|| "No active rival trade bounty".to_string())?;
+        if !colony
+            .stockpile
+            .has(bounty.request_resource, bounty.request_amount)
+        {
+            return Err(format!(
+                "Bounty requires {} {}",
+                bounty.request_amount,
+                bounty.request_resource.name()
+            ));
+        }
+        colony
+            .stockpile
+            .remove(bounty.request_resource, bounty.request_amount);
+        colony
+            .stockpile
+            .add_deep(bounty.reward_deep, bounty.reward_deep_amount);
+        colony.tech.add_science(bounty.reward_science);
+        self.active_bounty = None;
+        Ok(format!(
+            "Bounty complete! +{} {} +{} Sci",
+            bounty.reward_deep_amount,
+            bounty.reward_deep.name(),
+            bounty.reward_science
         ))
     }
 
@@ -1089,6 +1200,48 @@ mod tests {
         assert!(system.annex_rival_planet(5).is_ok());
         assert_eq!(system.planets[5].owner, Faction::Player);
         assert!(system.planets[5].colonized);
+    }
+
+    #[test]
+    fn rival_expansion_and_bounty_fulfillment_work_deterministically() {
+        use crate::sim::economy::{DeepMineral, Resource};
+
+        let mut system = system();
+        system.rivals_enabled = true;
+        let neutral_before = system
+            .planets
+            .iter()
+            .filter(|planet| !planet.colonized && planet.owner == Faction::Neutral)
+            .count();
+        assert!(system.rival_tick(600).unwrap().contains("claimed"));
+        let neutral_after = system
+            .planets
+            .iter()
+            .filter(|planet| !planet.colonized && planet.owner == Faction::Neutral)
+            .count();
+        assert_eq!(neutral_after, neutral_before - 1);
+        assert!(neutral_after >= 2);
+
+        assert_eq!(
+            system.rival_tick(200).as_deref(),
+            Some("SOL posted trade bounty: 12 Ingots")
+        );
+        let bounty = system.active_bounty.clone().unwrap();
+        assert_eq!(bounty.faction, Faction::Solaris);
+        assert_eq!(bounty.request_resource, Resource::IronIngot);
+        assert_eq!(bounty.request_amount, 12);
+        assert_eq!(bounty.expires_tick, 700);
+
+        let mut colony = crate::sim::Colony::new(42);
+        assert!(system.fulfill_bounty(&mut colony).is_err());
+        assert!(system.active_bounty.is_some());
+        colony.stockpile.add(Resource::IronIngot, 12);
+        let message = system.fulfill_bounty(&mut colony).unwrap();
+        assert_eq!(message, "Bounty complete! +3 Titanium +40 Sci");
+        assert_eq!(colony.stockpile.get(Resource::IronIngot), 0);
+        assert_eq!(colony.stockpile.get_deep(DeepMineral::Titanium), 3);
+        assert_eq!(colony.tech.progress, 40);
+        assert!(system.active_bounty.is_none());
     }
 
     #[test]

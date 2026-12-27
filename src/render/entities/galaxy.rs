@@ -320,6 +320,51 @@ pub fn build_galaxy_empire_instances(
         }
     }
 
+    for (idx, planet) in system.planets.iter().enumerate() {
+        if !matches!(
+            planet.owner,
+            galaxy::Faction::Solaris | galaxy::Faction::Vesper
+        ) {
+            continue;
+        }
+        let center = system.planet_pos(idx, time);
+        let color = planet.owner.color();
+        let radius = planet.planet_radius * 1.55;
+        for segment in 0..12 {
+            let angle = segment as f32 * std::f32::consts::TAU / 12.0 + time * 0.16;
+            let (sin_a, cos_a) = angle.sin_cos();
+            let pos = center + Vec3::new(radius * cos_a, 0.0, radius * sin_a);
+            out.push(voyage_cube(
+                Mat4::from_translation(pos)
+                    * Mat4::from_rotation_y(-angle)
+                    * Mat4::from_scale(Vec3::new(0.28, 0.28, radius * 0.30)),
+                color,
+                [color[0] * 1.8, color[1] * 1.8, color[2] * 1.8],
+            ));
+        }
+        for corvette in 0..2 {
+            let angle = time * 0.9 + corvette as f32 * std::f32::consts::PI;
+            let (sin_a, cos_a) = angle.sin_cos();
+            let forward = Vec3::new(-sin_a, 0.0, cos_a);
+            let pos = center + Vec3::new(radius * cos_a, 0.0, radius * sin_a);
+            let rotation = Quat::from_rotation_arc(Vec3::Y, forward);
+            out.push(voyage_cube(
+                Mat4::from_translation(pos)
+                    * Mat4::from_mat3(Mat3::from_quat(rotation))
+                    * Mat4::from_scale(Vec3::new(1.2, 0.8, 2.8)),
+                color,
+                [color[0] * 1.4, color[1] * 1.4, color[2] * 1.4],
+            ));
+            out.push(voyage_cube(
+                Mat4::from_translation(pos - forward * 2.4)
+                    * Mat4::from_mat3(Mat3::from_quat(rotation))
+                    * Mat4::from_scale(Vec3::new(0.65, 0.65, 1.4)),
+                color,
+                [color[0] * 2.2, color[1] * 2.2, color[2] * 2.2],
+            ));
+        }
+    }
+
     for ship in system.freighter_ships(time) {
         let color = ship.color;
         let tint = [
