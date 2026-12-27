@@ -741,8 +741,14 @@ fn find_city_site(colony: &mut Colony) -> Option<TileCoord> {
         if (22..=50).contains(&nearest) {
             s += 15; // highway sweet spot
         }
+        if (MIN_CITY_SEP..=34).contains(&nearest) {
+            s += 4; // compact inter-city highway connects faster
+        }
         if nearest > 65 {
             s -= 10; // too far: highways would be impractical
+        }
+        if colony.same_component(tile, colony.core_tile) {
+            s += 12; // land-linked city gets faster workforce & network bonus
         }
         if cardinals
             .iter()
