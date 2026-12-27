@@ -124,6 +124,8 @@ pub struct ColonySnapshot {
     #[serde(default)]
     pub last_stone_mine_tick: u64,
     #[serde(default)]
+    pub last_iron_mine_tick: u64,
+    #[serde(default)]
     pub quest_step: usize,
     pub tick_count: u64,
     pub sim_seconds: f64,
@@ -239,6 +241,7 @@ impl ColonySnapshot {
             sculpt_epoch: colony.sculpt_epoch,
             mined_total: colony.mined_total,
             last_stone_mine_tick: colony.last_stone_mine_tick,
+            last_iron_mine_tick: colony.last_iron_mine_tick,
             quest_step: colony.quest_step,
             tick_count: colony.tick_count,
             sim_seconds: colony.sim_seconds,
@@ -407,6 +410,7 @@ pub fn load_colony(path: &Path) -> Result<Colony, String> {
         mined_total: snap.mined_total,
         last_mine_tick: snap.tick_count,
         last_stone_mine_tick: snap.last_stone_mine_tick,
+        last_iron_mine_tick: snap.last_iron_mine_tick,
         wood_chopped_total: 0,
         mineral_mined_total: 0,
         hammer_taps_total: 0,

@@ -744,6 +744,7 @@ pub struct Colony {
     pub last_mine_tick: u64,
     /// Tick of the most recent Stone deposit, independent of other resources.
     pub last_stone_mine_tick: u64,
+    pub last_iron_mine_tick: u64,
     /// Tactile audio counters (runtime only; snapshots intentionally omit them).
     pub wood_chopped_total: u32,
     pub mineral_mined_total: u32,
@@ -1288,6 +1289,7 @@ impl Colony {
             mined_total: 0,
             last_mine_tick: 0,
             last_stone_mine_tick: 0,
+            last_iron_mine_tick: 0,
             wood_chopped_total: 0,
             mineral_mined_total: 0,
             hammer_taps_total: 0,
@@ -2973,6 +2975,12 @@ impl Colony {
     /// 2..=6) so newly born/recruited bots fan out visibly around EACH
     /// city perimeter instead of hiding inside its hub.
     pub fn bot_spawn_tile_near(&self, hub: TileCoord, slot: usize) -> TileCoord {
+        let hub_comp = self.reachable.get(hub.index()).copied().unwrap_or(0);
+        let walkable_with_hub = |t: TileCoord| {
+            self.reachable.is_empty()
+                || hub_comp == 0
+                || self.reachable.get(t.index()).copied().unwrap_or(0) == hub_comp
+        };
         let mut ring: Vec<TileCoord> = Vec::new();
         for r in 2..=6i32 {
             for dv in -r..=r {
@@ -2983,7 +2991,32 @@ impl Colony {
                     let t = step_tile(hub, du, dv);
                     if self.world.height(t) >= SEA_LEVEL
                         && !self.world.is_water(t)
+                        && self.world.node_at(t).is_none()
                         && !self.buildings.iter().any(|b| b.tile == t)
+                        && walkable_with_hub(t)
+                    {
+                        ring.push(t);
+                    }
+                }
+            }
+            if !ring.is_empty() {
+                return ring[slot % ring.len()];
+            }
+        }
+        // Fallback: allow paved Road/Ramp tiles or ring 1 in the hub's walkable
+        // component so a densely built plaza never maroons newly hatched bots
+        // on an elevated cliff tile.
+        for r in 1..=6i32 {
+            for dv in -r..=r {
+                for du in -r..=r {
+                    if du.abs().max(dv.abs()) != r {
+                        continue;
+                    }
+                    let t = step_tile(hub, du, dv);
+                    if self.world.height(t) >= SEA_LEVEL
+                        && !self.world.is_water(t)
+                        && self.world.node_at(t).is_none()
+                        && walkable_with_hub(t)
                     {
                         ring.push(t);
                     }
@@ -3681,6 +3714,85 @@ impl Colony {
     /// roads and tunnels at other elevations). The caller adds the surface node
     /// after the navigation borrows end, so adding a mineral voxel cannot alias
     /// `self`.
+    fn open_surface_candidate_famine(
+        &self,
+        hub: TileCoord,
+        rng: &mut SmallRng,
+    ) -> Option<TileCoord> {
+        let ramps = self.ramp_tiles();
+        let nav = self.nav_layers_with(&ramps);
+        let hub_elevation = pathfinding::walk_elevation(&self.world, hub, &nav);
+        let is_open = |tile: TileCoord| {
+            self.is_tile_discovered(tile)
+                && self.is_reachable(tile)
+                && self.same_component(hub, tile)
+                && !self.world.is_water(tile)
+                && !matches!(
+                    self.world.surface_block(tile),
+                    crate::voxel::block::Block::Water
+                        | crate::voxel::block::Block::Lava
+                )
+                && self.world.node_at(tile).is_none()
+                && !self.buildings.iter().any(|b| b.tile == tile)
+                && !self.bots.iter().any(|b| b.tile == tile)
+                && !self.road_decks.contains_key(&tile)
+                && !self.tunnels.contains_key(&tile)
+                && !self.blueprints.iter().any(|bp| bp.tile == tile)
+                && !self.filled_tiles.contains(&tile)
+        };
+        let offset = |t: TileCoord, du: i32, dv: i32| -> TileCoord {
+            let mut cur = t;
+            for _ in 0..du.unsigned_abs() {
+                cur = step_tile(cur, du.signum(), 0);
+            }
+            for _ in 0..dv.unsigned_abs() {
+                cur = step_tile(cur, 0, dv.signum());
+            }
+            cur
+        };
+        let dist_in = |tile: TileCoord, lo: usize, hi: usize| -> bool {
+            let d = if tile.face == hub.face {
+                tile.face_dist(hub) as usize
+            } else {
+                pathfinding::heuristic(tile, hub)
+            };
+            (lo..=hi).contains(&d)
+        };
+        let mut candidates = Vec::new();
+        if let Some(hub_elevation) = hub_elevation {
+            for du in -10i32..=10 {
+                for dv in -10i32..=10 {
+                    let tile = offset(hub, du, dv);
+                    if dist_in(tile, 5, 10)
+                        && pathfinding::walk_elevation(&self.world, tile, &nav)
+                            == Some(hub_elevation)
+                        && is_open(tile)
+                    {
+                        candidates.push(tile);
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() {
+            for du in -14i32..=14 {
+                for dv in -14i32..=14 {
+                    let tile = offset(hub, du, dv);
+                    if dist_in(tile, 5, 14) && is_open(tile) {
+                        candidates.push(tile);
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() {
+            None
+        } else {
+            candidates.sort_by_key(|t| (pathfinding::heuristic(*t, hub), t.index()));
+            candidates.dedup();
+            let pool = candidates.len().min(6);
+            Some(candidates[rng.random_range(0..pool)])
+        }
+    }
+
     fn open_surface_candidate(
         &self,
         hub: TileCoord,
@@ -3831,9 +3943,17 @@ impl Colony {
 
         for hub in hubs {
             if stone_needed {
+                let severe_famine = self.tick_count >= 1200
+                    && self.tick_count.saturating_sub(self.last_stone_mine_tick) >= 144;
                 let stone_famine =
-                    self.tick_count.saturating_sub(self.last_stone_mine_tick) >= 160;
-                let max_radius = if stone_famine { 12 } else { 24 };
+                    self.tick_count.saturating_sub(self.last_stone_mine_tick) >= 144;
+                let max_radius = if severe_famine {
+                    8usize
+                } else if stone_famine {
+                    12usize
+                } else {
+                    24usize
+                };
                 let target_count = if stone_famine { 2 } else { 4 };
                 let local_stone = self
                     .world
@@ -3841,13 +3961,23 @@ impl Colony {
                     .iter()
                     .filter(|node| {
                         node.kind == crate::voxel::block::Block::Stone
-                            && node.tile.face_dist(hub) <= max_radius
+                            && (if node.tile.face == hub.face {
+                                node.tile.face_dist(hub) as usize
+                            } else {
+                                pathfinding::heuristic(node.tile, hub)
+                            }) <= max_radius
                             && self.is_tile_discovered(node.tile)
                             && self.can_work_from(hub, node.tile)
                     })
                     .count();
+                let candidate = if severe_famine {
+                    self.open_surface_candidate_famine(hub, &mut rng)
+                        .or_else(|| self.open_surface_candidate(hub, 5, &mut rng))
+                } else {
+                    self.open_surface_candidate(hub, 5, &mut rng)
+                };
                 if local_stone < target_count
-                    && let Some(tile) = self.open_surface_candidate(hub, 5, &mut rng)
+                    && let Some(tile) = candidate
                 {
                     self.world.add_node(crate::voxel::SurfaceNode {
                         tile,
@@ -3861,19 +3991,33 @@ impl Colony {
             }
 
             if iron_needed {
+                let severe_iron_famine = self.tick_count >= 1200
+                    && self.tick_count.saturating_sub(self.last_iron_mine_tick) >= 168;
+                let max_radius = if severe_iron_famine { 8usize } else { 24usize };
+                let target_count = if severe_iron_famine { 1 } else { 2 };
                 let local_iron = self
                     .world
                     .nodes
                     .iter()
                     .filter(|node| {
                         node.kind == crate::voxel::block::Block::IronOre
-                            && node.tile.face_dist(hub) <= 24
+                            && (if node.tile.face == hub.face {
+                                node.tile.face_dist(hub) as usize
+                            } else {
+                                pathfinding::heuristic(node.tile, hub)
+                            }) <= max_radius
                             && self.is_tile_discovered(node.tile)
                             && self.can_work_from(hub, node.tile)
                     })
                     .count();
-                if local_iron < 2
-                    && let Some(tile) = self.open_surface_candidate(hub, 5, &mut rng)
+                let candidate = if severe_iron_famine {
+                    self.open_surface_candidate_famine(hub, &mut rng)
+                        .or_else(|| self.open_surface_candidate(hub, 5, &mut rng))
+                } else {
+                    self.open_surface_candidate(hub, 5, &mut rng)
+                };
+                if local_iron < target_count
+                    && let Some(tile) = candidate
                 {
                     self.world.add_node(crate::voxel::SurfaceNode {
                         tile,
@@ -7739,5 +7883,46 @@ mod tests {
         boosted.stockpile.add_deep(DeepMineral::Quartz, 4);
         boosted.science_tick();
         assert_eq!(boosted.tech.progress, 2);
+    }
+
+    #[test]
+    fn bot_spawn_tile_near_skips_disconnected_cliffs_and_nodes() {
+        let mut colony = Colony::new(431935914185814161);
+        let core = colony.core_tile;
+        let deck = colony.world.height(core);
+        colony.world.heights.fill(deck);
+        colony.world.sync_solid_from_heights();
+        colony.world.nodes.clear();
+        colony.buildings.retain(|b| b.kind == Building::ColonyCore);
+        // Turn every ring-2 tile except one walkable open tile into either a
+        // disconnected +2 cliff or a raised surface node.
+        let safe_tile = step_tile(core, 2, 0);
+        for dv in -2..=2i32 {
+            for du in -2..=2i32 {
+                if du.abs().max(dv.abs()) != 2 {
+                    continue;
+                }
+                let t = step_tile(core, du, dv);
+                if t == safe_tile {
+                    continue;
+                }
+                if du == -2 {
+                    colony.world.add_node(crate::voxel::SurfaceNode {
+                        tile: t,
+                        kind: Block::Stone,
+                    });
+                } else {
+                    colony.world.set_height(t, deck + 2);
+                }
+            }
+        }
+        colony.sculpt_epoch += 1;
+        colony.sync_reachable();
+        let core_comp = colony.reachable[core.index()];
+        for slot in 0..16 {
+            let chosen = colony.bot_spawn_tile_near(core, slot);
+            assert_eq!(chosen, safe_tile, "slot {slot} spawned on disconnected tile");
+            assert_eq!(colony.reachable[chosen.index()], core_comp);
+        }
     }
 }

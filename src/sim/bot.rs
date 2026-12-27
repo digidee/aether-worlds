@@ -2261,6 +2261,8 @@ pub fn harvest_tick_with_roads_crew_and_knowledge(
                 colony.last_mine_tick = colony.tick_count;
                 if res == Resource::Stone {
                     colony.last_stone_mine_tick = colony.tick_count;
+                } else if res == Resource::IronOre {
+                    colony.last_iron_mine_tick = colony.tick_count;
                 }
                 bot.gathered_count += amt;
                 bot.gathered_value += amt * resource_gather_value(res);
@@ -2704,6 +2706,8 @@ pub fn deep_miner_tick_with_knowledge(
                 colony.last_mine_tick = colony.tick_count;
                 if res == Resource::Stone {
                     colony.last_stone_mine_tick = colony.tick_count;
+                } else if res == Resource::IronOre {
+                    colony.last_iron_mine_tick = colony.tick_count;
                 }
                 bot.gathered_count += amt;
                 bot.gathered_value += amt * resource_gather_value(res);
