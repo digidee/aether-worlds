@@ -994,3 +994,43 @@ GPU/runtime modes were not run while the local LLM service was active.
 - **M64 — Galaxy Roster Filters, Inline `[Probe]` Quick-Launch & `[ / ]` Planet Cycling**:
   - Added `[All] [Col] [Srv] [Unc]` planet filters, colonized exploration percentages, inline 1-click `[Probe]` launch buttons on uncharted worlds in Galaxy View, and `[` / `]` keyboard planet cycling synced to camera & target-lock reticle.
   - Final gates: `cargo clippy --all-targets -- -D warnings` (0 warnings), `cargo build --release` (ok), `--render-test` (14/14 PNGs PASS), **366 unit tests passing**.
+
+## Deep Mining & Planetary Core Tunnels (Phases 1–5) + Overnight Polish, Megastructures, Rivals, Perf & AI Training (`feat/deep-mining-and-core-tunnels`) — DONE
+
+- **Deep Mining Phases 1–5** (`169ab49`..`2026-12-26`):
+  - **Phase 1**: 6-layer deterministic `UndergroundStrata` (`D1..D6`), `DeepMineral` (`Titanium`, `Quartz`, `Uranium`) stockpile & biome distributions, and `Colony::mine_underground`.
+  - **Phase 2**: `Building::MineShaft` vertical elevators, `BotKind::DeepMiner`, `Bot.depth` + `DigOrder` persistence (`#[serde(default)]`), 3D `(TileCoord, u8)` A* pathfinding, weather-proof subterranean immunity (`SolarFlare`/`DeepFrost`), and deep hauling loop.
+  - **Phase 3**: `CutawayMode::{Off, MantleCutaway, CoreXRay}`, glowing molten planetary core sphere, underground cavern/lantern/shaft/core-tunnel rendering, and `Tool::DigDeep [7]`.
+  - **Phase 4**: `Tech::DeepCoreBoring`, Tier-4 `AetherBore`, `CoreTunnel` planetary core expressway linking distant `MineShaft`s through the planet center, and `Tool::CoreBore [8]`.
+  - **Phase 5**: Deep-mineral Starship boosters (`Titanium` 50% Ingot discount, `Quartz` +15% Lab science & 50% Brick/Plank discount, `Uranium` 35% Starship assembly precharge), `OptimalAgent` deep-mining & core-express integration.
+- **Solid Planet Density, Camera Stability & Performance Overhaul** (`d2df577`, `5287408`, `5366d09`, `a670e19`, `a50874f`):
+  - Replaced hollow surface shell with solid 2-layer dense planet rendering (`planet_backing_bg` no-discard + flush sea-level `fog_shell_bg`), eliminating see-through starfields and Alpine floating-slab artifacts.
+  - Reused per-tick `PlanningKnowledge` with `planning_knowledge_sig()`, sparse `KnowledgeNav`, and `fog_epoch`-gated `ChunkCache::sync_known_with_epoch` -> cut `--soak-space` wall-clock time from **99.87s -> 5.85s (17.1x faster!)**.
+  - Halved `fog.wgsl` FBM octaves (5+5 -> 3+2 renormalized), cached undiscovered-tile scan & 48 KiB fog atlas buffer, single-pass `FxHashSet` entity building (`0.149 ms` avg for 60 bots + 40 buildings), and zero-alloc HUD/minimap reads.
+  - Added live FPS badge (`Cur | Avg | Hi | Lo`, 240-frame rolling window) + click-to-toggle `PERF MONITOR` floating panel with per-stage `Sim / Entities / HUD / Render` bars, hotspot detector, and sparkline.
+  - Fixed Galaxy View antipodal camera inversion via `OrbitCamera::slerp_focus_toward` + automatic `+Y` upright leveling at `dist >= GALAXY_ALTITUDE` + continuous LMB/WASD globe turning up to Galaxy altitude.
+- **Visuals, 3D Blender Assets & Subterranean Audio (Option 1)** (`88b5a00`, `899d85f`, `24906f8`):
+  - Added 6-layer stepped voxel strata cross-sections along cutaway rims with biome tinting & ore veins plus front-culled concave subterranean interior bowl (`cutaway_mantle_mines.png`, `cutaway_core_xray.png`).
+  - Generated 7 new sculpted Blender 5.3 `.glb` models (`tools/blender/generate_deep_and_landmarks.py`): `bot_deep_miner.glb`, `mine_shaft.glb`, and all 5 Biome Landmarks -> **37/37 Blender `.glb` assets loaded** (152,680 verts / 72,916 tris), verified in `deep_mining_landmarks_closeup.png` (`17/17` PNGs).
+  - Added procedural DSP audio cues (`Sfx::DeepDrill`, `Sfx::ShaftLift`, `Sfx::CoreBoreSurge`, `Sfx::CutawaySweep`) and `Scene::Underground` cutaway ambience.
+- **Orbital Megastructures & Active Rival Diplomacy (Option 2)** (`699e905`, `f0eeff6`, `d4b7dc9`):
+  - Added `OrbitalElevator` (2x freighter imports + 3D tether/climbers), `PlanetaryShield` (halves SolarFlare/DeepFrost drain + intercepts meteors for bonus ore + 3D geodesic orbital rings), and `AetherAccelerator` (+50% science + 25% Dyson discount + 3D particle-accelerator torus), with dynasty persistence, Overview build UI, and biome-specialized Deep Mineral freighter exports.
+  - Added active rival planet expansion (`Solaris` & `Vesper`, always leaving >=2 neutral worlds), rotating expiring `RivalBounty` diplomatic trade contracts awarding deep minerals + science, Galaxy HUD bounty card, and 3D 12-segment faction patrol rings + orbiting corvettes (`galaxy_empire.png`).
+- **Procedural Caverns, Subterranean Auras & `--soak-deep` (Option 3)** (`89d572e`, `571a44a`):
+  - Added deterministic `NaturalCavern` (`Hollow`, `CrystalGrotto`, `MagmaPocket`) at `D2..D5` with automatic neighbor breach excavation, lantern illumination, deep-mineral/crystal treasure bonuses, glowing cutaway chamber visuals, `+18` energy/tick shaft & magma recharge aura, 3D hover ghosts for `Tool::DigDeep`/`Tool::CoreBore`, and `--soak-deep` multi-biome telemetry harness.
+- **HUD ASCII Audit, Save Fuzzing & Optimal AI Training (Options 4–5)** (`cb3dc1a`, `c3b2246`, `6113f9c`, `a0cf14b`, `cf3a697`, `8eab824`, `1d84620`, `ba4586b`):
+  - Scrubbed all legacy non-ASCII UI strings (**0 non-ASCII lines across `src/render/hud/`**) and added full-stack + legacy-field-stripping save/load fuzz tests.
+  - Fixed critical sim/AI bottlenecks across 20 controlled A/B & coordinate-descent iterations:
+    - Pruned energetically unreachable unpaid earthwork blueprints (`blueprint_idle_ticks >= 240`) and added cross-cube-face-seam severe-famine Stone/Iron outcrop rescue (`t = 144/168`, ahead of `preserve_space_bricks`'s `180`-tick window).
+    - Fixed `bot_spawn_tile_near` walkable-component check (eliminated cliff birth-marooning bug that stranded newborn bots on elevated ring-2 ledges).
+    - Eliminated `CityHub` no-discovered-site infinite AI no-op loop (`has_city_site`), protected Starship `IronIngot`s in `AetherRefinery`, guarded Chargers #3..#6 from cannibalizing Launchpad/Stage 3 Bricks, reserved Bricks for Charger #1 & Lab #1 ahead of Smelter, and added surplus-gated midgame `MineShaft` + free `QueueDeepDig` + organic `DeepMiner` niche hatching.
+    - Prefer land-linked (`+12`) and compact-highway (`+12`) `CityHub` sites, and applied coordinate-descent-converged parameters (`prebank_sci=420`, `min_bricks_early=2`, `brick_floor=2`).
+  - **Final Verified Gates (`ba4586b`)**:
+    - `cargo clippy --all-targets -- -D warnings`: **0 warnings**
+    - `cargo test --release`: **412 passed, 0 failed, 1 ignored** (`4.75s`)
+    - `--render-test`: **17/17 PNGs PASS**, **37/37 Blender `.glb` assets**
+    - `--soak-space` (16 seeds): **16/16 (100%)**, `min=1407`, `median=1781.5`, `mean=1859.4`, `p90=2290`, `max=2419` (`5.85s`, down from `99.87s` / `max=5718`)
+    - `--soak-space --seeds 60` (64 seeds): **64/64 (100%)**, `min=1244`, `median=1762.0`, `mean=1896.3`, `p90=2489`, `max=4133` (vs baseline `63/64`, `mean=2300.6`, `p90=3394`, `max=10596 + TIMEOUT`)
+    - `--soak-space --seeds 124` (128 seeds): **128/128 (100%)**, `min=1163`, `median=1738.5`, `mean=1868.2`, `p90=2566`, `max=4133` (`39.7s`)
+    - `--soak-space --seeds 252` (256 seeds, 128 unseen holdout): **256/256 (100%)**, `min=1163`, `median=1726.5`, `mean=1888.2`, `p90=2682`, `max=5686` (`75.3s`)
+    - `--soak-deep --seeds 5` (25 multi-biome worlds): **25/25 (100%)**, `median=1848.0`, `mean=1859.0` (`11.0s`)

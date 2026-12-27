@@ -8,9 +8,13 @@ Play completely hands-off in **Optimal** mode — watching your bots plan highwa
 
 ![3D Star System & Dyson Empire](docs/img/galaxy.png)
 
-| Surface Colony | Alpine Aurora Night | Seamless Star-System Zoom |
+| Surface Colony | Stratified Mantle Cutaway | Core X-Ray & Express Tunnels |
 |---|---|---|
-| ![Surface Colony](docs/img/surface.png) | ![Alpine Aurora Night](docs/img/alpine_aurora.png) | ![Seamless Zoom](docs/img/globe.png) |
+| ![Surface Colony](docs/img/surface.png) | ![Stratified Mantle Cutaway](docs/img/cutaway_mantle.png) | ![Core X-Ray & Express Tunnels](docs/img/cutaway_core_xray.png) |
+
+| Deep Mining & 3D Landmarks | Alpine Aurora Night | Seamless Star-System Zoom |
+|---|---|---|
+| ![Deep Mining & Landmarks](docs/img/deep_mining_landmarks.png) | ![Alpine Aurora Night](docs/img/alpine_aurora.png) | ![Seamless Zoom](docs/img/globe.png) |
 
 ---
 
@@ -24,14 +28,18 @@ Play completely hands-off in **Optimal** mode — watching your bots plan highwa
    - Every bot carries real **genetics** (`Speed`, `Mining`, `Strength`, `Carry Cap`, `Longevity`, `Road Affinity`).
    - Top performers breed stronger generations and visibly evolve in 3D (winglets + slipstream trails for fast couriers, golden armor + plasma drills for heavy excavators, golden crowns for Gen-5+ champions).
    - Open **Colony Overview (`Tab`) → Bots & Evolution** to pin strains (highlighting them in 3D and on `GLOBE MAP`), rename lineages, splice parents, or revive retired champions from the **Hall of Fame Clone Vat**.
-3. **Explore the Planet & Weather the Eras**
+3. **Descend into Subterranean Strata & Planetary Core Tunnels**
+   - Sink a **Mine Shaft** elevator (`MineShaft`) and deploy **Deep Miners** (`BotKind::DeepMiner`) using `DigDeep [7]` to excavate 6 stratified underground layers (`D1..D6`) shielded from surface storms (`SolarFlare`/`DeepFrost`).
+   - Breach procedural **Natural Caverns**, **Crystal Grottos**, and **Magma Pockets** (which radiate subterranean recharge auras) to harvest **Quartz** (+15% lab science & Starship Brick discounts), **Titanium** (Starship Ingot discounts), and **Uranium** (35% Starship precharge).
+   - Toggle **Cutaway** (`Off -> Mantle Cutaway -> Core X-Ray`) to slice open a solid 6-layer voxel cross-section of the planet, and unlock **Deep Core Boring** (`CoreBore [8]`) to drill glowing **Planetary Core Express Tunnels** connecting antipodal cities straight through the molten core.
+4. **Explore the Planet & Weather the Eras**
    - Frontier scouts and local **Orbital Recon Satellites** (`[Observer X/3]` on `GLOBE MAP`) chart continents and oceans.
-   - Each planet hides **6 Ancient Landmarks**: discovering them awards Science, triggers interactive **Ancient Vault** dilemmas, and grants a permanent **+5% speed & mining Relic bonus** per landmark (up to +30%).
+   - Each planet hides **6 Ancient Landmarks** (rendered as custom sculpted Blender 3D models): discovering them awards Science, triggers interactive **Ancient Vault** dilemmas, and grants a permanent **+5% speed & mining Relic bonus** per landmark (up to +30%).
    - Dynamic weather eras (**Temperate**, **Bloom Rain**, **Solar Flare**, **Deep Frost**) reshape colony strategy — harsh eras activate geodesic **Aether Shield Domes** over hubs, and occasional **Meteor Showers** drop rich ore craters.
-4. **Conquer the 3D Star System (Age V+)**
+5. **Conquer the 3D Star System (Age V+)**
    - Zoom seamlessly out from street level into the **3D star system** (zero scene cuts!) and launch **Observer Probes** to chart uncharted worlds before your Starship is even built.
-   - Once your **Launchpad** and **4-stage Colony Starship** are ready, pick a target planet in Galaxy View and watch your champion crew fly across the system to colonize a new biome.
-   - Multi-world empires exchange **Biome Exotics** via 3D **Drop Pod** freighters, construct a **24-node 3-ring Dyson Sphere**, and build the **Aether Warp Gate** to jump into deeper Sectors (`+15%` stacking **Sector Legacy** bonus per sector).
+   - Construct deep-mineral **Orbital Megastructures** (`Orbital Elevator`, `Planetary Shield`, and `Aether Accelerator`) visible in 3D orbit above your world, compete or trade with actively expanding **Rival Factions** (`Solaris` & `Vesper`) via rotating **Trade Bounties**, and watch faction patrol corvettes orbit rival worlds.
+   - Once your **Launchpad** and **4-stage Colony Starship** are ready, pick a target planet in Galaxy View and watch your champion crew fly across the system to colonize a new biome, exchange **Biome Exotics** & **Deep Minerals** via 3D **Drop Pod** freighters, construct a **24-node 3-ring Dyson Sphere**, and build the **Aether Warp Gate** to jump into deeper Sectors (`+15%` stacking **Sector Legacy** bonus per sector).
 
 > **Tip for your first 5 minutes:** Leave **Optimal** mode enabled at `2x–4x` speed while exploring the globe, inspecting bots and landmarks, and watching your first Sawmill → Stonecutter → Smelter → Research Lab chain come online. Cast a **God Power** from the bottom dock, drop a Rally Banner on `GLOBE MAP`, or zoom out to launch your first **Observer Probe**.
 
@@ -42,6 +50,9 @@ Play completely hands-off in **Optimal** mode — watching your bots plan highwa
 - **Seamless 3-Scale 3D Engine**: One continuous mouse-wheel zoom chain from voxel micro-detail to planetary orbit to a live 3D star system with a central blazing star, tumbling asteroid belt, orbiting moonlets, and trade relay lanes — zero loading screens or hard cuts.
 - **5 Distinct Biomes**: `Terran`, `Archipelago`, `FrozenAlpine`, `VolcanicIron`, and `AetherDesert`, each with tailored terrain generation, skies, biome exotics, and Dynasty Relics.
 - **Next-Gen Rendering**: Cook-Torrance GGX PBR specular + hemisphere IBL, 9-tap rotated Poisson-disk PCF shadows, depth-buffer SSAO contact shadows, HDR bloom + ACES tonemapping, FXAA 3.11, procedural sky cirrus + twilight scattering, shoreline surf foam, night bot headlamps, viaduct bridge lanterns, and milestone Aether fireworks.
+- **Deep Mining, Solid Voxel Cutaway & Core Express Tunnels**: 6 stratified underground layers (`D1..D6`), vertical `MineShaft` elevators, 3D `(TileCoord, depth)` pathfinding, procedural Caverns / Crystal Grottos / Magma Pockets, weather-immune `DeepMiner` bots, stratified voxel cross-section cutaway + glowing planetary core X-Ray view, and straight-through **Core Express Tunnels**.
+- **Orbital Megastructures & Living Star System**: Constructible 3D `Orbital Elevator` (2x freighter imports), `Planetary Shield` (halves harsh era drain & intercepts meteors), and `Aether Accelerator` (+50% science & 25% Dyson discount), plus actively expanding **Solaris** & **Vesper** rival factions with 3D patrol corvettes and rotating **Trade Bounties**.
+- **Live FPS & Frame-Time Profiler HUD**: Top-bar live FPS badge (`Cur | Avg | Hi | Lo` over a 240-frame rolling window) and click-to-toggle `PERF MONITOR` floating panel with per-stage `Sim / Entities / HUD / Render` millisecond breakdown bars, hotspot detector, and sparkline.
 - **5 Tactile God Powers**: `Overcharge`, `Terraform`, `Aether Bloom`, `Mutate`, and `Climate Harmony` (calms harsh weather into `Bloom Rain` and energizes bots), each with signature 3D shockwave VFX.
 - **Full Star-System Persistence & Progression**: Quick-save + 3 metadata-rich Save Slots (including `.galaxy.json` system sidecars), 12 persistent **Empire Achievements** in the Dynasty Trophy Hall, custom city & strain renaming, and a 2×2 interactive **Telemetry** history graphs tab.
 - **Procedural Spatial DSP Audio**: Pure-Rust `cpal` synth engine with altitude-reactive ambience, biome soundscapes, tactile work cues, Starship liftoff roar, and musical stingers (zero external audio files).
@@ -57,7 +68,7 @@ Play completely hands-off in **Optimal** mode — watching your bots plan highwa
 | `RMB` drag | Orbit camera (on `GLOBE MAP`: place/clear Rally Banner) |
 | `WASD` | Glide smoothly along the planet surface |
 | Mouse wheel | Continuous zoom (`surface ↔ orbit ↔ 3D star system`, or scroll HUD panels) |
-| `1`–`6` | Tools: Inspect, Cut, Fill, Tunnel, Demolish, Highway |
+| `1`–`8` | Tools: Inspect, Cut, Fill, Tunnel, Demolish, Highway, DigDeep, CoreBore |
 | `G` | Toggle **Galaxy View** (`[` / `]` cycles planets in orbit order) |
 | `Tab` | Open **Colony Overview** (Buildings, Tech, Evolution, Telemetry Graphs, Achievements & Dynasty) |
 | `H` | Fly home to your capital |
@@ -79,7 +90,7 @@ Play completely hands-off in **Optimal** mode — watching your bots plan highwa
 | Math & Parallelism | `glam` 0.34, `rayon`, `rustc-hash` |
 | UI | `egui` 0.38 (`egui-wgpu`), `winit` 0.30 |
 | Audio | `cpal` (pure-Rust procedural DSP) |
-| 3D Assets | 30 glTF `.glb` models generated via Blender (`tools/blender/generate_assets.py`) |
+| 3D Assets | 37 glTF `.glb` models generated via Blender (`tools/blender/generate_assets.py` & `generate_deep_and_landmarks.py`) |
 
 ---
 
@@ -97,9 +108,10 @@ cargo run --release
 | Flag | Purpose | GPU? |
 |---|---|---|
 | *(none)* | Launch the game | Yes |
-| `--render-test` | Headless offscreen render verification (14 PNGs across zoom levels, biomes & galaxy views) | Yes (headless) |
+| `--render-test` | Headless offscreen render verification (17 PNGs across zoom levels, cutaway/core X-ray, landmarks, biomes & galaxy views) | Yes (headless) |
 | `--playtest` | Scripted end-to-end smoke test writing `screenshots/playtest_*.png` | Yes (headless) |
-| `--soak-space [--seed <u64> --theme <name>]` | Parallel CPU-only soak of the Optimal agent across 16 seeds & all 5 biomes up to Starship liftoff | **No** |
+| `--soak-space [--seeds <N> \| --seed <u64> --theme <name>]` | Parallel CPU-only soak of the Optimal agent across 16+ seeds & all 5 biomes up to Starship liftoff | **No** |
+| `--soak-deep [--seeds <N>]` | Parallel CPU-only multi-biome deep-mining & Starship stress harness across all 5 biomes | **No** |
 
 ### Quality Gates
 
@@ -108,9 +120,10 @@ cargo clippy --all-targets -- -D warnings
 cargo test --release
 ./target/release/aether-worlds --render-test
 ./target/release/aether-worlds --soak-space
+./target/release/aether-worlds --soak-deep
 ```
 
-Latest verified status: **0 clippy warnings**, **366 unit tests**, **14/14 `--render-test` PNGs**, and **16/16 `--soak-space` launches (100% pass rate across all 5 biomes, median 1,653 ticks)**.
+Latest verified status: **0 clippy warnings**, **412 unit tests**, **37/37 Blender `.glb` assets**, **17/17 `--render-test` PNGs**, **256/256 `--soak-space` launches (100% pass rate across 256 seeds, median 1,726.5, mean 1,888.2 ticks)**, and **25/25 `--soak-deep` multi-biome launches (100% across all 5 biomes)**.
 
 ---
 
@@ -134,8 +147,8 @@ src/
     post.rs            HDR bloom, SSAO, FXAA 3.11 & ACES tonemapping
   audio/               procedural cpal spatial DSP engine
   shaders/             WGSL shaders (voxel, entity, fog, galaxy_planet, background, tonemap, etc.)
-assets/models/         30 generated .glb assets
-tools/blender/         procedural Blender asset generator
+assets/models/         37 generated .glb assets
+tools/blender/         procedural Blender asset generators
 ```
 
 ## Development Notes
