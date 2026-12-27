@@ -230,7 +230,7 @@ impl OptimalAgent {
             rem.saturating_sub(colony.tech.progress)
         };
         let prebanking_launchpad = !colony.has_orbital_rocketry()
-            && sci_to_orbital <= 260
+            && sci_to_orbital <= 420
             && count(colony, Building::ResearchLab) >= 2;
         let pause_research_for_space =
             research_complete || (space_program_active && !space_cost.is_empty());
@@ -742,7 +742,7 @@ impl OptimalAgent {
         let min_bricks_early = if !core_industry_ready {
             10
         } else if count(colony, Building::ChargingStation) >= 1 {
-            3
+            2
         } else {
             7
         };
@@ -1029,7 +1029,7 @@ impl OptimalAgent {
         let brick_floor = if saving_city_hub && colony.stockpile.get(Resource::Planks) >= 4 {
             10
         } else {
-            3
+            2
         };
         let brick_floor = if prerequisite_bricks_needed {
             brick_floor.max(6)
