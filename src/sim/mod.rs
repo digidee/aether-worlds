@@ -4444,8 +4444,11 @@ impl Colony {
         // Re-check before every job so multiple refineries cannot overshoot
         // the surplus-cell guard and drain the ingots needed for the starship.
         for _ in 0..count(Building::AetherRefinery) {
-            let ingot_starved = self.stockpile.get(Resource::AetherCell) >= 8
-                && self.stockpile.get(Resource::IronIngot) < 16;
+            let ingot_starved = (self.stockpile.get(Resource::AetherCell) >= 8
+                && self.stockpile.get(Resource::IronIngot) < 16)
+                || (self.has_orbital_rocketry()
+                    && self.starship_stage < 3
+                    && self.stockpile.get(Resource::IronIngot) < 12);
             if !ingot_starved
                 && self.stockpile.has(Resource::AetherCrystal, 1)
                 && self.stockpile.has(Resource::IronIngot, 1)

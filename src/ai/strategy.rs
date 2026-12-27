@@ -315,28 +315,23 @@ impl OptimalAgent {
         // recruits (6 Planks/bot) on a 12-Plank buffer so surplus Planks bank
         // toward OreStorage/Smelter and CityHub (6/8/2).
         let cities = known_city_count;
-        // ---- 1b. M15 MULTI-CITY EXPANSION: if a new CityHub is affordable
-        //      and desired, found it IMMEDIATELY before recruits/roads eat
-        //      its 6 Planks + 8 Bricks! ----
-        if auto_build
-            && count(colony, Building::Smelter) >= 1
+        let can_found_city = count(colony, Building::Smelter) >= 1
             && count(colony, Building::ResearchLab) >= 1
             && cities < desired_cities(colony)
             && !space_supply_pending
             && (cities < 2 || space_cost.is_empty())
-            && afford(colony, Building::CityHub)
-        {
+            && crate::sim::actions::has_city_site(colony);
+        // ---- 1b. M15 MULTI-CITY EXPANSION: if a new CityHub is affordable
+        //      and a discovered distant site exists, found it IMMEDIATELY
+        //      before recruits/roads eat its 6 Planks + 8 Bricks! ----
+        if auto_build && can_found_city && afford(colony, Building::CityHub) {
             return OptimalDecision {
                 action: GameAction::PlaceBuilding(Building::CityHub),
                 reason: format!("Expanding empire: founding CityHub #{}", cities + 1),
             };
         }
-        let saving_city_hub = !space_supply_pending
-            && (cities < 2 || space_cost.is_empty())
-            && count(colony, Building::Smelter) >= 1
-            && count(colony, Building::ResearchLab) >= 1
-            && cities < desired_cities(colony)
-            && colony.stockpile.get(Resource::IronIngot) >= 2;
+        let saving_city_hub =
+            can_found_city && colony.stockpile.get(Resource::IronIngot) >= 2;
         // The second lab is an immediate science-throughput investment once
         // core industry is ready. Only the third lab waits for a second city
         // or a larger brick buffer; in particular, do not block lab #2 behind
@@ -717,10 +712,16 @@ impl OptimalAgent {
             };
         }
         // Long highway networks need more charging coverage than the city
-        // count alone provides; keep the workforce charged while roads grow.
+        // count alone provides; keep the workforce charged while roads grow,
+        // without cannibalizing active Launchpad/Starship Brick reserves for
+        // Chargers #3..#6.
+        let planned_chargers = colony.count_or_planned(Building::ChargingStation);
         if auto_build
             && any_low
-            && colony.count_or_planned(Building::ChargingStation) < 6
+            && planned_chargers < 6
+            && (planned_chargers < 2
+                || needed_bricks == 0
+                || stone_bricks >= needed_bricks + 4)
             && afford(colony, Building::ChargingStation)
         {
             return OptimalDecision {
@@ -764,14 +765,7 @@ impl OptimalAgent {
         //      research network are online, found satellite cities
         //      progressively (each raises the bot cap +12, anchors local
         //      districts and gets highway-prioritized by PlaceRoad). ----
-        if auto_build
-            && count(colony, Building::Smelter) >= 1
-            && count(colony, Building::ResearchLab) >= 1
-            && cities < desired_cities(colony)
-            && !space_supply_pending
-            && (cities < 2 || space_cost.is_empty())
-            && afford(colony, Building::CityHub)
-        {
+        if auto_build && can_found_city && afford(colony, Building::CityHub) {
             return OptimalDecision {
                 action: GameAction::PlaceBuilding(Building::CityHub),
                 reason: format!("Expanding empire: founding CityHub #{}", cities + 1),

@@ -582,6 +582,73 @@ fn find_pad(colony: &mut Colony, kind: Building) -> Option<TileCoord> {
     None
 }
 
+/// Exact read-only check matching `find_city_site`: returns `true` iff at least
+/// one discovered dry tile qualifies for a new `CityHub` without mutating state.
+pub(crate) fn has_city_site(colony: &Colony) -> bool {
+    let hubs: Vec<TileCoord> = colony
+        .city_hubs()
+        .into_iter()
+        .filter(|&hub| colony.is_tile_discovered(hub))
+        .collect();
+    if hubs.len() >= crate::sim::MAX_CITIES {
+        return false;
+    }
+    let heuristic = crate::sim::pathfinding::heuristic;
+    let cardinals = [(1i32, 0i32), (-1i32, 0), (0, 1), (0, -1)];
+    if let Some(rally) = colony.rally_tile
+        && colony.is_tile_discovered(rally)
+        && hubs.iter().all(|h| heuristic(rally, *h) >= 12)
+    {
+        let offset = |t: TileCoord, du: i32, dv: i32| -> TileCoord {
+            let mut cur = t;
+            for _ in 0..du.unsigned_abs() {
+                cur = crate::voxel::step_tile(cur, du.signum(), 0);
+            }
+            for _ in 0..dv.unsigned_abs() {
+                cur = crate::voxel::step_tile(cur, 0, dv.signum());
+            }
+            cur
+        };
+        for du in -10i32..=10 {
+            for dv in -10i32..=10 {
+                let cand = offset(rally, du, dv);
+                if heuristic(cand, rally) <= 10
+                    && colony.is_tile_discovered(cand)
+                    && !colony.world.is_water(cand)
+                    && r#terraform::building_at(colony, cand).is_none()
+                    && hubs.iter().all(|h| heuristic(cand, *h) >= 12)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    let valid = |tile: TileCoord| -> bool {
+        colony.is_tile_discovered(tile)
+            && !colony.world.is_water(tile)
+            && r#terraform::building_at(colony, tile).is_none()
+            && hubs.iter().all(|h| heuristic(tile, *h) >= MIN_CITY_SEP)
+    };
+    let step = (colony.known_nodes().count() / 400).max(1);
+    for n in colony.known_nodes().step_by(step) {
+        for &(du, dv) in &cardinals {
+            if valid(crate::voxel::step_tile(n.tile, du, dv)) {
+                return true;
+            }
+        }
+    }
+    for face in crate::voxel::Face::ALL {
+        for u in [4u32, 12, 20, 28, 36, 44, 52, 60] {
+            for v in [4u32, 12, 20, 28, 36, 44, 52, 60] {
+                if valid(TileCoord::new(face, u, v)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// M15 satellite city site selection: dry, unoccupied tile >= MIN_CITY_SEP
 /// from EVERY existing hub, scoring resource richness (Wood +2 / Stone +3 /
 /// IronOre +5 / AetherCore +7 within 10 tiles), the 22..=50 sweet-spot
