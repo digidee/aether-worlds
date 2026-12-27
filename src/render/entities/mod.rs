@@ -3189,6 +3189,187 @@ fn push_orbital_station(out: &mut Vec<EInst>, colony: &Colony, offset: Vec3, sat
     );
 }
 
+/// Dynasty-wide orbital megastructures, rendered in planet-centered space.
+fn push_orbital_megastructures(
+    out: &mut Vec<EInst>,
+    colony: &Colony,
+    offset: Vec3,
+    time: f32,
+) {
+    use crate::sim::OrbitalMegastructure;
+
+    if colony.orbital_megastructures == 0 {
+        return;
+    }
+
+    let planet_r = crate::voxel::PLANET_R;
+    if colony.has_megastructure(OrbitalMegastructure::OrbitalElevator) {
+        let up = tile_normal(colony.core_tile);
+        let surface_r = planet_r + 7.0 * crate::voxel::LAYER_H;
+        let summit_r = planet_r + 34.0;
+        let tether_len = summit_r - surface_r;
+        let tether_frame = Mat4::from_translation(up * surface_r + offset)
+            * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(
+                Vec3::Y,
+                up,
+            )));
+        let cyan = [0.20, 0.92, 1.0];
+        let gold = [1.0, 0.72, 0.20];
+        for segment in 0..18 {
+            let color = if segment % 2 == 0 { cyan } else { gold };
+            push_box_local(
+                out,
+                tether_frame,
+                [0.0, (segment as f32 + 0.5) * tether_len / 18.0, 0.0],
+                [0.24, tether_len / 17.5, 0.24],
+                [0.12, 0.24, 0.30],
+                color,
+                1.1,
+            );
+        }
+        let summit = Mat4::from_translation(up * summit_r + offset)
+            * Mat4::from_mat3(Mat3::from_quat(Quat::from_rotation_arc(
+                Vec3::Y,
+                up,
+            )));
+        push_box_local(
+            out,
+            summit,
+            [0.0; 3],
+            [2.3, 0.65, 2.3],
+            [0.55, 0.65, 0.72],
+            cyan,
+            0.5,
+        );
+        for segment in 0..8 {
+            let angle = segment as f32 * std::f32::consts::TAU / 8.0;
+            let color = if segment % 2 == 0 { cyan } else { gold };
+            push_box_local(
+                out,
+                summit,
+                [angle.cos() * 1.75, 0.0, angle.sin() * 1.75],
+                [0.34, 0.40, 0.72],
+                color,
+                color,
+                1.8,
+            );
+        }
+        for pod in 0..2 {
+            let phase = (time * 0.12 + pod as f32 * 0.5).fract();
+            let travel = if pod == 0 { phase } else { 1.0 - phase };
+            let color = if pod == 0 { cyan } else { gold };
+            push_box_local(
+                out,
+                tether_frame,
+                [0.0, travel * tether_len, 0.0],
+                [0.85, 1.1, 0.85],
+                color,
+                color,
+                2.2,
+            );
+        }
+    }
+
+    if colony.has_megastructure(OrbitalMegastructure::PlanetaryShield) {
+        let radius = planet_r + 14.5;
+        let pulse = 1.2 + 0.45 * (time * 2.1).sin();
+        for ring in 0..3 {
+            let ring_frame = Mat4::from_translation(offset)
+                * Mat4::from_rotation_x(ring as f32 * std::f32::consts::FRAC_PI_3 + time * 0.025)
+                * Mat4::from_rotation_z((ring as f32 - 1.0) * 0.55)
+                * Mat4::from_rotation_y(time * (0.04 + ring as f32 * 0.01));
+            let segment_len = std::f32::consts::TAU * radius / 20.0;
+            for segment in 0..20 {
+                let angle = segment as f32 * std::f32::consts::TAU / 20.0;
+                let segment_frame = ring_frame
+                    * Mat4::from_translation(Vec3::new(
+                        angle.cos() * radius,
+                        0.0,
+                        angle.sin() * radius,
+                    ))
+                    * Mat4::from_rotation_y(-angle);
+                let color = if (segment + ring) % 2 == 0 {
+                    [0.20, 0.95, 1.0]
+                } else {
+                    [0.20, 1.0, 0.58]
+                };
+                push_box_local(
+                    out,
+                    segment_frame,
+                    [0.0; 3],
+                    [0.16, 0.16, segment_len * 1.06],
+                    color,
+                    color,
+                    pulse,
+                );
+            }
+        }
+    }
+
+    if colony.has_megastructure(OrbitalMegastructure::AetherAccelerator) {
+        let radius = planet_r + 22.0;
+        let torus_frame = Mat4::from_translation(offset)
+            * Mat4::from_rotation_x(0.52 + time * 0.01)
+            * Mat4::from_rotation_z(-0.32)
+            * Mat4::from_rotation_y(time * 0.12);
+        let segment_len = std::f32::consts::TAU * radius / 28.0;
+        for segment in 0..28 {
+            let angle = segment as f32 * std::f32::consts::TAU / 28.0;
+            let segment_frame = torus_frame
+                * Mat4::from_translation(Vec3::new(
+                    angle.cos() * radius,
+                    0.0,
+                    angle.sin() * radius,
+                ))
+                * Mat4::from_rotation_y(-angle);
+            push_box_local(
+                out,
+                segment_frame,
+                [0.0; 3],
+                [0.65, 0.48, segment_len],
+                [0.42, 0.46, 0.55],
+                [0.30, 0.45, 0.58],
+                0.15,
+            );
+            let color = if segment % 2 == 0 {
+                [1.0, 0.20, 0.85]
+            } else {
+                [0.20, 0.90, 1.0]
+            };
+            push_box_local(
+                out,
+                segment_frame,
+                [0.0, 0.28, 0.0],
+                [0.78, 0.16, segment_len * 0.72],
+                color,
+                color,
+                1.9,
+            );
+        }
+        for pulse in 0..4 {
+            let angle = time * 1.7 + pulse as f32 * std::f32::consts::FRAC_PI_2;
+            let color = if pulse % 2 == 0 {
+                [1.0, 0.35, 0.95]
+            } else {
+                [0.35, 1.0, 1.0]
+            };
+            push_box_local(
+                out,
+                torus_frame,
+                [
+                    angle.cos() * (radius + 0.45),
+                    0.0,
+                    angle.sin() * (radius + 0.45),
+                ],
+                [0.85; 3],
+                color,
+                color,
+                2.6,
+            );
+        }
+    }
+}
+
 fn push_energy_arch(
     out: &mut Vec<EInst>,
     frame: Mat4,
@@ -3764,6 +3945,7 @@ pub fn build_scene_instances(
         push_landmark_instances(&mut insts, colony, offset, super::scene_time(colony));
         push_celebration_instances(&mut insts, colony, offset);
         push_orbital_station(&mut insts, colony, offset, super::scene_time(colony));
+        push_orbital_megastructures(&mut insts, colony, offset, super::scene_time(colony));
         push_night_accents(&mut insts, colony, offset);
         push_hazard_shield_domes(&mut insts, colony, offset, super::scene_time(colony));
         return (insts, Vec::new());
@@ -3774,6 +3956,7 @@ pub fn build_scene_instances(
     push_meteor_instances(&mut insts, colony, offset);
     push_celebration_instances(&mut insts, colony, offset);
     push_orbital_station(&mut insts, colony, offset, super::scene_time(colony));
+    push_orbital_megastructures(&mut insts, colony, offset, super::scene_time(colony));
     push_night_accents(&mut insts, colony, offset);
     let time = super::scene_time(colony);
     let mut roads = rustc_hash::FxHashSet::default();
@@ -5321,6 +5504,26 @@ mod tests {
             .iter()
             .map(|i| i.model.col(1).truncate().length())
             .fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn orbital_megastructures_emit_finite_3d_instances() {
+        let mut c = Colony::new(7);
+        let mut none = Vec::new();
+        push_orbital_megastructures(&mut none, &c, Vec3::ZERO, 1.25);
+        assert!(none.is_empty());
+
+        for kind in crate::sim::OrbitalMegastructure::ALL {
+            c.orbital_megastructures = kind.bit();
+            let mut instances = Vec::new();
+            push_orbital_megastructures(&mut instances, &c, Vec3::ZERO, 1.25);
+            assert!(!instances.is_empty(), "missing visuals for {kind:?}");
+            for instance in instances {
+                assert!(instance.model.to_cols_array().iter().all(|v| v.is_finite()));
+                assert!(instance.color.iter().all(|v| v.is_finite()));
+                assert!(instance.emissive.iter().all(|v| v.is_finite()));
+            }
+        }
     }
 
     #[test]

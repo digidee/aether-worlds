@@ -702,6 +702,7 @@ pub struct HudState {
     pub colonize_galaxy_planet_request: Option<usize>,
     pub travel_to_galaxy_planet_request: Option<usize>,
     pub build_dyson_node_request: bool,
+    pub build_megastructure_request: Option<crate::sim::OrbitalMegastructure>,
     pub build_warp_gate_request: bool,
     pub warp_next_sector_request: bool,
     pub toggle_rivals_request: bool,
@@ -4692,7 +4693,7 @@ fn colony_overview_window(
                 })
                 .show(ui, |ui| match st.overview_tab {
                     OverviewTab::Buildings => overview::overview_buildings_tab(ui, colony, st),
-                    OverviewTab::Resources => overview::overview_resources_tab(ui, colony),
+                    OverviewTab::Resources => overview::overview_resources_tab(ui, colony, st),
                     OverviewTab::TechQuests => overview::overview_tech_quests_tab(ui, colony),
                     OverviewTab::BotsEvo => overview::overview_bots_evo_tab(ui, colony, st),
                     OverviewTab::CitiesWorld => overview::overview_cities_world_tab(ui, colony, st),
@@ -5193,6 +5194,7 @@ impl Default for HudState {
             colonize_galaxy_planet_request: None,
             travel_to_galaxy_planet_request: None,
             build_dyson_node_request: false,
+            build_megastructure_request: None,
             build_warp_gate_request: false,
             warp_next_sector_request: false,
             toggle_rivals_request: false,

@@ -592,7 +592,7 @@ pub(super) fn overview_buildings_tab(ui: &mut egui::Ui, colony: &Colony, st: &mu
 
 /// `Resources` tab: live planet census + the 4-tier supply-chain table
 /// (Tier 0..3) + the terrain speed reference footer.
-pub(super) fn overview_resources_tab(ui: &mut egui::Ui, colony: &Colony) {
+pub(super) fn overview_resources_tab(ui: &mut egui::Ui, colony: &Colony, st: &mut HudState) {
     ui.label(
         RichText::new("4-TIER SUPPLY CHAIN & PLANET CENSUS")
             .strong()
@@ -716,6 +716,54 @@ pub(super) fn overview_resources_tab(ui: &mut egui::Ui, colony: &Colony) {
         .color(OV_TEXT)
         .size(10.5),
     );
+    ui.label(
+        RichText::new(format!(
+            "ORBITAL MEGASTRUCTURES ({}/3 online)",
+            colony.megastructure_count()
+        ))
+        .strong()
+        .color(OV_CYAN)
+        .size(11.0),
+    );
+    for kind in crate::sim::OrbitalMegastructure::ALL {
+        let surface_cost = kind
+            .surface_cost()
+            .iter()
+            .map(|(resource, amount)| format!("{amount} {}", resource.name()))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let deep_cost = kind
+            .deep_cost()
+            .iter()
+            .map(|(mineral, amount)| format!("{amount} {}", mineral.name()))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        ui.label(
+            RichText::new(format!("{} | {}", kind.name(), kind.summary()))
+                .color(OV_TEXT)
+                .size(10.5),
+        );
+        ui.label(
+            RichText::new(format!("Cost: {surface_cost} + {deep_cost}"))
+                .color(OV_GRAY)
+                .size(10.0),
+        );
+        if colony.has_megastructure(kind) {
+            ui.label(RichText::new("[ONLINE]").color(OV_GREEN).strong());
+        } else {
+            let build_check = colony.can_build_megastructure(kind);
+            let tooltip = match &build_check {
+                Ok(()) => "Construct this dynasty-wide orbital megastructure",
+                Err(reason) => reason,
+            };
+            let response = ui
+                .add_enabled(build_check.is_ok(), egui::Button::new("[Build]"))
+                .on_hover_text(tooltip);
+            if response.clicked() {
+                st.build_megastructure_request = Some(kind);
+            }
+        }
+    }
     ui.separator();
     // ---- terrain speed & energy drain reference (why roads & bridges matter) ----
     ui.label(

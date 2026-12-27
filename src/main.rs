@@ -37,7 +37,7 @@ use render::hud::{HudState, PlayMode, Tool, build_check};
 use sim::Colony;
 use sim::actions::{self, ActionBeacon, ActionResult, FeedKind, GameAction};
 use sim::buildings::Building;
-use sim::economy::Resource;
+use sim::economy::{DeepMineral, Resource};
 use sim::score;
 use sim::r#terraform::{self, Brush};
 use sim::tools;
@@ -1088,6 +1088,7 @@ impl App {
                 while self.freighter_import_timer >= 40.0 {
                     self.freighter_import_timer -= 40.0;
                     let drop_tile = self.colony.core_tile;
+                    let mult = self.colony.freighter_import_mult();
                     for (theme, from_name) in &other_colonies {
                         let (resource, amount) = match theme {
                             PlanetTheme::Terran | PlanetTheme::Archipelago => {
@@ -1097,7 +1098,15 @@ impl App {
                             PlanetTheme::VolcanicIron => (Resource::IronIngot, 4),
                             PlanetTheme::AetherDesert => (Resource::AetherCell, 2),
                         };
+                        let amount = amount * mult;
+                        let deep_mineral = match theme {
+                            PlanetTheme::VolcanicIron => DeepMineral::Titanium,
+                            PlanetTheme::FrozenAlpine => DeepMineral::Quartz,
+                            PlanetTheme::AetherDesert => DeepMineral::Uranium,
+                            PlanetTheme::Archipelago | PlanetTheme::Terran => DeepMineral::Copper,
+                        };
                         self.colony.stockpile.add(resource, amount);
+                        self.colony.stockpile.add_deep(deep_mineral, mult);
                         let exotic = Colony::exotic_index(*theme);
                         self.colony.exotics[exotic] += 1;
                         self.colony.spawn_drop_pod(
@@ -1111,10 +1120,12 @@ impl App {
                             &ActionResult {
                                 executed: true,
                                 label: format!(
-                                    "{} +{} {} +1 {}",
+                                    "{} +{} {} +{} {} +1 {}",
                                     from_name,
                                     amount,
                                     resource.name(),
+                                    mult,
+                                    deep_mineral.name(),
                                     Colony::exotic_name(*theme)
                                 ),
                                 tile: Some(drop_tile),
@@ -1264,6 +1275,25 @@ impl App {
                 "[DRONE]",
             );
         }
+        if let Some(kind) = self.hud.build_megastructure_request.take() {
+            match self.colony.build_megastructure(kind) {
+                Ok(msg) => {
+                    self.audio.trigger(audio::Sfx::DysonChime);
+                    self.cam.add_shake(0.45);
+                    self.hud.active_toast = Some((msg.clone(), 4.5));
+                    self.note_action(
+                        &ActionResult {
+                            executed: true,
+                            label: msg,
+                            tile: Some(self.colony.core_tile),
+                            feed: Some(FeedKind::Build),
+                        },
+                        "[MEGA]",
+                    );
+                }
+                Err(msg) => self.hud.active_toast = Some((msg, 3.5)),
+            }
+        }
         if let Some(idx) = std::mem::take(&mut self.hud.launch_observer_request)
             .or(auto_observer_target)
             .or(auto_survey_target)
@@ -1332,6 +1362,7 @@ impl App {
             self.hud.sign_pact_request = None;
             self.hud.annex_planet_request = None;
             self.hud.build_dyson_node_request = false;
+            self.hud.build_megastructure_request = None;
             self.hud.recruit_request = None;
             self.hud.build_hover_drone_request = false;
             self.hud.rally_request = None;
